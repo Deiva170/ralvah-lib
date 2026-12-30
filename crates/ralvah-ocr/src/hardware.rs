@@ -1,4 +1,4 @@
-pub use crate::platform::{detect_hardware, HardwareInfo};
+pub use crate::platform::{detect_hardware, GpuMode, HardwareInfo};
 
 #[cfg(test)]
 mod tests {
@@ -6,7 +6,7 @@ mod tests {
 
     #[test]
     fn test_detect_hardware() {
-        let auto_info = detect_hardware("auto");
+        let auto_info = detect_hardware(GpuMode::Auto);
         println!("HardwareInfo (auto): {auto_info:#?}");
 
         assert!(!auto_info.cpu_name.is_empty(), "CPU name must be non-empty");
@@ -21,7 +21,7 @@ mod tests {
             auto_info.active_backend
         );
 
-        let cpu_info = detect_hardware("cpu");
+        let cpu_info = detect_hardware(GpuMode::Cpu);
         assert_eq!(cpu_info.active_backend, "cpu");
 
         #[cfg(not(any(
@@ -36,7 +36,7 @@ mod tests {
                 "CPU-only builds must not report a GPU backend"
             );
             assert!(!auto_info.gpu_eligible);
-            assert_eq!(detect_hardware("gpu").active_backend, "cpu");
+            assert_eq!(detect_hardware(GpuMode::Gpu).active_backend, "cpu");
         }
     }
 }

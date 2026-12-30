@@ -26,13 +26,20 @@ For accurate metrics on minimal Debian/Ubuntu/Alpine containers when `pdf-export
 
 ## Quick Start
 ```rust
-use ralvah_office::{convert_pdf_for_edit, office_to_pdf, pdf_to_pdfa};
+use std::path::Path;
+use ralvah_office::{
+    convert_pdf_for_edit, office_to_pdf, pdf_to_pdfa, OfficeResult, PdfExportTarget,
+};
 
-fn main() -> Result<(), String> {
-    let docx = convert_pdf_for_edit("report.pdf", "docx", Some("report.docx"))?;
-    let pdf = office_to_pdf(&docx, Some("report_roundtrip.pdf"))?;
+fn main() -> OfficeResult<()> {
+    let docx = convert_pdf_for_edit(
+        "report.pdf",
+        PdfExportTarget::Docx,
+        Some(Path::new("report.docx")),
+    )?;
+    let pdf = office_to_pdf(&docx, Some(Path::new("report_roundtrip.pdf")))?;
     let pdfa = pdf_to_pdfa(&pdf, "report_archive.pdf")?;
-    println!("Saved: {docx} -> {pdf} -> {pdfa}");
+    println!("Saved: {} -> {} -> {}", docx.display(), pdf.display(), pdfa.display());
     Ok(())
 }
 ```

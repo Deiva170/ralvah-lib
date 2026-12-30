@@ -1,9 +1,11 @@
 #[cfg(feature = "pdf")]
 use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 #[cfg(feature = "pdf")]
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -20,9 +22,11 @@ use ort::session::Session;
 use ort::value::Tensor;
 #[cfg(feature = "pdf")]
 use pdfium_render::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use crate::error::OcrError;
 use crate::hardware::detect_hardware;
+pub use crate::platform::GpuMode;
 use crate::platform::try_build_gpu_session;
 
 const DET_MODEL_FILE: &str = "ch_PP-OCRv5_mobile_det.onnx";
@@ -49,21 +53,84 @@ const REC_MIN_WIDTH: u32 = 32;
 const REC_MAX_WIDTH: u32 = 1280;
 const REC_CONF_THRESH: f32 = 0.35;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Speed vs. accuracy preset for OCR detection and PDF rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OcrMode {
+    /// Faster rendering (150 DPI PDF) and smaller detection limit (960 px).
+    Flash,
+    /// Higher accuracy rendering (220 DPI PDF) and larger detection limit (1536 px).
+    #[default]
+    Precise,
+}
+
+impl OcrMode {
+    fn limit_side(self) -> u32 {
+        match self {
+            Self::Precise => 1536,
+            Self::Flash => 960,
+        }
+    }
+
+    #[cfg(feature = "pdf")]
+    fn pdf_dpi(self) -> f32 {
+        match self {
+            Self::Precise => 220.0,
+            Self::Flash => 150.0,
+        }
+    }
+}
+
+impl FromStr for OcrMode {
+    type Err = OcrError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "flash" => Ok(Self::Flash),
+            "precise" => Ok(Self::Precise),
+            other => Err(OcrError::InvalidArgument(format!(
+                "Invalid OCR mode '{other}': expected 'flash' or 'precise'"
+            ))),
+        }
+    }
+}
+
+/// PP-OCRv5 recognition language pack selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OcrLangProfile {
+    /// Latin script (32 languages including Spanish, French, German, Portuguese).
+    #[default]
     Latin,
+    /// Multilingual CJK + Japanese + Latin pack.
     Multi,
+    /// East Slavic / Cyrillic pack.
     Cyrillic,
+    /// Automatic selection: runs Latin first and falls back to Multi when confidence is low.
     Auto,
 }
 
+impl FromStr for OcrLangProfile {
+    type Err = OcrError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "latin" => Ok(Self::Latin),
+            "multi" | "cjk" | "zh" | "ja" | "ch" => Ok(Self::Multi),
+            "cyrillic" | "eslav" | "ru" | "uk" | "bg" => Ok(Self::Cyrillic),
+            "auto" => Ok(Self::Auto),
+            other => Err(OcrError::InvalidArgument(format!(
+                "Invalid OCR language profile '{other}': expected 'latin', 'multi', 'cyrillic', or 'auto'"
+            ))),
+        }
+    }
+}
+
 impl OcrLangProfile {
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "multi" | "cjk" | "zh" | "ja" | "ch" => Self::Multi,
-            "cyrillic" | "eslav" | "ru" | "uk" | "bg" => Self::Cyrillic,
-            "auto" => Self::Auto,
-            _ => Self::Latin,
+    fn concrete_profile(self) -> Self {
+        match self {
+            Self::Auto => Self::Latin,
+            other => other,
         }
     }
 
@@ -92,7 +159,21 @@ impl OcrLangProfile {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Configuration options for headless [`OcrEngine`] and byte-based OCR APIs.
+#[derive(Debug, Clone, Default)]
+pub struct OcrOptions {
+    /// Speed vs. accuracy preset.
+    pub mode: OcrMode,
+    /// Execution provider selection (`Auto`, `Gpu`, or `Cpu`).
+    pub gpu_mode: GpuMode,
+    /// Language profile to use.
+    pub lang: OcrLangProfile,
+    /// Optional override for ONNX Runtime CPU intra-op threads (defaults to `available_parallelism().clamp(1, 8)`).
+    pub intra_threads: Option<usize>,
+}
+
+/// Structured result returned by OCR operations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrResult {
     pub text: String,
     pub pages: u32,
@@ -131,7 +212,9 @@ struct PageOcrData {
     mean_confidence: f32,
 }
 
-struct OcrEngine {
+/// Reusable, headless PP-OCRv5 engine instance holding ONNX Runtime sessions
+/// for text detection, orientation classification, and recognition.
+pub struct OcrEngine {
     det: Session,
     det_gpu: bool,
     cls: Session,
@@ -141,13 +224,94 @@ struct OcrEngine {
     rec_model_file: &'static str,
     rec_height: u32,
     keys: Vec<String>,
+    models_dir: PathBuf,
+    profile: OcrLangProfile,
+    intra_threads: Option<usize>,
     gpu_backend: &'static str,
     backend: String,
 }
 
-static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+impl OcrEngine {
+    /// Creates a new engine resolving models via [`resolve_models_dir`].
+    pub fn new(options: &OcrOptions) -> Result<Self, OcrError> {
+        let models_dir = resolve_models_dir()?;
+        Self::with_models_dir(models_dir, options)
+    }
+
+    /// Creates a new engine loading ONNX models and dictionaries from `models_dir`.
+    pub fn with_models_dir(
+        models_dir: impl AsRef<Path>,
+        options: &OcrOptions,
+    ) -> Result<Self, OcrError> {
+        let hw = detect_hardware(options.gpu_mode);
+        let want_gpu = hw.active_backend != "cpu";
+        create_engine_in_dir(
+            models_dir.as_ref(),
+            want_gpu,
+            options.lang,
+            options.intra_threads,
+        )
+    }
+
+    /// Returns the active inference backend (`"cpu"`, `"directml"`, `"cuda"`, `"openvino"`, or `"coreml"`).
+    pub fn backend(&self) -> &str {
+        &self.backend
+    }
+
+    /// Returns the concrete recognition language profile loaded by this engine.
+    pub fn profile(&self) -> OcrLangProfile {
+        self.profile
+    }
+
+    /// Runs OCR on an in-memory RGB image.
+    pub fn ocr_image(&mut self, img: &RgbImage, mode: OcrMode) -> Result<OcrResult, OcrError> {
+        let start = Instant::now();
+        let prep = preprocess_image_for_ocr(img);
+        let page_data = ocr_preprocessed_image(self, &prep, mode)?;
+        let text = postprocess_ocr_text(&page_data.full_text);
+        Ok(OcrResult {
+            text,
+            pages: 1,
+            backend: self.backend.clone(),
+            profile: self.profile.profile_id().to_string(),
+            duration_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// Decodes image bytes (PNG/JPEG/WebP/BMP/TIFF) and runs OCR.
+    pub fn ocr_image_bytes(&mut self, bytes: &[u8], mode: OcrMode) -> Result<OcrResult, OcrError> {
+        let img = image::load_from_memory(bytes)
+            .map_err(|e| OcrError::Image(format!("Failed to decode image bytes: {e}")))?
+            .to_rgb8();
+        self.ocr_image(&img, mode)
+    }
+
+    /// Renders PDF bytes via PDFium and runs OCR across all pages.
+    #[cfg(feature = "pdf")]
+    pub fn ocr_pdf_bytes(&mut self, pdf_bytes: &[u8], mode: OcrMode) -> Result<OcrResult, OcrError> {
+        let start = Instant::now();
+        let rendered = render_pdf_bytes_with_regions(pdf_bytes, mode.pdf_dpi())?;
+        let prepared: Vec<PreparedPage> = rendered.iter().map(prepare_page).collect();
+        let page_count = prepared.len() as u32;
+        let mut texts = Vec::with_capacity(prepared.len());
+        for page in &prepared {
+            texts.push(ocr_prepared_page(self, page, mode)?.full_text);
+        }
+        Ok(OcrResult {
+            text: format_multipage_text(texts),
+            pages: page_count,
+            backend: self.backend.clone(),
+            profile: self.profile.profile_id().to_string(),
+            duration_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+type EngineCacheKey = (bool, &'static str, Option<usize>);
+
+static ORT_ENV: OnceLock<Result<Environment, OcrError>> = OnceLock::new();
 static CUSTOM_MODELS_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
-static ENGINE_CACHE: OnceLock<Mutex<HashMap<(bool, &'static str), OcrEngine>>> = OnceLock::new();
+static ENGINE_CACHE: OnceLock<Mutex<HashMap<EngineCacheKey, OcrEngine>>> = OnceLock::new();
 
 /// Override the directory containing the PP-OCRv5 ONNX models and dictionaries.
 /// Clears any cached OCR sessions so the next call loads models from the new path.
@@ -163,17 +327,17 @@ pub fn set_models_dir<P: AsRef<Path>>(dir: P) {
     }
 }
 
-fn get_ort_env() -> Result<&'static Environment, String> {
+fn get_ort_env() -> Result<&'static Environment, OcrError> {
     let res = ORT_ENV.get_or_init(|| {
-        ort::init()
-            .with_name("ralvah-ocr")
-            .build()
-            .map_err(|e| format!("Failed to initialize ONNX Runtime environment: {e}"))
+        ort::init().with_name("ralvah-ocr").build().map_err(|e| {
+            OcrError::Inference(format!("Failed to initialize ONNX Runtime environment: {e}"))
+        })
     });
-    res.as_ref().map_err(|e| e.clone())
+    res.as_ref().map_err(Clone::clone)
 }
 
-pub fn resolve_models_dir() -> Result<PathBuf, String> {
+/// Locates the directory containing PP-OCRv5 ONNX weights and dictionaries.
+pub fn resolve_models_dir() -> Result<PathBuf, OcrError> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
     if let Some(slot) = CUSTOM_MODELS_DIR.get() {
@@ -210,21 +374,21 @@ pub fn resolve_models_dir() -> Result<PathBuf, String> {
         }
     }
 
-    Err(format!(
+    Err(OcrError::ModelNotFound(format!(
         "Could not locate PP-OCRv5 models directory (set RALVAH_MODELS_DIR or call ralvah_ocr::set_models_dir). Needs {DET_MODEL_FILE}, {CLS_MODEL_FILE}, and at least one language pack (latin/multi/cyrillic). Searched: {:?}",
         candidates
-    ))
+    )))
 }
 
-fn load_keys(path: &Path) -> Result<Vec<String>, String> {
+fn load_keys(path: &Path) -> Result<Vec<String>, OcrError> {
     let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read keys file {}: {e}", path.display()))?;
-    let keys: Vec<String> = raw
-        .split('\n')
-        .map(|s| s.trim_end_matches('\r').to_string())
-        .collect();
+        .map_err(|e| OcrError::Io(format!("Failed to read keys file {}: {e}", path.display())))?;
+    let keys: Vec<String> = raw.lines().map(str::to_string).collect();
     if keys.is_empty() {
-        return Err(format!("Keys file {} is empty", path.display()));
+        return Err(OcrError::ModelNotFound(format!(
+            "Keys file {} is empty",
+            path.display()
+        )));
     }
     Ok(keys)
 }
@@ -233,16 +397,21 @@ fn build_session(
     env: &Environment,
     model_path: &Path,
     want_gpu: bool,
-) -> Result<(Session, bool, &'static str), String> {
+    intra_threads: Option<usize>,
+) -> Result<(Session, bool, &'static str), OcrError> {
     if want_gpu {
         if let Some((session, ep_name)) = try_build_gpu_session(env, model_path) {
             return Ok((session, true, ep_name));
         }
     }
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 8))
-        .unwrap_or(4);
+    let threads = intra_threads
+        .map(|n| n.max(1))
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(4)
+        });
 
     let session = (|| -> ort::Result<Session> {
         let mut builder = Session::builder(env)?
@@ -250,31 +419,50 @@ fn build_session(
             .with_intra_threads(threads)?;
         builder.commit_from_file(model_path)
     })()
-    .map_err(|e| format!("Failed to load ONNX model {}: {e}", model_path.display()))?;
+    .map_err(|e| {
+        OcrError::Inference(format!(
+            "Failed to load ONNX model {}: {e}",
+            model_path.display()
+        ))
+    })?;
 
     Ok((session, false, "cpu"))
 }
 
-fn create_engine(want_gpu: bool, profile: OcrLangProfile) -> Result<OcrEngine, String> {
+fn create_engine_in_dir(
+    models_dir: &Path,
+    want_gpu: bool,
+    profile: OcrLangProfile,
+    intra_threads: Option<usize>,
+) -> Result<OcrEngine, OcrError> {
     let env = get_ort_env()?;
-    let models_dir = resolve_models_dir()?;
-    let (rec_file, keys_file) = profile.rec_and_keys();
+    let concrete = profile.concrete_profile();
+    let det_path = models_dir.join(DET_MODEL_FILE);
+    let cls_path = models_dir.join(CLS_MODEL_FILE);
+    if !det_path.is_file() || !cls_path.is_file() {
+        return Err(OcrError::ModelNotFound(format!(
+            "Missing core PP-OCRv5 models ({DET_MODEL_FILE} / {CLS_MODEL_FILE}) in {}",
+            models_dir.display()
+        )));
+    }
+
+    let (rec_file, keys_file) = concrete.rec_and_keys();
     let keys_path = models_dir.join(keys_file);
     let rec_path = models_dir.join(rec_file);
     if !rec_path.is_file() || !keys_path.is_file() {
-        return Err(format!(
+        return Err(OcrError::ModelNotFound(format!(
             "Missing PP-OCRv5 language pack '{}' ({} / {}) in {}",
-            profile.concrete_key(),
+            concrete.concrete_key(),
             rec_file,
             keys_file,
             models_dir.display()
-        ));
+        )));
     }
 
     let keys = load_keys(&keys_path)?;
-    let (det, det_gpu, det_ep) = build_session(env, &models_dir.join(DET_MODEL_FILE), want_gpu)?;
-    let (cls, cls_gpu, cls_ep) = build_session(env, &models_dir.join(CLS_MODEL_FILE), want_gpu)?;
-    let (rec, rec_gpu, rec_ep) = build_session(env, &rec_path, want_gpu)?;
+    let (det, det_gpu, det_ep) = build_session(env, &det_path, want_gpu, intra_threads)?;
+    let (cls, cls_gpu, cls_ep) = build_session(env, &cls_path, want_gpu, intra_threads)?;
+    let (rec, rec_gpu, rec_ep) = build_session(env, &rec_path, want_gpu, intra_threads)?;
 
     // Detect static recognition height (32 or 48) if specified by the ONNX input tensor.
     let mut rec_height = REC_DEFAULT_HEIGHT;
@@ -311,9 +499,21 @@ fn create_engine(want_gpu: bool, profile: OcrLangProfile) -> Result<OcrEngine, S
         rec_model_file: rec_file,
         rec_height,
         keys,
+        models_dir: models_dir.to_path_buf(),
+        profile: concrete,
+        intra_threads,
         gpu_backend,
         backend,
     })
+}
+
+fn create_engine(
+    want_gpu: bool,
+    profile: OcrLangProfile,
+    intra_threads: Option<usize>,
+) -> Result<OcrEngine, OcrError> {
+    let models_dir = resolve_models_dir()?;
+    create_engine_in_dir(&models_dir, want_gpu, profile, intra_threads)
 }
 
 fn refresh_engine_backend(engine: &mut OcrEngine) {
@@ -324,32 +524,41 @@ fn refresh_engine_backend(engine: &mut OcrEngine) {
     };
 }
 
-fn fallback_session_to_cpu(model_file: &str) -> Result<Session, String> {
+fn fallback_session_to_cpu(
+    models_dir: &Path,
+    model_file: &str,
+    intra_threads: Option<usize>,
+) -> Result<Session, OcrError> {
     let env = get_ort_env()?;
-    let models_dir = resolve_models_dir()?;
-    let (session, _, _) = build_session(env, &models_dir.join(model_file), false)?;
+    let (session, _, _) =
+        build_session(env, &models_dir.join(model_file), false, intra_threads)?;
     Ok(session)
 }
 
-fn with_engine<F, R>(gpu_mode: &str, profile: OcrLangProfile, f: F) -> Result<(R, String), String>
+fn with_engine<F, R>(
+    gpu_mode: GpuMode,
+    profile: OcrLangProfile,
+    intra_threads: Option<usize>,
+    f: F,
+) -> Result<(R, String), OcrError>
 where
-    F: FnOnce(&mut OcrEngine) -> Result<R, String>,
+    F: FnOnce(&mut OcrEngine) -> Result<R, OcrError>,
 {
     let hw = detect_hardware(gpu_mode);
     let want_gpu = hw.active_backend != "cpu";
-    let key = (want_gpu, profile.concrete_key());
+    let key = (want_gpu, profile.concrete_key(), intra_threads);
     let cache = ENGINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
     let mut guard = cache
         .lock()
-        .map_err(|_| "OCR engine mutex poisoned".to_string())?;
+        .map_err(|_| OcrError::Inference("OCR engine mutex poisoned".to_string()))?;
 
-    if !guard.contains_key(&key) {
-        let engine = create_engine(want_gpu, profile)?;
-        guard.insert(key, engine);
-    }
-
-    let engine = guard.get_mut(&key).unwrap();
+    let engine = match guard.entry(key) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            entry.insert(create_engine(want_gpu, profile, intra_threads)?)
+        }
+    };
     let result = f(engine)?;
     let backend = engine.backend.clone();
     Ok((result, backend))
@@ -372,13 +581,64 @@ fn is_supported_image_ext(path: &Path) -> bool {
     )
 }
 
-fn is_precise_mode(mode: &str) -> bool {
-    mode.trim().eq_ignore_ascii_case("precise")
-}
-
 struct RenderedPdfPage {
     image: RgbImage,
     image_regions: Vec<(u32, u32, u32, u32)>,
+}
+
+struct PreparedPage {
+    width: u32,
+    height: u32,
+    full_image: Option<RgbImage>,
+    residual_image: Option<RgbImage>,
+    region_crops: Vec<(u32, u32, RgbImage)>,
+}
+
+fn prepare_page(page: &RenderedPdfPage) -> PreparedPage {
+    let img = &page.image;
+    let img_w = img.width();
+    let img_h = img.height();
+
+    if page.image_regions.len() < 2 {
+        return PreparedPage {
+            width: img_w,
+            height: img_h,
+            full_image: Some(preprocess_image_for_ocr(img)),
+            residual_image: None,
+            region_crops: Vec::new(),
+        };
+    }
+
+    let mut residual = img.clone();
+    let white = image::Rgb([255u8, 255u8, 255u8]);
+    let mut region_crops = Vec::with_capacity(page.image_regions.len());
+
+    for &(rx0, ry0, rx1, ry1) in &page.image_regions {
+        let x0 = rx0.min(img_w);
+        let y0 = ry0.min(img_h);
+        let x1 = rx1.min(img_w);
+        let y1 = ry1.min(img_h);
+        let cw = x1.saturating_sub(x0);
+        let ch = y1.saturating_sub(y0);
+        if cw < 8 || ch < 8 {
+            continue;
+        }
+        for py in y0..y1 {
+            for px in x0..x1 {
+                residual.put_pixel(px, py, white);
+            }
+        }
+        let crop = img.view(x0, y0, cw, ch).to_image();
+        region_crops.push((x0, y0, preprocess_image_for_ocr(&crop)));
+    }
+
+    PreparedPage {
+        width: img_w,
+        height: img_h,
+        full_image: None,
+        residual_image: Some(preprocess_image_for_ocr(&residual)),
+        region_crops,
+    }
 }
 
 #[cfg(feature = "pdf")]
@@ -565,12 +825,10 @@ fn extract_page_image_regions_px(
 }
 
 #[cfg(feature = "pdf")]
-fn render_pdf_pages_with_regions(path: &Path, dpi: f32) -> Result<Vec<RenderedPdfPage>, String> {
-    let pdfium = ralvah_pdf::bind_pdfium()?;
-    let document = pdfium
-        .load_pdf_from_file(path, None)
-        .map_err(|e| format!("Failed to open PDF {}: {e}", path.display()))?;
-
+fn render_pdf_doc_with_regions(
+    document: &PdfDocument<'_>,
+    dpi: f32,
+) -> Result<Vec<RenderedPdfPage>, OcrError> {
     let mut pages = Vec::new();
     for page in document.pages().iter() {
         let width_pt = page.width().value;
@@ -580,10 +838,10 @@ fn render_pdf_pages_with_regions(path: &Path, dpi: f32) -> Result<Vec<RenderedPd
             .set_maximum_height(6000);
         let bitmap = page
             .render_with_config(&config)
-            .map_err(|e| format!("Failed to render PDF page: {e}"))?;
-        let dyn_img: DynamicImage = bitmap
-            .as_image()
-            .map_err(|e| format!("Failed to convert rendered PDF page to image: {e}"))?;
+            .map_err(|e| OcrError::Pdf(format!("Failed to render PDF page: {e}")))?;
+        let dyn_img: DynamicImage = bitmap.as_image().map_err(|e| {
+            OcrError::Image(format!("Failed to convert rendered PDF page to image: {e}"))
+        })?;
         let rgb = dyn_img.to_rgb8();
         let image_regions = extract_page_image_regions_px(&page, rgb.width(), rgb.height());
         pages.push(RenderedPdfPage {
@@ -595,30 +853,56 @@ fn render_pdf_pages_with_regions(path: &Path, dpi: f32) -> Result<Vec<RenderedPd
     Ok(pages)
 }
 
-fn load_input_pages(path: &Path, mode: &str) -> Result<Vec<RenderedPdfPage>, String> {
+#[cfg(feature = "pdf")]
+fn render_pdf_pages_with_regions(path: &Path, dpi: f32) -> Result<Vec<RenderedPdfPage>, OcrError> {
+    let pdfium = ralvah_pdf::bind_pdfium()?;
+    let document = pdfium
+        .load_pdf_from_file(path, None)
+        .map_err(|e| OcrError::Pdf(format!("Failed to open PDF {}: {e}", path.display())))?;
+    render_pdf_doc_with_regions(&document, dpi)
+}
+
+#[cfg(feature = "pdf")]
+fn render_pdf_bytes_with_regions(
+    pdf_bytes: &[u8],
+    dpi: f32,
+) -> Result<Vec<RenderedPdfPage>, OcrError> {
+    let pdfium = ralvah_pdf::bind_pdfium()?;
+    let document = pdfium
+        .load_pdf_from_byte_slice(pdf_bytes, None)
+        .map_err(|e| OcrError::Pdf(format!("Failed to open PDF bytes: {e}")))?;
+    render_pdf_doc_with_regions(&document, dpi)
+}
+
+fn load_input_pages(path: &Path, mode: OcrMode) -> Result<Vec<RenderedPdfPage>, OcrError> {
     if !path.is_file() {
-        return Err(format!("Input file does not exist: {}", path.display()));
+        return Err(OcrError::Io(format!(
+            "Input file does not exist: {}",
+            path.display()
+        )));
     }
     if is_pdf_path(path) {
         #[cfg(feature = "pdf")]
         {
-            let dpi = if is_precise_mode(mode) { 220.0 } else { 150.0 };
-            render_pdf_pages_with_regions(path, dpi)
+            render_pdf_pages_with_regions(path, mode.pdf_dpi())
         }
         #[cfg(not(feature = "pdf"))]
         {
             let _ = mode;
-            Err("PDF input requires the `pdf` feature in `ralvah-ocr`".to_string())
+            Err(OcrError::FeatureDisabled("pdf"))
         }
     } else if is_supported_image_ext(path) {
         let img = image::open(path)
-            .map_err(|e| format!("Failed to open image {}: {e}", path.display()))?;
+            .map_err(|e| OcrError::Image(format!("Failed to open image {}: {e}", path.display())))?;
         Ok(vec![RenderedPdfPage {
             image: img.to_rgb8(),
             image_regions: Vec::new(),
         }])
     } else {
-        Err(format!("Unsupported file format: {}", path.display()))
+        Err(OcrError::InvalidArgument(format!(
+            "Unsupported file format: {}",
+            path.display()
+        )))
     }
 }
 
@@ -886,11 +1170,20 @@ fn extract_oriented_crop(img: &RgbImage, dbox: &DetectedBox) -> RgbImage {
         return crop;
     }
 
-    let cx = dbox.x0.floor().max(0.0) as u32;
-    let cy = dbox.y0.floor().max(0.0) as u32;
-    let cw = (dbox.x1.ceil().min(img_w as f32) as u32).saturating_sub(cx);
-    let ch = (dbox.y1.ceil().min(img_h as f32) as u32).saturating_sub(cy);
-    img.view(cx, cy, cw.max(1), ch.max(1)).to_image()
+    if img_w == 0 || img_h == 0 {
+        return RgbImage::new(1, 1);
+    }
+    let cx = (dbox.x0.floor().max(0.0) as u32).min(img_w - 1);
+    let cy = (dbox.y0.floor().max(0.0) as u32).min(img_h - 1);
+    let cw = (dbox.x1.ceil().min(img_w as f32) as u32)
+        .saturating_sub(cx)
+        .max(1)
+        .min(img_w - cx);
+    let ch = (dbox.y1.ceil().min(img_h as f32) as u32)
+        .saturating_sub(cy)
+        .max(1)
+        .min(img_h - cy);
+    img.view(cx, cy, cw, ch).to_image()
 }
 
 // ---------------------------------------------------------------------------
@@ -1014,7 +1307,7 @@ fn detect_boxes(
     det_session: &mut Session,
     img: &RgbImage,
     limit_side: u32,
-) -> Result<Vec<DetectedBox>, String> {
+) -> Result<Vec<DetectedBox>, OcrError> {
     let orig_w = img.width();
     let orig_h = img.height();
     if orig_w == 0 || orig_h == 0 {
@@ -1055,27 +1348,43 @@ fn detect_boxes(
     }
 
     let input_tensor = Tensor::from_array(input)
-        .map_err(|e| format!("Failed to create detection input tensor: {e}"))?;
+        .map_err(|e| OcrError::Inference(format!("Failed to create detection input tensor: {e}")))?;
     let outputs = det_session
         .run(ort::inputs![input_tensor])
-        .map_err(|e| format!("DBNet detection inference failed: {e}"))?;
+        .map_err(|e| OcrError::Inference(format!("DBNet detection inference failed: {e}")))?;
 
-    let (shape, data) = outputs[0]
+    let first_output = outputs
+        .values()
+        .next()
+        .ok_or_else(|| OcrError::Inference("DBNet detection returned no output tensors".to_string()))?;
+    let (shape, data) = first_output
         .try_extract_tensor::<f32>()
-        .map_err(|e| format!("Failed to extract DBNet output tensor: {e}"))?;
+        .map_err(|e| OcrError::Inference(format!("Failed to extract DBNet output tensor: {e}")))?;
 
     let dims: &[i64] = shape;
     if dims.len() < 2 {
-        return Err(format!("Unexpected DBNet output rank: {dims:?}"));
+        return Err(OcrError::Inference(format!(
+            "Unexpected DBNet output rank: {dims:?}"
+        )));
     }
-    let out_h = dims[dims.len() - 2] as usize;
-    let out_w = dims[dims.len() - 1] as usize;
-    if out_h == 0 || out_w == 0 || data.len() < out_h * out_w {
+    let raw_h = dims[dims.len() - 2];
+    let raw_w = dims[dims.len() - 1];
+    if raw_h <= 0 || raw_w <= 0 {
+        return Ok(Vec::new());
+    }
+    let out_h = raw_h as usize;
+    let out_w = raw_w as usize;
+    let Some(pixel_count) = out_h.checked_mul(out_w) else {
+        return Err(OcrError::Inference(format!(
+            "DBNet output dimensions overflow: {out_h}x{out_w}"
+        )));
+    };
+    if pixel_count == 0 || data.len() < pixel_count {
         return Ok(Vec::new());
     }
 
-    let mut mask = vec![false; out_h * out_w];
-    for i in 0..(out_h * out_w) {
+    let mut mask = vec![false; pixel_count];
+    for i in 0..pixel_count {
         if data[i] > DET_THRESH {
             mask[i] = true;
         }
@@ -1202,11 +1511,11 @@ fn detect_boxes(
     Ok(boxes)
 }
 
-fn classify_and_rotate(cls_session: &mut Session, crop: &RgbImage) -> RgbImage {
+fn classify_and_rotate(cls_session: &mut Session, crop: &RgbImage) -> Result<RgbImage, OcrError> {
     let cw = crop.width();
     let ch = crop.height();
     if cw < 8 || ch < 8 || cw < ch {
-        return crop.clone();
+        return Ok(crop.clone());
     }
 
     let cls_h: u32 = 48;
@@ -1224,20 +1533,23 @@ fn classify_and_rotate(cls_session: &mut Session, crop: &RgbImage) -> RgbImage {
         }
     }
 
-    let Ok(tensor) = Tensor::from_array(input) else {
-        return crop.clone();
-    };
-    let Ok(outputs) = cls_session.run(ort::inputs![tensor]) else {
-        return crop.clone();
-    };
-    let Ok((_shape, data)) = outputs[0].try_extract_tensor::<f32>() else {
-        return crop.clone();
-    };
+    let tensor = Tensor::from_array(input)
+        .map_err(|e| OcrError::Inference(format!("Failed to create CLS input tensor: {e}")))?;
+    let outputs = cls_session
+        .run(ort::inputs![tensor])
+        .map_err(|e| OcrError::Inference(format!("CLS orientation inference failed: {e}")))?;
+    let first_output = outputs
+        .values()
+        .next()
+        .ok_or_else(|| OcrError::Inference("CLS classifier returned no output tensors".to_string()))?;
+    let (_shape, data) = first_output
+        .try_extract_tensor::<f32>()
+        .map_err(|e| OcrError::Inference(format!("Failed to extract CLS output tensor: {e}")))?;
 
     if data.len() >= 2 && data[1] > data[0] && data[1] > CLS_THRESH {
-        image::imageops::rotate180(crop)
+        Ok(image::imageops::rotate180(crop))
     } else {
-        crop.clone()
+        Ok(crop.clone())
     }
 }
 
@@ -1246,7 +1558,7 @@ fn recognize_crop(
     rec_height: u32,
     keys: &[String],
     crop: &RgbImage,
-) -> Result<(String, f32), String> {
+) -> Result<(String, f32), OcrError> {
     let cw = crop.width();
     let ch = crop.height();
     if cw < 2 || ch < 2 {
@@ -1270,22 +1582,38 @@ fn recognize_crop(
     }
 
     let input_tensor = Tensor::from_array(input)
-        .map_err(|e| format!("Failed to create recognition input tensor: {e}"))?;
+        .map_err(|e| OcrError::Inference(format!("Failed to create recognition input tensor: {e}")))?;
     let outputs = rec_session
         .run(ort::inputs![input_tensor])
-        .map_err(|e| format!("CRNN recognition inference failed: {e}"))?;
+        .map_err(|e| OcrError::Inference(format!("CRNN recognition inference failed: {e}")))?;
 
-    let (shape, data) = outputs[0]
+    let first_output = outputs
+        .values()
+        .next()
+        .ok_or_else(|| OcrError::Inference("CRNN recognition returned no output tensors".to_string()))?;
+    let (shape, data) = first_output
         .try_extract_tensor::<f32>()
-        .map_err(|e| format!("Failed to extract CRNN output tensor: {e}"))?;
+        .map_err(|e| OcrError::Inference(format!("Failed to extract CRNN output tensor: {e}")))?;
 
     let dims: &[i64] = shape;
     if dims.len() < 2 {
-        return Err(format!("Unexpected CRNN output rank: {dims:?}"));
+        return Err(OcrError::Inference(format!(
+            "Unexpected CRNN output rank: {dims:?}"
+        )));
     }
-    let time_steps = dims[dims.len() - 2] as usize;
-    let num_classes = dims[dims.len() - 1] as usize;
-    if time_steps == 0 || num_classes == 0 || data.len() < time_steps * num_classes {
+    let raw_t = dims[dims.len() - 2];
+    let raw_c = dims[dims.len() - 1];
+    if raw_t <= 0 || raw_c <= 0 {
+        return Ok((String::new(), 0.0));
+    }
+    let time_steps = raw_t as usize;
+    let num_classes = raw_c as usize;
+    let Some(total_elems) = time_steps.checked_mul(num_classes) else {
+        return Err(OcrError::Inference(format!(
+            "CRNN output dimensions overflow: {time_steps}x{num_classes}"
+        )));
+    };
+    if total_elems == 0 || data.len() < total_elems {
         return Ok((String::new(), 0.0));
     }
 
@@ -1459,13 +1787,65 @@ fn xy_cut_regions(boxes: Vec<TextBox>, min_x_gap: f32, min_y_gap: f32, depth: us
     vec![boxes]
 }
 
+fn sort_regions_in_reading_order(mut regions: Vec<Vec<TextBox>>) -> Vec<Vec<TextBox>> {
+    if regions.len() <= 1 {
+        return regions;
+    }
+
+    let mut bounded: Vec<(f32, f32, f32, Vec<TextBox>)> = regions
+        .drain(..)
+        .map(|reg| {
+            let min_x = reg.iter().map(|b| b.x0).fold(f32::INFINITY, f32::min);
+            let min_y = reg.iter().map(|b| b.y0).fold(f32::INFINITY, f32::min);
+            let max_y = reg.iter().map(|b| b.y1).fold(f32::NEG_INFINITY, f32::max);
+            (min_x, min_y, max_y, reg)
+        })
+        .collect();
+
+    bounded.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)));
+
+    // Group into horizontal bands deterministically (avoids non-transitive pairwise sort_by panics).
+    let mut bands: Vec<Vec<(f32, f32, f32, Vec<TextBox>)>> = Vec::new();
+    for item in bounded {
+        let (_x, y0, y1, _) = &item;
+        let h = (*y1 - *y0).max(1.0);
+        let target_band = bands.iter().position(|band| {
+            let band_y0 = band.iter().map(|r| r.1).fold(f32::INFINITY, f32::min);
+            let band_y1 = band.iter().map(|r| r.2).fold(f32::NEG_INFINITY, f32::max);
+            let band_h = (band_y1 - band_y0).max(1.0);
+            let overlap = (y1.min(band_y1) - y0.max(band_y0)).max(0.0);
+            overlap / h.min(band_h) > 0.35
+        });
+        if let Some(idx) = target_band {
+            bands[idx].push(item);
+        } else {
+            bands.push(vec![item]);
+        }
+    }
+
+    bands.sort_by(|a, b| {
+        let top_a = a.iter().map(|r| r.1).fold(f32::INFINITY, f32::min);
+        let top_b = b.iter().map(|r| r.1).fold(f32::INFINITY, f32::min);
+        top_a.total_cmp(&top_b)
+    });
+
+    let mut ordered_regions = Vec::with_capacity(bands.iter().map(Vec::len).sum());
+    for mut band in bands {
+        band.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        for (_, _, _, reg) in band {
+            ordered_regions.push(reg);
+        }
+    }
+    ordered_regions
+}
+
 fn sort_and_format_boxes(boxes: Vec<TextBox>) -> (Vec<TextBox>, String) {
     if boxes.is_empty() {
         return (boxes, String::new());
     }
 
     let mut heights: Vec<f32> = boxes.iter().map(|b| (b.y1 - b.y0).max(1.0)).collect();
-    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    heights.sort_by(|a, b| a.total_cmp(b));
     let median_h = heights[heights.len() / 2];
     let min_x_gap = (median_h * 2.6).max(36.0);
     let min_y_gap = (median_h * 1.85).max(28.0);
@@ -1475,24 +1855,7 @@ fn sort_and_format_boxes(boxes: Vec<TextBox>) -> (Vec<TextBox>, String) {
         return format_single_region_boxes(regions.pop().unwrap_or_default());
     }
 
-    // Sort leaf regions top-to-bottom (grouping overlapping vertical bands), then left-to-right.
-    let region_bounds = |reg: &[TextBox]| -> (f32, f32, f32) {
-        let min_x = reg.iter().map(|b| b.x0).fold(f32::INFINITY, f32::min);
-        let min_y = reg.iter().map(|b| b.y0).fold(f32::INFINITY, f32::min);
-        let max_y = reg.iter().map(|b| b.y1).fold(f32::NEG_INFINITY, f32::max);
-        (min_x, min_y, max_y)
-    };
-    regions.sort_by(|a, b| {
-        let (ax, ay0, ay1) = region_bounds(a);
-        let (bx, by0, by1) = region_bounds(b);
-        let overlap = (ay1.min(by1) - ay0.max(by0)).max(0.0);
-        let min_h = (ay1 - ay0).min(by1 - by0).max(1.0);
-        if overlap / min_h > 0.35 {
-            ax.partial_cmp(&bx).unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            ay0.partial_cmp(&by0).unwrap_or(std::cmp::Ordering::Equal)
-        }
-    });
+    let regions = sort_regions_in_reading_order(regions);
 
     let mut ordered = Vec::new();
     let mut blocks = Vec::new();
@@ -1507,14 +1870,17 @@ fn sort_and_format_boxes(boxes: Vec<TextBox>) -> (Vec<TextBox>, String) {
     (ordered, blocks.join("\n\n"))
 }
 
-fn ocr_image(engine: &mut OcrEngine, raw_img: &RgbImage, mode: &str) -> Result<PageOcrData, String> {
-    let prep = preprocess_image_for_ocr(raw_img);
-    let img = &prep;
-    let limit_side = if is_precise_mode(mode) { 1536 } else { 960 };
+fn ocr_preprocessed_image(
+    engine: &mut OcrEngine,
+    img: &RgbImage,
+    mode: OcrMode,
+) -> Result<PageOcrData, OcrError> {
+    let limit_side = mode.limit_side();
     let raw_boxes = match detect_boxes(&mut engine.det, img, limit_side) {
         Ok(b) => b,
         Err(_dml_err) if engine.det_gpu => {
-            engine.det = fallback_session_to_cpu(DET_MODEL_FILE)?;
+            engine.det =
+                fallback_session_to_cpu(&engine.models_dir, DET_MODEL_FILE, engine.intra_threads)?;
             engine.det_gpu = false;
             refresh_engine_backend(engine);
             detect_boxes(&mut engine.det, img, limit_side)?
@@ -1536,17 +1902,35 @@ fn ocr_image(engine: &mut OcrEngine, raw_img: &RgbImage, mode: &str) -> Result<P
         }
 
         let crop = extract_oriented_crop(img, &dbox);
-        let oriented = classify_and_rotate(&mut engine.cls, &crop);
-        let (text, confidence) = match recognize_crop(&mut engine.rec, engine.rec_height, &engine.keys, &oriented) {
-            Ok(r) => r,
-            Err(_dml_err) if engine.rec_gpu => {
-                engine.rec = fallback_session_to_cpu(engine.rec_model_file)?;
-                engine.rec_gpu = false;
+        let oriented = match classify_and_rotate(&mut engine.cls, &crop) {
+            Ok(o) => o,
+            Err(_gpu_err) if engine.cls_gpu => {
+                engine.cls = fallback_session_to_cpu(
+                    &engine.models_dir,
+                    CLS_MODEL_FILE,
+                    engine.intra_threads,
+                )?;
+                engine.cls_gpu = false;
                 refresh_engine_backend(engine);
-                recognize_crop(&mut engine.rec, engine.rec_height, &engine.keys, &oriented)?
+                classify_and_rotate(&mut engine.cls, &crop).unwrap_or_else(|_| crop.clone())
             }
-            Err(e) => return Err(e),
+            Err(_) => crop.clone(),
         };
+        let (text, confidence) =
+            match recognize_crop(&mut engine.rec, engine.rec_height, &engine.keys, &oriented) {
+                Ok(r) => r,
+                Err(_dml_err) if engine.rec_gpu => {
+                    engine.rec = fallback_session_to_cpu(
+                        &engine.models_dir,
+                        engine.rec_model_file,
+                        engine.intra_threads,
+                    )?;
+                    engine.rec_gpu = false;
+                    refresh_engine_backend(engine);
+                    recognize_crop(&mut engine.rec, engine.rec_height, &engine.keys, &oriented)?
+                }
+                Err(e) => return Err(e),
+            };
         let trimmed = text.trim().to_string();
 
         if !trimmed.is_empty() && confidence >= REC_CONF_THRESH {
@@ -1568,60 +1952,36 @@ fn ocr_image(engine: &mut OcrEngine, raw_img: &RgbImage, mode: &str) -> Result<P
         conf_sum / recognized.len() as f32
     };
     let (ordered, raw_text) = sort_and_format_boxes(recognized);
-    let full_text = postprocess_ocr_text(&raw_text);
     Ok(PageOcrData {
         width: img_w,
         height: img_h,
         boxes: ordered,
-        full_text,
+        full_text: raw_text,
         raw_box_count,
         mean_confidence,
     })
 }
 
-fn ocr_page_with_regions(
+fn ocr_prepared_page(
     engine: &mut OcrEngine,
-    page: &RenderedPdfPage,
-    mode: &str,
-) -> Result<PageOcrData, String> {
-    let img = &page.image;
-    if page.image_regions.len() < 2 {
-        return ocr_image(engine, img, mode);
+    page: &PreparedPage,
+    mode: OcrMode,
+) -> Result<PageOcrData, OcrError> {
+    if let Some(ref full_img) = page.full_image {
+        return ocr_preprocessed_image(engine, full_img, mode);
     }
 
-    let img_w = img.width();
-    let img_h = img.height();
     let mut all_boxes = Vec::new();
     let mut sections: Vec<String> = Vec::new();
     let mut region_blocks: Vec<String> = Vec::new();
     let mut total_raw = 0usize;
     let mut conf_sum = 0.0_f32;
 
-    let mut residual = img.clone();
-    let white = image::Rgb([255u8, 255u8, 255u8]);
-
-    for (idx, &(rx0, ry0, rx1, ry1)) in page.image_regions.iter().enumerate() {
-        let x0 = rx0.min(img_w);
-        let y0 = ry0.min(img_h);
-        let x1 = rx1.min(img_w);
-        let y1 = ry1.min(img_h);
-        let cw = x1.saturating_sub(x0);
-        let ch = y1.saturating_sub(y0);
-        if cw < 8 || ch < 8 {
-            continue;
-        }
-
-        for py in y0..y1 {
-            for px in x0..x1 {
-                residual.put_pixel(px, py, white);
-            }
-        }
-
-        let crop = img.view(x0, y0, cw, ch).to_image();
-        let crop_data = ocr_image(engine, &crop, mode)?;
+    for (idx, (x0, y0, crop)) in page.region_crops.iter().enumerate() {
+        let crop_data = ocr_preprocessed_image(engine, crop, mode)?;
         total_raw += crop_data.raw_box_count;
-        let ox = x0 as f32;
-        let oy = y0 as f32;
+        let ox = *x0 as f32;
+        let oy = *y0 as f32;
         for tb in crop_data.boxes {
             conf_sum += tb.confidence;
             all_boxes.push(TextBox {
@@ -1639,14 +1999,16 @@ fn ocr_page_with_regions(
         }
     }
 
-    let residual_data = ocr_image(engine, &residual, mode)?;
-    total_raw += residual_data.raw_box_count;
-    if !residual_data.full_text.trim().is_empty() {
-        sections.push(residual_data.full_text.trim().to_string());
-    }
-    for tb in residual_data.boxes {
-        conf_sum += tb.confidence;
-        all_boxes.push(tb);
+    if let Some(ref residual) = page.residual_image {
+        let residual_data = ocr_preprocessed_image(engine, residual, mode)?;
+        total_raw += residual_data.raw_box_count;
+        if !residual_data.full_text.trim().is_empty() {
+            sections.push(residual_data.full_text.trim().to_string());
+        }
+        for tb in residual_data.boxes {
+            conf_sum += tb.confidence;
+            all_boxes.push(tb);
+        }
     }
     sections.extend(region_blocks);
 
@@ -1655,13 +2017,12 @@ fn ocr_page_with_regions(
     } else {
         conf_sum / all_boxes.len() as f32
     };
-    let full_text = postprocess_ocr_text(&sections.join("\n\n"));
 
     Ok(PageOcrData {
-        width: img_w,
-        height: img_h,
+        width: page.width,
+        height: page.height,
         boxes: all_boxes,
-        full_text,
+        full_text: sections.join("\n\n"),
         raw_box_count: total_raw,
         mean_confidence,
     })
@@ -1704,15 +2065,16 @@ fn score_pages_quality(pages: &[PageOcrData]) -> (f32, usize, usize) {
 }
 
 fn run_pages_with_profile(
-    pages: &[RenderedPdfPage],
-    mode: &str,
-    gpu_mode: &str,
+    pages: &[PreparedPage],
+    mode: OcrMode,
+    gpu_mode: GpuMode,
     profile: OcrLangProfile,
-) -> Result<(Vec<PageOcrData>, String, String), String> {
-    let (data, backend) = with_engine(gpu_mode, profile, |engine| {
+    intra_threads: Option<usize>,
+) -> Result<(Vec<PageOcrData>, String, String), OcrError> {
+    let (data, backend) = with_engine(gpu_mode, profile, intra_threads, |engine| {
         let mut results = Vec::with_capacity(pages.len());
         for page in pages {
-            results.push(ocr_page_with_regions(engine, page, mode)?);
+            results.push(ocr_prepared_page(engine, page, mode)?);
         }
         Ok(results)
     })?;
@@ -1720,17 +2082,26 @@ fn run_pages_with_profile(
 }
 
 fn run_pages_auto_fallback(
-    pages: &[RenderedPdfPage],
-    mode: &str,
-    gpu_mode: &str,
-    requested: OcrLangProfile,
-) -> Result<(Vec<PageOcrData>, String, String), String> {
-    if requested != OcrLangProfile::Auto {
-        return run_pages_with_profile(pages, mode, gpu_mode, requested);
+    pages: &[PreparedPage],
+    options: &OcrOptions,
+) -> Result<(Vec<PageOcrData>, String, String), OcrError> {
+    if options.lang != OcrLangProfile::Auto {
+        return run_pages_with_profile(
+            pages,
+            options.mode,
+            options.gpu_mode,
+            options.lang,
+            options.intra_threads,
+        );
     }
 
-    let (latin_pages, latin_backend, latin_profile) =
-        run_pages_with_profile(pages, mode, gpu_mode, OcrLangProfile::Latin)?;
+    let (latin_pages, latin_backend, latin_profile) = run_pages_with_profile(
+        pages,
+        options.mode,
+        options.gpu_mode,
+        OcrLangProfile::Latin,
+        options.intra_threads,
+    )?;
     let (latin_conf, latin_kept, latin_raw) = score_pages_quality(&latin_pages);
 
     let needs_fallback =
@@ -1739,9 +2110,13 @@ fn run_pages_auto_fallback(
         return Ok((latin_pages, latin_backend, latin_profile));
     }
 
-    if let Ok((multi_pages, multi_backend, multi_profile)) =
-        run_pages_with_profile(pages, mode, gpu_mode, OcrLangProfile::Multi)
-    {
+    if let Ok((multi_pages, multi_backend, multi_profile)) = run_pages_with_profile(
+        pages,
+        options.mode,
+        options.gpu_mode,
+        OcrLangProfile::Multi,
+        options.intra_threads,
+    ) {
         let latin_chars: usize = latin_pages.iter().map(|p| p.full_text.chars().count()).sum();
         let multi_chars: usize = multi_pages.iter().map(|p| p.full_text.chars().count()).sum();
         let (multi_conf, _, _) = score_pages_quality(&multi_pages);
@@ -1755,25 +2130,78 @@ fn run_pages_auto_fallback(
     Ok((latin_pages, latin_backend, latin_profile))
 }
 
-pub fn run_ocr(path: &str, mode: &str, gpu_mode: &str) -> Result<OcrResult, String> {
-    run_ocr_with_lang(path, mode, gpu_mode, "latin")
+/// Runs OCR on an image or PDF file using the Latin language pack.
+pub fn run_ocr(
+    path: impl AsRef<Path>,
+    mode: OcrMode,
+    gpu_mode: GpuMode,
+) -> Result<OcrResult, OcrError> {
+    run_ocr_with_lang(path, mode, gpu_mode, OcrLangProfile::Latin)
 }
 
+/// Runs OCR on an image or PDF file with the specified language profile.
 pub fn run_ocr_with_lang(
-    path: &str,
-    mode: &str,
-    gpu_mode: &str,
-    lang: &str,
-) -> Result<OcrResult, String> {
+    path: impl AsRef<Path>,
+    mode: OcrMode,
+    gpu_mode: GpuMode,
+    lang: OcrLangProfile,
+) -> Result<OcrResult, OcrError> {
     let start = Instant::now();
-    let input_path = Path::new(path);
+    let input_path = path.as_ref();
     let pages = load_input_pages(input_path, mode)?;
-    let page_count = pages.len() as u32;
-    let profile = OcrLangProfile::parse(lang);
+    // Preprocess outside the global ENGINE_CACHE mutex to avoid blocking concurrent inference.
+    let prepared: Vec<PreparedPage> = pages.iter().map(prepare_page).collect();
+    let page_count = prepared.len() as u32;
+    let options = OcrOptions {
+        mode,
+        gpu_mode,
+        lang,
+        intra_threads: None,
+    };
 
-    let (pages_ocr, backend, used_profile) =
-        run_pages_auto_fallback(&pages, mode, gpu_mode, profile)?;
+    let (pages_ocr, backend, used_profile) = run_pages_auto_fallback(&prepared, &options)?;
+    let text = format_multipage_text(pages_ocr.into_iter().map(|p| p.full_text).collect());
 
+    Ok(OcrResult {
+        text,
+        pages: page_count,
+        backend,
+        profile: used_profile,
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+/// Decodes image bytes and runs OCR using the cached engine pool.
+pub fn ocr_image_bytes(bytes: &[u8], options: &OcrOptions) -> Result<OcrResult, OcrError> {
+    let start = Instant::now();
+    let rgb = image::load_from_memory(bytes)
+        .map_err(|e| OcrError::Image(format!("Failed to decode image bytes: {e}")))?
+        .to_rgb8();
+    let page = RenderedPdfPage {
+        image: rgb,
+        image_regions: Vec::new(),
+    };
+    let prepared = vec![prepare_page(&page)];
+    let (pages_ocr, backend, used_profile) = run_pages_auto_fallback(&prepared, options)?;
+    let text = format_multipage_text(pages_ocr.into_iter().map(|p| p.full_text).collect());
+
+    Ok(OcrResult {
+        text,
+        pages: 1,
+        backend,
+        profile: used_profile,
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+/// Renders PDF bytes via PDFium and runs OCR across all pages using the cached engine pool.
+#[cfg(feature = "pdf")]
+pub fn ocr_pdf_bytes(pdf_bytes: &[u8], options: &OcrOptions) -> Result<OcrResult, OcrError> {
+    let start = Instant::now();
+    let rendered = render_pdf_bytes_with_regions(pdf_bytes, options.mode.pdf_dpi())?;
+    let prepared: Vec<PreparedPage> = rendered.iter().map(prepare_page).collect();
+    let page_count = prepared.len() as u32;
+    let (pages_ocr, backend, used_profile) = run_pages_auto_fallback(&prepared, options)?;
     let text = format_multipage_text(pages_ocr.into_iter().map(|p| p.full_text).collect());
 
     Ok(OcrResult {
@@ -1853,7 +2281,7 @@ fn build_invisible_text_stream(
 }
 
 #[cfg(feature = "pdf")]
-fn ensure_helvetica_font(doc: &mut Document, page_id: ObjectId) -> Result<String, String> {
+fn ensure_helvetica_font(doc: &mut Document, page_id: ObjectId) -> Result<String, OcrError> {
     let font_name = "RalvahOcrF1";
     let mut font_dict = Dictionary::new();
     font_dict.set("Type", "Font");
@@ -1862,42 +2290,16 @@ fn ensure_helvetica_font(doc: &mut Document, page_id: ObjectId) -> Result<String
     font_dict.set("Encoding", "WinAnsiEncoding");
     let font_id = doc.add_object(font_dict);
 
-    let page_dict = doc
-        .get_object_mut(page_id)
-        .and_then(Object::as_dict_mut)
-        .map_err(|e| format!("Failed to access PDF page dictionary: {e}"))?;
-
-    if !page_dict.has(b"Resources") {
-        let mut resources = Dictionary::new();
-        let mut fonts = Dictionary::new();
-        fonts.set(font_name, font_id);
-        resources.set("Font", fonts);
-        page_dict.set("Resources", resources);
-        return Ok(font_name.to_string());
-    }
-
-    let res_obj = page_dict
-        .get(b"Resources")
-        .cloned()
-        .map_err(|e| format!("Failed to read page Resources: {e}"))?;
+    let res_obj = {
+        let page_dict = doc
+            .get_object(page_id)
+            .and_then(Object::as_dict)
+            .map_err(|e| OcrError::Pdf(format!("Failed to access PDF page dictionary: {e}")))?;
+        page_dict.get(b"Resources").ok().cloned()
+    };
 
     match res_obj {
-        Object::Reference(res_id) => {
-            let res_dict = doc
-                .get_object_mut(res_id)
-                .and_then(Object::as_dict_mut)
-                .map_err(|e| format!("Failed to access indirect Resources dict: {e}"))?;
-            insert_font_into_resources(res_dict, font_name, font_id);
-        }
-        Object::Dictionary(mut res_dict) => {
-            insert_font_into_resources(&mut res_dict, font_name, font_id);
-            let page_dict = doc
-                .get_object_mut(page_id)
-                .and_then(Object::as_dict_mut)
-                .map_err(|e| format!("Failed to update page dictionary: {e}"))?;
-            page_dict.set("Resources", res_dict);
-        }
-        _ => {
+        None => {
             let mut resources = Dictionary::new();
             let mut fonts = Dictionary::new();
             fonts.set(font_name, font_id);
@@ -1905,7 +2307,65 @@ fn ensure_helvetica_font(doc: &mut Document, page_id: ObjectId) -> Result<String
             let page_dict = doc
                 .get_object_mut(page_id)
                 .and_then(Object::as_dict_mut)
-                .map_err(|e| format!("Failed to replace page Resources: {e}"))?;
+                .map_err(|e| OcrError::Pdf(format!("Failed to access PDF page dictionary: {e}")))?;
+            page_dict.set("Resources", resources);
+        }
+        Some(Object::Reference(res_id)) => {
+            let font_entry = doc
+                .get_object(res_id)
+                .and_then(Object::as_dict)
+                .ok()
+                .and_then(|d| d.get(b"Font").ok().cloned());
+            match font_entry {
+                Some(Object::Reference(font_dict_id)) => {
+                    let fonts = doc
+                        .get_object_mut(font_dict_id)
+                        .and_then(Object::as_dict_mut)
+                        .map_err(|e| {
+                            OcrError::Pdf(format!("Failed to access indirect Font dict: {e}"))
+                        })?;
+                    fonts.set(font_name, font_id);
+                }
+                Some(Object::Dictionary(mut fonts)) => {
+                    fonts.set(font_name, font_id);
+                    let res_dict = doc
+                        .get_object_mut(res_id)
+                        .and_then(Object::as_dict_mut)
+                        .map_err(|e| {
+                            OcrError::Pdf(format!("Failed to access indirect Resources dict: {e}"))
+                        })?;
+                    res_dict.set("Font", fonts);
+                }
+                _ => {
+                    let mut fonts = Dictionary::new();
+                    fonts.set(font_name, font_id);
+                    let res_dict = doc
+                        .get_object_mut(res_id)
+                        .and_then(Object::as_dict_mut)
+                        .map_err(|e| {
+                            OcrError::Pdf(format!("Failed to access indirect Resources dict: {e}"))
+                        })?;
+                    res_dict.set("Font", fonts);
+                }
+            }
+        }
+        Some(Object::Dictionary(mut res_dict)) => {
+            insert_font_into_resources(doc, &mut res_dict, font_name, font_id)?;
+            let page_dict = doc
+                .get_object_mut(page_id)
+                .and_then(Object::as_dict_mut)
+                .map_err(|e| OcrError::Pdf(format!("Failed to update page dictionary: {e}")))?;
+            page_dict.set("Resources", res_dict);
+        }
+        Some(_) => {
+            let mut resources = Dictionary::new();
+            let mut fonts = Dictionary::new();
+            fonts.set(font_name, font_id);
+            resources.set("Font", fonts);
+            let page_dict = doc
+                .get_object_mut(page_id)
+                .and_then(Object::as_dict_mut)
+                .map_err(|e| OcrError::Pdf(format!("Failed to replace page Resources: {e}")))?;
             page_dict.set("Resources", resources);
         }
     }
@@ -1914,31 +2374,65 @@ fn ensure_helvetica_font(doc: &mut Document, page_id: ObjectId) -> Result<String
 }
 
 #[cfg(feature = "pdf")]
-fn insert_font_into_resources(res_dict: &mut Dictionary, font_name: &str, font_id: ObjectId) {
-    if let Ok(Object::Dictionary(fonts)) = res_dict.get_mut(b"Font") {
-        fonts.set(font_name, font_id);
-    } else {
-        let mut fonts = Dictionary::new();
-        fonts.set(font_name, font_id);
-        res_dict.set("Font", fonts);
+fn insert_font_into_resources(
+    doc: &mut Document,
+    res_dict: &mut Dictionary,
+    font_name: &str,
+    font_id: ObjectId,
+) -> Result<(), OcrError> {
+    match res_dict.get(b"Font").ok().cloned() {
+        Some(Object::Reference(font_dict_id)) => {
+            let fonts = doc
+                .get_object_mut(font_dict_id)
+                .and_then(Object::as_dict_mut)
+                .map_err(|e| OcrError::Pdf(format!("Failed to access indirect Font dict: {e}")))?;
+            fonts.set(font_name, font_id);
+        }
+        Some(Object::Dictionary(mut fonts)) => {
+            fonts.set(font_name, font_id);
+            res_dict.set("Font", fonts);
+        }
+        _ => {
+            let mut fonts = Dictionary::new();
+            fonts.set(font_name, font_id);
+            res_dict.set("Font", fonts);
+        }
     }
+    Ok(())
 }
 
 #[cfg(feature = "pdf")]
-fn get_page_mediabox(doc: &Document, page_id: ObjectId) -> [f32; 4] {
+fn parse_pdf_rect(arr: &[Object]) -> Option<[f32; 4]> {
+    if arr.len() < 4 {
+        return None;
+    }
+    let num = |o: &Object| -> f32 {
+        match o {
+            Object::Integer(i) => *i as f32,
+            Object::Real(f) => *f as f32,
+            _ => 0.0,
+        }
+    };
+    Some([num(&arr[0]), num(&arr[1]), num(&arr[2]), num(&arr[3])])
+}
+
+#[cfg(feature = "pdf")]
+fn find_inherited_box(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<[f32; 4]> {
     let mut current = Some(page_id);
     while let Some(id) = current {
         if let Ok(dict) = doc.get_dictionary(id) {
-            if let Ok(Object::Array(arr)) = dict.get(b"MediaBox") {
-                if arr.len() >= 4 {
-                    let num = |o: &Object| -> f32 {
-                        match o {
-                            Object::Integer(i) => *i as f32,
-                            Object::Real(f) => *f as f32,
-                            _ => 0.0,
-                        }
-                    };
-                    return [num(&arr[0]), num(&arr[1]), num(&arr[2]), num(&arr[3])];
+            if let Ok(obj) = dict.get(key) {
+                let rect = match obj {
+                    Object::Array(arr) => parse_pdf_rect(arr),
+                    Object::Reference(r) => doc
+                        .get_object(*r)
+                        .ok()
+                        .and_then(|o| o.as_array().ok())
+                        .and_then(|arr| parse_pdf_rect(arr)),
+                    _ => None,
+                };
+                if rect.is_some() {
+                    return rect;
                 }
             }
             current = dict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
@@ -1946,7 +2440,14 @@ fn get_page_mediabox(doc: &Document, page_id: ObjectId) -> [f32; 4] {
             break;
         }
     }
-    [0.0, 0.0, 612.0, 792.0]
+    None
+}
+
+#[cfg(feature = "pdf")]
+fn get_page_crop_or_mediabox(doc: &Document, page_id: ObjectId) -> [f32; 4] {
+    find_inherited_box(doc, page_id, b"CropBox")
+        .or_else(|| find_inherited_box(doc, page_id, b"MediaBox"))
+        .unwrap_or([0.0, 0.0, 612.0, 792.0])
 }
 
 #[cfg(feature = "pdf")]
@@ -1954,11 +2455,11 @@ fn save_image_as_searchable_pdf(
     img: &RgbImage,
     page_data: &PageOcrData,
     output_path: &Path,
-) -> Result<(), String> {
+) -> Result<(), OcrError> {
     let mut jpeg_bytes = Vec::new();
     DynamicImage::ImageRgb8(img.clone())
         .write_to(&mut Cursor::new(&mut jpeg_bytes), ImageFormat::Jpeg)
-        .map_err(|e| format!("Failed to encode image as JPEG: {e}"))?;
+        .map_err(|e| OcrError::Image(format!("Failed to encode image as JPEG: {e}")))?;
 
     let w_px = img.width();
     let h_px = img.height();
@@ -1985,7 +2486,8 @@ fn save_image_as_searchable_pdf(
     font_dict.set("Encoding", "WinAnsiEncoding");
     let font_id = doc.add_object(font_dict);
 
-    let mut content_bytes = format!("q\n{page_w:.2} 0 0 {page_h:.2} 0 0 cm\n/Im1 Do\nQ\n").into_bytes();
+    let mut content_bytes =
+        format!("q\n{page_w:.2} 0 0 {page_h:.2} 0 0 cm\n/Im1 Do\nQ\n").into_bytes();
     let text_bytes = build_invisible_text_stream(
         &page_data.boxes,
         page_data.width,
@@ -2030,110 +2532,153 @@ fn save_image_as_searchable_pdf(
     let catalog_id = doc.add_object(catalog);
     doc.trailer.set("Root", catalog_id);
 
-    doc.save(output_path)
-        .map_err(|e| format!("Failed to save searchable PDF {}: {e}", output_path.display()))?;
+    doc.save(output_path).map_err(|e| {
+        OcrError::Pdf(format!(
+            "Failed to save searchable PDF {}: {e}",
+            output_path.display()
+        ))
+    })?;
     Ok(())
 }
 
 #[cfg(feature = "pdf")]
-pub fn save_searchable_pdf(
-    path: &str,
-    output_path: &str,
-    mode: &str,
-    gpu_mode: &str,
-) -> Result<String, String> {
-    save_searchable_pdf_with_lang(path, output_path, mode, gpu_mode, "latin")
+fn apply_searchable_text_layers(
+    doc: &mut Document,
+    pages_ocr: &[PageOcrData],
+) -> Result<(), OcrError> {
+    let pages: BTreeMap<u32, ObjectId> = doc.get_pages();
+    for ((_page_num, page_id), page_data) in pages.into_iter().zip(pages_ocr.iter()) {
+        if page_data.boxes.is_empty() {
+            continue;
+        }
+        let font_name = ensure_helvetica_font(doc, page_id)?;
+        let [llx, lly, urx, ury] = get_page_crop_or_mediabox(doc, page_id);
+        let page_w = (urx - llx).abs().max(1.0);
+        let page_h = (ury - lly).abs().max(1.0);
+        let stream_bytes = build_invisible_text_stream(
+            &page_data.boxes,
+            page_data.width,
+            page_data.height,
+            llx.min(urx),
+            lly.min(ury),
+            page_w,
+            page_h,
+            &font_name,
+        );
+        if !stream_bytes.is_empty() {
+            doc.add_page_contents(page_id, stream_bytes)
+                .map_err(|e| OcrError::Pdf(format!("Failed to add OCR text layer to page: {e}")))?;
+        }
+    }
+    Ok(())
 }
 
+/// Generates a searchable PDF (invisible WinAnsi text layer) from an image or PDF using Latin OCR.
+#[cfg(feature = "pdf")]
+pub fn save_searchable_pdf(
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    mode: OcrMode,
+    gpu_mode: GpuMode,
+) -> Result<PathBuf, OcrError> {
+    save_searchable_pdf_with_lang(path, output_path, mode, gpu_mode, OcrLangProfile::Latin)
+}
+
+/// Generates a searchable PDF (invisible WinAnsi text layer) from an image or PDF.
 #[cfg(feature = "pdf")]
 pub fn save_searchable_pdf_with_lang(
-    path: &str,
-    output_path: &str,
-    mode: &str,
-    gpu_mode: &str,
-    lang: &str,
-) -> Result<String, String> {
-    let input_path = Path::new(path);
-    let out_path = Path::new(output_path);
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    mode: OcrMode,
+    gpu_mode: GpuMode,
+    lang: OcrLangProfile,
+) -> Result<PathBuf, OcrError> {
+    let input_path = path.as_ref();
+    let out_path = output_path.as_ref();
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create output directory: {e}"))?;
+            std::fs::create_dir_all(parent)?;
         }
     }
 
     let pages_input = load_input_pages(input_path, mode)?;
-    let profile = OcrLangProfile::parse(lang);
-    let (pages_ocr, _backend, _used_profile) =
-        run_pages_auto_fallback(&pages_input, mode, gpu_mode, profile)?;
+    let prepared: Vec<PreparedPage> = pages_input.iter().map(prepare_page).collect();
+    let options = OcrOptions {
+        mode,
+        gpu_mode,
+        lang,
+        intra_threads: None,
+    };
+    let (pages_ocr, _backend, _used_profile) = run_pages_auto_fallback(&prepared, &options)?;
 
     if is_pdf_path(input_path) {
         let mut doc = Document::load(input_path)
-            .map_err(|e| format!("Failed to load PDF {}: {e}", input_path.display()))?;
-        let pages: BTreeMap<u32, ObjectId> = doc.get_pages();
-
-        for ((_page_num, page_id), page_data) in pages.into_iter().zip(pages_ocr.iter()) {
-            if page_data.boxes.is_empty() {
-                continue;
-            }
-            let font_name = ensure_helvetica_font(&mut doc, page_id)?;
-            let [llx, lly, urx, ury] = get_page_mediabox(&doc, page_id);
-            let page_w = (urx - llx).abs().max(1.0);
-            let page_h = (ury - lly).abs().max(1.0);
-            let stream_bytes = build_invisible_text_stream(
-                &page_data.boxes,
-                page_data.width,
-                page_data.height,
-                llx.min(urx),
-                lly.min(ury),
-                page_w,
-                page_h,
-                &font_name,
-            );
-            if !stream_bytes.is_empty() {
-                doc.add_page_contents(page_id, stream_bytes)
-                    .map_err(|e| format!("Failed to add OCR text layer to page: {e}"))?;
-            }
-        }
-
-        doc.save(out_path)
-            .map_err(|e| format!("Failed to save searchable PDF {}: {e}", out_path.display()))?;
+            .map_err(|e| OcrError::Pdf(format!("Failed to load PDF {}: {e}", input_path.display())))?;
+        apply_searchable_text_layers(&mut doc, &pages_ocr)?;
+        doc.save(out_path).map_err(|e| {
+            OcrError::Pdf(format!(
+                "Failed to save searchable PDF {}: {e}",
+                out_path.display()
+            ))
+        })?;
     } else if let (Some(first_page), Some(page_data)) = (pages_input.first(), pages_ocr.first()) {
         save_image_as_searchable_pdf(&first_page.image, page_data, out_path)?;
     } else {
-        return Err("No pages or image content found for OCR".to_string());
+        return Err(OcrError::Image(
+            "No pages or image content found for OCR".to_string(),
+        ));
     }
 
-    Ok(output_path.to_string())
+    Ok(out_path.to_path_buf())
 }
 
+/// Adds an invisible searchable WinAnsi OCR text layer to PDF bytes in memory.
+#[cfg(feature = "pdf")]
+pub fn searchable_pdf_bytes(pdf_bytes: &[u8], options: &OcrOptions) -> Result<Vec<u8>, OcrError> {
+    let rendered = render_pdf_bytes_with_regions(pdf_bytes, options.mode.pdf_dpi())?;
+    let prepared: Vec<PreparedPage> = rendered.iter().map(prepare_page).collect();
+    let (pages_ocr, _backend, _used_profile) = run_pages_auto_fallback(&prepared, options)?;
+
+    let mut doc = Document::load_mem(pdf_bytes)
+        .map_err(|e| OcrError::Pdf(format!("Failed to load PDF bytes: {e}")))?;
+    apply_searchable_text_layers(&mut doc, &pages_ocr)?;
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out)
+        .map_err(|e| OcrError::Pdf(format!("Failed to serialize searchable PDF bytes: {e}")))?;
+    Ok(out)
+}
+
+/// Runs OCR on every supported file in `input_dir` and writes `<stem>.txt` outputs into `output_dir`.
 pub fn batch_ocr_folder(
-    input_dir: &str,
-    output_dir: &str,
-    mode: &str,
-    gpu_mode: &str,
-) -> Result<Vec<String>, String> {
-    batch_ocr_folder_with_lang(input_dir, output_dir, mode, gpu_mode, "latin")
+    input_dir: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    mode: OcrMode,
+    gpu_mode: GpuMode,
+) -> Result<Vec<PathBuf>, OcrError> {
+    batch_ocr_folder_with_lang(input_dir, output_dir, mode, gpu_mode, OcrLangProfile::Latin)
 }
 
+/// Runs OCR with the given language profile on every supported file in `input_dir`.
 pub fn batch_ocr_folder_with_lang(
-    input_dir: &str,
-    output_dir: &str,
-    mode: &str,
-    gpu_mode: &str,
-    lang: &str,
-) -> Result<Vec<String>, String> {
-    let in_dir = Path::new(input_dir);
+    input_dir: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    mode: OcrMode,
+    gpu_mode: GpuMode,
+    lang: OcrLangProfile,
+) -> Result<Vec<PathBuf>, OcrError> {
+    let in_dir = input_dir.as_ref();
     if !in_dir.is_dir() {
-        return Err(format!("Input directory does not exist: {input_dir}"));
+        return Err(OcrError::Io(format!(
+            "Input directory does not exist: {}",
+            in_dir.display()
+        )));
     }
 
-    let out_dir = Path::new(output_dir);
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| format!("Failed to create output directory {output_dir}: {e}"))?;
+    let out_dir = output_dir.as_ref();
+    std::fs::create_dir_all(out_dir)?;
 
-    let mut files: Vec<PathBuf> = std::fs::read_dir(in_dir)
-        .map_err(|e| format!("Failed to read input directory {input_dir}: {e}"))?
+    let mut files: Vec<PathBuf> = std::fs::read_dir(in_dir)?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .filter(|p| {
             if !p.is_file() {
@@ -2155,10 +2700,9 @@ pub fn batch_ocr_folder_with_lang(
             .and_then(|s| s.to_str())
             .unwrap_or("output");
         let out_file = out_dir.join(format!("{stem}.txt"));
-        let res = run_ocr_with_lang(&file.to_string_lossy(), mode, gpu_mode, lang)?;
-        std::fs::write(&out_file, &res.text)
-            .map_err(|e| format!("Failed to write {}: {e}", out_file.display()))?;
-        output_paths.push(out_file.to_string_lossy().to_string());
+        let res = run_ocr_with_lang(&file, mode, gpu_mode, lang)?;
+        std::fs::write(&out_file, &res.text)?;
+        output_paths.push(out_file);
     }
 
     Ok(output_paths)
@@ -2302,8 +2846,13 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("ralvah_es_ocr_{}.pdf", uuid::Uuid::new_v4()));
         doc.save(&tmp).unwrap();
 
-        let res = run_ocr_with_lang(&tmp.to_string_lossy(), "precise", "auto", "latin")
-            .expect("Spanish PP-OCRv5 latin OCR should succeed");
+        let res = run_ocr_with_lang(
+            &tmp,
+            OcrMode::Precise,
+            GpuMode::Auto,
+            OcrLangProfile::Latin,
+        )
+        .expect("Spanish PP-OCRv5 latin OCR should succeed");
         let _ = std::fs::remove_file(&tmp);
         println!("ES_OCR_RESULT={res:#?}");
         assert_eq!(res.profile, "ppocrv5-latin");
@@ -2377,7 +2926,7 @@ mod tests {
         smoothed.save(&png_path).unwrap();
 
         // Run OCR on the rendered PNG image
-        let result = run_ocr(&png_path.to_string_lossy(), "flash", "auto")
+        let result = run_ocr(&png_path, OcrMode::Flash, GpuMode::Auto)
             .expect("OCR should succeed on synthetic image");
         println!("OCR Result: {result:#?}");
 
@@ -2390,18 +2939,48 @@ mod tests {
             result.text
         );
 
+        // Verify byte API + headless OcrEngine API
+        let png_bytes = std::fs::read(&png_path).unwrap();
+        let bytes_res = ocr_image_bytes(
+            &png_bytes,
+            &OcrOptions {
+                mode: OcrMode::Flash,
+                gpu_mode: GpuMode::Auto,
+                lang: OcrLangProfile::Latin,
+                intra_threads: Some(2),
+            },
+        )
+        .expect("ocr_image_bytes should succeed");
+        assert_eq!(bytes_res.pages, 1);
+        assert!(!bytes_res.text.trim().is_empty());
+
+        let mut engine = OcrEngine::new(&OcrOptions {
+            mode: OcrMode::Flash,
+            gpu_mode: GpuMode::Cpu,
+            lang: OcrLangProfile::Latin,
+            intra_threads: Some(2),
+        })
+        .expect("OcrEngine::new should succeed");
+        assert_eq!(engine.backend(), "cpu");
+        assert_eq!(engine.profile(), OcrLangProfile::Latin);
+        let engine_res = engine
+            .ocr_image_bytes(&png_bytes, OcrMode::Flash)
+            .expect("OcrEngine::ocr_image_bytes should succeed");
+        assert_eq!(engine_res.pages, 1);
+        assert!(!engine_res.text.trim().is_empty());
+
         // Also verify searchable PDF generation works cleanly
         #[cfg(feature = "pdf")]
         {
             let out_pdf = save_searchable_pdf(
-                &png_path.to_string_lossy(),
-                &searchable_pdf_path.to_string_lossy(),
-                "flash",
-                "auto",
+                &png_path,
+                &searchable_pdf_path,
+                OcrMode::Flash,
+                GpuMode::Auto,
             )
             .expect("save_searchable_pdf should succeed");
-            assert!(Path::new(&out_pdf).is_file());
-            println!("Saved searchable PDF: {out_pdf}");
+            assert!(out_pdf.is_file());
+            println!("Saved searchable PDF: {}", out_pdf.display());
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -2423,17 +3002,42 @@ mod tests {
         let second_str = second_pdf.to_string_lossy().to_string();
 
         // 1. Initialize global PDFium first via ralvah-pdf
-        let info = ralvah_pdf::pdf_info(&src_str).expect("pdf_info failed");
+        let info = ralvah_pdf::pdf_info(&src_pdf).expect("pdf_info failed");
         assert_eq!(info.page_count, 2);
 
         // 2. OCR on PDF (must NOT fail with PdfiumLibraryBindingsAlreadyInitialized!)
-        let ocr_pdf = run_ocr(&src_str, "flash", "auto").expect("OCR on PDF failed");
+        let ocr_pdf = run_ocr(&src_pdf, OcrMode::Flash, GpuMode::Auto).expect("OCR on PDF failed");
         assert_eq!(ocr_pdf.pages, 2);
         assert!(!ocr_pdf.text.trim().is_empty(), "OCR text on PDF should be non-empty");
 
+        // 2b. Byte-based PDF OCR and searchable PDF bytes
+        let pdf_bytes = std::fs::read(&src_pdf).unwrap();
+        let ocr_bytes_res = ocr_pdf_bytes(
+            &pdf_bytes,
+            &OcrOptions {
+                mode: OcrMode::Flash,
+                gpu_mode: GpuMode::Auto,
+                lang: OcrLangProfile::Latin,
+                intra_threads: None,
+            },
+        )
+        .expect("ocr_pdf_bytes failed");
+        assert_eq!(ocr_bytes_res.pages, 2);
+        let spdf_bytes = searchable_pdf_bytes(
+            &pdf_bytes,
+            &OcrOptions {
+                mode: OcrMode::Flash,
+                gpu_mode: GpuMode::Auto,
+                lang: OcrLangProfile::Latin,
+                intra_threads: None,
+            },
+        )
+        .expect("searchable_pdf_bytes failed");
+        assert!(spdf_bytes.starts_with(b"%PDF-"));
+
         // 3. Searchable PDF from PDF
         let spdf_out = tmp.join("searchable_from_pdf.pdf");
-        save_searchable_pdf(&src_str, &spdf_out.to_string_lossy(), "flash", "auto")
+        save_searchable_pdf(&src_pdf, &spdf_out, OcrMode::Flash, GpuMode::Auto)
             .expect("save_searchable_pdf on PDF failed");
         assert!(spdf_out.is_file());
 
@@ -2445,42 +3049,37 @@ mod tests {
         let png_img = batch_in.join("pic.png");
         let img = RgbImage::from_pixel(240, 120, image::Rgb([255, 255, 255]));
         img.save(&png_img).unwrap();
-        let batch_files = batch_ocr_folder(
-            &batch_in.to_string_lossy(),
-            &batch_out.to_string_lossy(),
-            "flash",
-            "auto",
-        )
-        .expect("batch_ocr_folder failed");
+        let batch_files = batch_ocr_folder(&batch_in, &batch_out, OcrMode::Flash, GpuMode::Auto)
+            .expect("batch_ocr_folder failed");
         assert_eq!(batch_files.len(), 2);
 
         // 5. Verify interoperability with ralvah-pdf operations
         let merged = tmp.join("merged.pdf");
-        ralvah_pdf::merge_pdfs(&[src_str.clone(), second_str.clone()], &merged.to_string_lossy())
+        ralvah_pdf::merge_pdfs(&[src_pdf.as_path(), second_pdf.as_path()], &merged)
             .expect("merge_pdfs failed");
-        assert_eq!(ralvah_pdf::pdf_info(&merged.to_string_lossy()).unwrap().page_count, 3);
+        assert_eq!(ralvah_pdf::pdf_info(&merged).unwrap().page_count, 3);
 
         let split_dir = tmp.join("split");
         let split_files = ralvah_pdf::split_pdf(
-            &merged.to_string_lossy(),
-            &split_dir.to_string_lossy(),
-            "ranges",
-            Some("1-2,3"),
+            &merged,
+            &split_dir,
+            ralvah_pdf::SplitMode::Ranges("1-2,3"),
         )
         .expect("split_pdf failed");
         assert_eq!(split_files.len(), 2);
 
         let rotated = tmp.join("rotated.pdf");
-        ralvah_pdf::rotate_pdf(&src_str, &rotated.to_string_lossy(), 90, Some("1"))
-            .expect("rotate_pdf failed");
+        ralvah_pdf::rotate_pdf(&src_pdf, &rotated, 90, Some("1")).expect("rotate_pdf failed");
 
         let organized = tmp.join("organized.pdf");
-        let mut rots = HashMap::new();
-        rots.insert("2".to_string(), 90);
-        rots.insert("3".to_string(), 180);
-        ralvah_pdf::organize_pdf(&src_str, &organized.to_string_lossy(), &[2, 1, 1], Some(&rots))
+        let mut rots: HashMap<usize, i64> = HashMap::new();
+        rots.insert(2, 90);
+        rots.insert(3, 180);
+        ralvah_pdf::organize_pdf(&src_pdf, &organized, &[2, 1, 1], Some(&rots))
             .expect("organize_pdf failed");
 
+        let _ = src_str;
+        let _ = second_str;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -2617,7 +3216,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("ralvah_multi_img_ocr_{}.pdf", uuid::Uuid::new_v4()));
         doc.save(&tmp).unwrap();
 
-        let result = run_ocr(&tmp.to_string_lossy(), "flash", "auto")
+        let result = run_ocr(&tmp, OcrMode::Flash, GpuMode::Auto)
             .expect("multi-image OCR should succeed");
         let _ = std::fs::remove_file(&tmp);
 
@@ -2640,8 +3239,122 @@ mod tests {
     fn test_pdf_input_requires_pdf_feature() {
         let tmp = std::env::temp_dir().join(format!("ralvah_no_pdf_{}.pdf", uuid::Uuid::new_v4()));
         std::fs::write(&tmp, b"%PDF-1.4\n").unwrap();
-        let err = run_ocr(&tmp.to_string_lossy(), "flash", "cpu").unwrap_err();
+        let err = run_ocr(&tmp, OcrMode::Flash, GpuMode::Cpu).unwrap_err();
         let _ = std::fs::remove_file(&tmp);
-        assert!(err.contains("pdf"), "Expected error mentioning pdf feature, got: {err}");
+        assert_eq!(err, OcrError::FeatureDisabled("pdf"));
+    }
+
+    #[test]
+    fn test_enum_from_str() {
+        assert_eq!(OcrMode::from_str("flash"), Ok(OcrMode::Flash));
+        assert_eq!(OcrMode::from_str("PRECISE"), Ok(OcrMode::Precise));
+        assert!(matches!(
+            OcrMode::from_str("turbo"),
+            Err(OcrError::InvalidArgument(_))
+        ));
+
+        assert_eq!(GpuMode::from_str("auto"), Ok(GpuMode::Auto));
+        assert_eq!(GpuMode::from_str("GPU"), Ok(GpuMode::Gpu));
+        assert_eq!(GpuMode::from_str(" cpu "), Ok(GpuMode::Cpu));
+        assert!(matches!(
+            GpuMode::from_str("tpu"),
+            Err(OcrError::InvalidArgument(_))
+        ));
+
+        assert_eq!(OcrLangProfile::from_str("latin"), Ok(OcrLangProfile::Latin));
+        assert_eq!(OcrLangProfile::from_str("CJK"), Ok(OcrLangProfile::Multi));
+        assert_eq!(
+            OcrLangProfile::from_str("ru"),
+            Ok(OcrLangProfile::Cyrillic)
+        );
+        assert_eq!(OcrLangProfile::from_str("auto"), Ok(OcrLangProfile::Auto));
+        assert!(matches!(
+            OcrLangProfile::from_str("klingon"),
+            Err(OcrError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn test_load_keys_ignores_trailing_newline() {
+        let tmp = std::env::temp_dir().join(format!("ralvah_keys_{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, "a\r\nb\nc\n").unwrap();
+        let keys = load_keys(&tmp).expect("load_keys should succeed");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(keys, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_sort_regions_non_transitive_sidebar_and_stacked_blocks() {
+        let tb = |x0, y0, x1, y1, text: &str| TextBox {
+            x0,
+            y0,
+            x1,
+            y1,
+            text: text.to_string(),
+            confidence: 0.99,
+        };
+        // Classic non-transitive overlap pattern:
+        // top block overlaps sidebar (>35% of top block height)
+        // bottom block overlaps sidebar (>35% of bottom block height)
+        // top block and bottom block do NOT overlap each other.
+        let top_left = vec![tb(20.0, 10.0, 180.0, 80.0, "TOP")];
+        let bottom_left = vec![tb(20.0, 140.0, 180.0, 210.0, "BOTTOM")];
+        let sidebar = vec![tb(240.0, 10.0, 380.0, 210.0, "SIDEBAR")];
+
+        let sorted = sort_regions_in_reading_order(vec![bottom_left, sidebar, top_left]);
+        let labels: Vec<&str> = sorted
+            .iter()
+            .map(|r| r[0].text.as_str())
+            .collect();
+        assert_eq!(labels.len(), 3);
+        assert!(labels.contains(&"TOP") && labels.contains(&"BOTTOM") && labels.contains(&"SIDEBAR"));
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn test_indirect_font_dict_and_cropbox_preference() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+
+        let mut existing_font = Dictionary::new();
+        existing_font.set("Type", "Font");
+        existing_font.set("Subtype", "Type1");
+        existing_font.set("BaseFont", "Courier");
+        let existing_font_id = doc.add_object(existing_font);
+
+        let mut font_map = Dictionary::new();
+        font_map.set("OrigF1", existing_font_id);
+        let font_map_id = doc.add_object(font_map);
+
+        let mut resources = Dictionary::new();
+        resources.set("Font", font_map_id);
+
+        let mut page_dict = Dictionary::new();
+        page_dict.set("Type", "Page");
+        page_dict.set("Parent", pages_id);
+        page_dict.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+        page_dict.set("CropBox", vec![18.into(), 24.into(), 594.into(), 768.into()]);
+        page_dict.set("Resources", resources);
+        let page_id = doc.add_object(page_dict);
+
+        let mut pages_dict = Dictionary::new();
+        pages_dict.set("Type", "Pages");
+        pages_dict.set("Kids", vec![page_id.into()]);
+        pages_dict.set("Count", 1i64);
+        doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+        let box_rect = get_page_crop_or_mediabox(&doc, page_id);
+        assert_eq!(box_rect, [18.0, 24.0, 594.0, 768.0]);
+
+        let added = ensure_helvetica_font(&mut doc, page_id).expect("ensure_helvetica_font failed");
+        let updated_fonts = doc.get_dictionary(font_map_id).unwrap();
+        assert!(
+            updated_fonts.has(b"OrigF1"),
+            "Indirect /Font dict must preserve existing fonts"
+        );
+        assert!(
+            updated_fonts.has(added.as_bytes()),
+            "Indirect /Font dict must contain newly inserted OCR font"
+        );
     }
 }

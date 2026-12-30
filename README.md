@@ -24,6 +24,7 @@ You can also mix individual features, e.g. `ralvah-ocr` with `["directml"]` (Win
 - **PDFium (`ralvah-pdf` / `ralvah-ocr --features pdf` / `ralvah-office --features pdf-import`):** install `libpdfium.so` (`chromium/7881`+ ABI) in `/usr/local/lib` or `/usr/lib/x86_64-linux-gnu`, add its dir to `LD_LIBRARY_PATH`, or set `RALVAH_PDFIUM_PATH`.
 - **ONNX Runtime (`ralvah-ocr`):** default builds use CPU and work out of the box on Linux/macOS; enable `cuda`/`openvino` for GPU or `load-dynamic` in air-gapped Docker builds. Point `RALVAH_MODELS_DIR` to the downloaded PP-OCRv5 directory (requires `det` + `cls` + at least one language pack).
 - **Fonts (`ralvah-office --features pdf-export`):** install `fonts-liberation`, `fonts-dejavu-core`, `fonts-crosextra-carlito`, `fonts-crosextra-caladea`, or pass `RALVAH_FONTS_DIR="/app/fonts:/extra/fonts"` (OS PATH separator `:` / `;` and commas are supported).
+- **In-memory APIs (`Ralvah-Headless`):** all three crates expose byte-slice APIs (`*_bytes`), typed errors (`PdfError` / `OcrError` / `OfficeError`), and an owned `ralvah_ocr::OcrEngine` for concurrent server worker pools.
 
 ## License & Third-Party Assets
 

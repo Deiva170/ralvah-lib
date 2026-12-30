@@ -15,6 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux fonts for pure-Rust PDF export tests
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y fonts-liberation fonts-dejavu-core
       - name: Check workspace & examples (cross-platform defaults)
         run: cargo check --workspace --examples
       - name: Check decoupled feature matrix
@@ -34,17 +37,43 @@ jobs:
           cargo doc -p ralvah-office --no-default-features --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
-      - name: Run pure-Rust unit tests (no external assets)
+      - name: Run asset-free pure-Rust unit & doc tests
         run: |
-          cargo test -p ralvah-pdf --lib -- --skip test_benchmark
+          cargo test -p ralvah-pdf --lib platform::tests
+          cargo test -p ralvah-pdf --lib ops::tests::test_merge_split_rotate_organize_crop
+          cargo test -p ralvah-pdf --lib ops::tests::test_protect_and_unlock_pdf
+          cargo test -p ralvah-pdf --lib ops::tests::test_byte_apis_and_enum_parsing
+          cargo test -p ralvah-pdf --lib ops::tests::test_compress_ignores_negative_image_dimensions
+          cargo test -p ralvah-pdf --lib layout::tests::test_clean_pdf_font_family_unicode_safe
           cargo test -p ralvah-ocr --lib test_postprocess_dehyphenation_and_punctuation
           cargo test -p ralvah-ocr --lib test_preprocess_deskew_and_shadow_cleanup
           cargo test -p ralvah-ocr --lib test_xy_cut_separates_side_by_side_blocks
+          cargo test -p ralvah-ocr --lib test_enum_from_str
+          cargo test -p ralvah-ocr --lib test_load_keys_ignores_trailing_newline
+          cargo test -p ralvah-ocr --lib test_sort_regions_non_transitive_sidebar_and_stacked_blocks
+          cargo test -p ralvah-ocr --lib test_indirect_font_dict_and_cropbox_preference
           cargo test -p ralvah-ocr --lib hardware::tests::test_detect_hardware
           cargo test -p ralvah-ocr --no-default-features --lib test_postprocess_dehyphenation_and_punctuation
           cargo test -p ralvah-ocr --no-default-features --lib test_pdf_input_requires_pdf_feature
           cargo test -p ralvah-ocr --no-default-features --lib hardware::tests::test_detect_hardware
-          cargo test -p ralvah-office --lib test_docx
-          cargo test -p ralvah-office --lib pdf_render::tests::test_split_font_dirs_handles_os_separator_and_commas
-          cargo test -p ralvah-office --no-default-features --lib
-          cargo test -p ralvah-office --no-default-features --features pdf-export --lib test_pdf_export_standalone_without_pdf_import
+          cargo test -p ralvah-office --no-default-features
+          cargo test -p ralvah-office --no-default-features --features pdf-export
+          cargo test --doc --workspace
+
+  ubuntu-pdfium:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux fonts
+        run: sudo apt-get update && sudo apt-get install -y fonts-liberation fonts-dejavu-core
+      - name: Install PDFium (chromium/7881) for Linux x64
+        run: |
+          mkdir -p "$RUNNER_TEMP/pdfium"
+          curl -fsSL https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F7881/pdfium-linux-x64.tgz \
+            | tar -xz -C "$RUNNER_TEMP/pdfium"
+          echo "RALVAH_PDFIUM_PATH=$RUNNER_TEMP/pdfium/lib/libpdfium.so" >> "$GITHUB_ENV"
+      - name: Run full ralvah-pdf tests on Ubuntu
+        run: cargo test -p ralvah-pdf
+      - name: Run full ralvah-office tests on Ubuntu
+        run: cargo test -p ralvah-office

@@ -1,3 +1,4 @@
+use crate::error::{PdfError, PdfResult};
 use crate::ops::bind_pdfium;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -11,6 +12,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Cursor;
+use std::path::Path;
 use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
@@ -40,7 +42,7 @@ impl Default for PageLayoutMeta {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableBorderStyle {
     None,
     HorizontalOnly,
@@ -57,19 +59,19 @@ impl TableBorderStyle {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedCell {
     pub text: String,
     pub bg_color_hex: Option<String>,
     pub text_color_hex: Option<String>,
     pub is_header: bool,
     pub bold: bool,
-    pub align: &'static str,
+    pub align: String,
     pub colspan: usize,
     pub rowspan: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedTable {
     pub col_widths_pct: Vec<f32>,
     pub border_style: TableBorderStyle,
@@ -78,7 +80,7 @@ pub struct ExtractedTable {
     pub rows: Vec<Vec<ExtractedCell>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PptxElement {
     Rect {
         x_pt: f32,
@@ -100,7 +102,7 @@ pub enum PptxElement {
         color_hex: String,
         bold: bool,
         italic: bool,
-        align: &'static str,
+        align: String,
     },
     Image {
         x_pt: f32,
@@ -111,7 +113,7 @@ pub enum PptxElement {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PptxPageSlide {
     pub page_index: usize,
     pub width_pt: f32,
@@ -119,14 +121,14 @@ pub struct PptxPageSlide {
     pub elements: Vec<PptxElement>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct XlsxPageTables {
     pub page_index: usize,
     pub tables: Vec<ExtractedTable>,
     pub fallback_rows: Vec<Vec<String>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedPageModel {
     pub page_index: usize,
     pub width_pt: f32,
@@ -135,7 +137,7 @@ pub struct ExtractedPageModel {
     pub tables: Vec<ExtractedTable>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PdfVisualDocument {
     pub html: String,
     pub page_meta: PageLayoutMeta,
@@ -377,7 +379,6 @@ pub fn clean_pdf_font_family(raw_name: &str) -> String {
     if let Some(comma) = name.find(',') {
         name.truncate(comma);
     }
-    let lower_full = name.to_lowercase();
     for suffix in [
         "-identity-h",
         "-bolditalic",
@@ -401,9 +402,12 @@ pub fn clean_pdf_font_family(raw_name: &str) -> String {
         "-mt",
         "-ps",
     ] {
-        if lower_full.ends_with(suffix) && name.len() > suffix.len() {
-            name.truncate(name.len() - suffix.len());
-            break;
+        if name.len() > suffix.len() {
+            let cut = name.len() - suffix.len();
+            if name.is_char_boundary(cut) && name[cut..].eq_ignore_ascii_case(suffix) {
+                name.truncate(cut);
+                break;
+            }
         }
     }
     let key: String = name
@@ -1503,8 +1507,11 @@ fn rasterize_complex_vector_clusters(
     // Render page once at 200 DPI
     const DPI: f32 = 200.0;
     let target_w = ((geom.width_pt * DPI) / 72.0).round().clamp(100.0, 3200.0) as i32;
-    let Ok(bitmap) = page.render_with_config(&PdfRenderConfig::new().set_target_width(target_w))
-    else {
+    let Ok(bitmap) = page.render_with_config(
+        &PdfRenderConfig::new()
+            .set_target_width(target_w)
+            .set_maximum_height(3200),
+    ) else {
         return;
     };
     let Ok(full_img) = bitmap.as_image() else {
@@ -2100,7 +2107,7 @@ fn build_extracted_table(
                 text_color_hex: uniform_color,
                 is_header: is_hdr,
                 bold: !cell.spans.is_empty() && cell.spans.iter().all(|s| s.bold),
-                align: cell.align,
+                align: cell.align.to_string(),
                 colspan: cs,
                 rowspan: rs,
             });
@@ -3751,10 +3758,18 @@ fn compute_page_meta(geom: &PageGeometry) -> PageLayoutMeta {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtractTarget {
+    Visual,
+    XlsxOnly,
+    PptxOnly,
+}
+
 fn process_page(
     doc: &PdfDocument<'_>,
     page: &pdfium_render::prelude::PdfPage<'_>,
     page_index: usize,
+    target: ExtractTarget,
 ) -> (ExtractedPageModel, PageLayoutMeta, PptxPageSlide, XlsxPageTables) {
     let page_w = page.width().value.max(1.0);
     let page_h = page.height().value.max(1.0);
@@ -3779,13 +3794,43 @@ fn process_page(
     normalize_geom_to_visible_crop(page, &mut geom);
     deduplicate_lines(&mut geom);
     attach_decorations_and_fills(&mut geom);
-    rasterize_complex_vector_clusters(page, &mut geom);
+    if target != ExtractTarget::XlsxOnly {
+        rasterize_complex_vector_clusters(page, &mut geom);
+    }
 
     // Snapshot raw PPTX visual elements before consumption
-    let pptx_slide = build_pptx_slide_from_geometry(page_index, &geom);
+    let pptx_slide = if target == ExtractTarget::PptxOnly {
+        build_pptx_slide_from_geometry(page_index, &geom)
+    } else {
+        PptxPageSlide {
+            page_index,
+            width_pt: geom.width_pt,
+            height_pt: geom.height_pt,
+            elements: Vec::new(),
+        }
+    };
 
     let meta = compute_page_meta(&geom);
     let median_sz = compute_median_font_size(&geom.spans);
+
+    if target == ExtractTarget::PptxOnly {
+        return (
+            ExtractedPageModel {
+                page_index,
+                width_pt: geom.width_pt,
+                height_pt: geom.height_pt,
+                html: String::new(),
+                tables: Vec::new(),
+            },
+            meta,
+            pptx_slide,
+            XlsxPageTables {
+                page_index,
+                tables: Vec::new(),
+                fallback_rows: Vec::new(),
+            },
+        );
+    }
 
     let mut blocks: Vec<VerticalBlock> = Vec::new();
     let mut tables: Vec<ExtractedTable> = Vec::new();
@@ -4030,8 +4075,8 @@ fn process_page(
 
     let page_model = ExtractedPageModel {
         page_index,
-        width_pt: page_w,
-        height_pt: page_h,
+        width_pt: geom.width_pt,
+        height_pt: geom.height_pt,
         html,
         tables: tables.clone(),
     };
@@ -4109,7 +4154,7 @@ fn build_pptx_slide_from_geometry(page_index: usize, geom: &PageGeometry) -> Ppt
             color_hex: first.color_hex.clone(),
             bold: line.spans.iter().all(|s| s.bold),
             italic: line.spans.iter().all(|s| s.italic),
-            align,
+            align: align.to_string(),
         });
     }
 
@@ -4125,11 +4170,7 @@ fn build_pptx_slide_from_geometry(page_index: usize, geom: &PageGeometry) -> Ppt
 // Public Entry Points
 // ---------------------------------------------------------------------------
 
-pub fn extract_pdf_visual_document(pdf_path: &str) -> Result<PdfVisualDocument, String> {
-    let pdfium = bind_pdfium()?;
-    let doc = pdfium
-        .load_pdf_from_file(pdf_path, None)
-        .map_err(|e| format!("Failed to open PDF '{pdf_path}': {e}"))?;
+fn extract_visual_from_doc(doc: &PdfDocument<'_>) -> PdfResult<PdfVisualDocument> {
     let count = doc.pages().len();
 
     let mut pages = Vec::with_capacity(count as usize);
@@ -4140,8 +4181,8 @@ pub fn extract_pdf_visual_document(pdf_path: &str) -> Result<PdfVisualDocument, 
         let page = doc
             .pages()
             .get(idx)
-            .map_err(|e| format!("Failed to read page {}: {e}", idx + 1))?;
-        let (model, meta, _, _) = process_page(&doc, &page, idx as usize);
+            .map_err(|e| PdfError::Pdfium(format!("Failed to read page {}: {e}", idx + 1)))?;
+        let (model, meta, _, _) = process_page(doc, &page, idx as usize, ExtractTarget::Visual);
         if first_meta.is_none() {
             first_meta = Some(meta);
         }
@@ -4161,37 +4202,57 @@ pub fn extract_pdf_visual_document(pdf_path: &str) -> Result<PdfVisualDocument, 
     })
 }
 
-pub fn extract_pdf_tables_for_xlsx(pdf_path: &str) -> Result<Vec<XlsxPageTables>, String> {
+pub fn extract_pdf_visual_document(pdf_path: impl AsRef<Path>) -> PdfResult<PdfVisualDocument> {
+    let pdf_path = pdf_path.as_ref();
     let pdfium = bind_pdfium()?;
     let doc = pdfium
         .load_pdf_from_file(pdf_path, None)
-        .map_err(|e| format!("Failed to open PDF '{pdf_path}': {e}"))?;
+        .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF '{}': {e}", pdf_path.display())))?;
+    extract_visual_from_doc(&doc)
+}
+
+/// Reconstruct visual layout directly from an in-memory PDF byte slice.
+pub fn extract_pdf_visual_document_bytes(bytes: &[u8]) -> PdfResult<PdfVisualDocument> {
+    let pdfium = bind_pdfium()?;
+    let doc = pdfium
+        .load_pdf_from_byte_slice(bytes, None)
+        .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF bytes: {e}")))?;
+    extract_visual_from_doc(&doc)
+}
+
+pub fn extract_pdf_tables_for_xlsx(pdf_path: impl AsRef<Path>) -> PdfResult<Vec<XlsxPageTables>> {
+    let pdf_path = pdf_path.as_ref();
+    let pdfium = bind_pdfium()?;
+    let doc = pdfium
+        .load_pdf_from_file(pdf_path, None)
+        .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF '{}': {e}", pdf_path.display())))?;
     let count = doc.pages().len();
     let mut out = Vec::with_capacity(count as usize);
     for idx in 0..count {
         let page = doc
             .pages()
             .get(idx)
-            .map_err(|e| format!("Failed to read page {}: {e}", idx + 1))?;
-        let (_, _, _, xlsx_page) = process_page(&doc, &page, idx as usize);
+            .map_err(|e| PdfError::Pdfium(format!("Failed to read page {}: {e}", idx + 1)))?;
+        let (_, _, _, xlsx_page) = process_page(&doc, &page, idx as usize, ExtractTarget::XlsxOnly);
         out.push(xlsx_page);
     }
     Ok(out)
 }
 
-pub fn extract_pdf_slides_for_pptx(pdf_path: &str) -> Result<Vec<PptxPageSlide>, String> {
+pub fn extract_pdf_slides_for_pptx(pdf_path: impl AsRef<Path>) -> PdfResult<Vec<PptxPageSlide>> {
+    let pdf_path = pdf_path.as_ref();
     let pdfium = bind_pdfium()?;
     let doc = pdfium
         .load_pdf_from_file(pdf_path, None)
-        .map_err(|e| format!("Failed to open PDF '{pdf_path}': {e}"))?;
+        .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF '{}': {e}", pdf_path.display())))?;
     let count = doc.pages().len();
     let mut out = Vec::with_capacity(count as usize);
     for idx in 0..count {
         let page = doc
             .pages()
             .get(idx)
-            .map_err(|e| format!("Failed to read page {}: {e}", idx + 1))?;
-        let (_, _, slide, _) = process_page(&doc, &page, idx as usize);
+            .map_err(|e| PdfError::Pdfium(format!("Failed to read page {}: {e}", idx + 1)))?;
+        let (_, _, slide, _) = process_page(&doc, &page, idx as usize, ExtractTarget::PptxOnly);
         out.push(slide);
     }
     Ok(out)
@@ -4617,7 +4678,7 @@ mod tests {
         let pdf = d.join("bench1_exam.pdf");
         build_benchmark1_exam_pdf(&pdf);
 
-        let vis = extract_pdf_visual_document(&pdf.to_string_lossy()).unwrap();
+        let vis = extract_pdf_visual_document(&pdf).unwrap();
         assert_eq!(vis.pages.len(), 1);
         assert_eq!(vis.pages[0].tables.len(), 1, "expected 1 table, got html: {}", vis.html);
         let tbl = &vis.pages[0].tables[0];
@@ -4639,7 +4700,7 @@ mod tests {
         let pdf = d.join("bench2_invoice.pdf");
         build_benchmark2_invoice_pdf(&pdf);
 
-        let vis = extract_pdf_visual_document(&pdf.to_string_lossy()).unwrap();
+        let vis = extract_pdf_visual_document(&pdf).unwrap();
         assert!(vis.html.contains("INVOICE #2026-0042"));
         assert!(vis.html.contains(r#"data-border-style="grid""#), "expected grid table: {}", vis.html);
         assert!(vis.html.contains(r#"colspan="2""#), "expected colspan=2 total row: {}", vis.html);
@@ -4657,7 +4718,7 @@ mod tests {
         let pdf = d.join("bench3_resume.pdf");
         build_benchmark3_resume_pdf(&pdf);
 
-        let vis = extract_pdf_visual_document(&pdf.to_string_lossy()).unwrap();
+        let vis = extract_pdf_visual_document(&pdf).unwrap();
         assert!(vis.html.contains("ANA TORRES"));
         assert!(vis.html.contains("EXPERIENCE"));
         assert!(vis.html.contains(r#"data-border-style="none""#), "expected borderless 2-col layout: {}", vis.html);
@@ -4671,9 +4732,17 @@ mod tests {
         let pdf = d.join("bench4_vector.pdf");
         build_benchmark4_vector_pdf(&pdf);
 
-        let vis = extract_pdf_visual_document(&pdf.to_string_lossy()).unwrap();
+        let vis = extract_pdf_visual_document(&pdf).unwrap();
         assert!(vis.html.contains(r#"<img src="data:image/png;base64,"#), "expected rasterized vector PNG: {}", vis.html);
 
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_clean_pdf_font_family_unicode_safe() {
+        // Kelvin sign '\u{212A}' is 3 bytes in UTF-8 but lowercases to 1-byte 'k'
+        let out = clean_pdf_font_family("\u{212A}elvinFont-Bold");
+        assert!(!out.is_empty());
+        assert_eq!(clean_pdf_font_family("ABCDEF+Helvetica-Bold"), "Arial");
     }
 }

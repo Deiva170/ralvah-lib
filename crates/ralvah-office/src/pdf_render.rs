@@ -23,21 +23,22 @@ use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 #[cfg(feature = "pdf-import")]
 use ralvah_pdf::bind_pdfium;
+use crate::error::{OfficeError, OfficeResult};
 use crate::office::PageLayoutMeta;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use ttf_parser::Face;
 use uuid::Uuid;
 use zip::ZipArchive;
 
 use crate::office::{
-    attr_value_by_local, file_ext_lower, load_spreadsheet_calamine, local_name, markdown_to_html,
-    parse_docx_bytes, parse_html_to_docx_blocks, parse_odt_bytes, parse_rtf_bytes,
+    attr_value_by_local, load_spreadsheet_calamine_slice, local_name, markdown_to_html,
+    parse_docx_slice, parse_html_to_docx_blocks, parse_odt_slice, parse_rtf_slice,
     plain_text_to_html, write_bytes_atomic, DocxBlock, DocxCell, DocxRun, DocxTableData,
-    EditableDocument, SheetData,
+    EditableDocument, OfficeFormat, SheetData,
 };
 
 const EMU_PER_PT: f32 = 12_700.0;
@@ -57,10 +58,11 @@ struct CachedFont {
 struct FontRegistry {
     db: Database,
     cache: HashMap<FontId, Arc<CachedFont>>,
+    fallback_cache: HashMap<(char, bool, bool), Option<FontId>>,
     loaded_dirs: Vec<PathBuf>,
 }
 
-static FONT_REGISTRY: OnceLock<Mutex<FontRegistry>> = OnceLock::new();
+static FONT_REGISTRY: OnceLock<RwLock<FontRegistry>> = OnceLock::new();
 
 fn split_font_dirs(raw: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -76,7 +78,7 @@ fn split_font_dirs(raw: &str) -> Vec<PathBuf> {
     out
 }
 
-fn registry() -> &'static Mutex<FontRegistry> {
+fn registry() -> &'static RwLock<FontRegistry> {
     FONT_REGISTRY.get_or_init(|| {
         let mut db = Database::new();
         db.load_system_fonts();
@@ -89,9 +91,10 @@ fn registry() -> &'static Mutex<FontRegistry> {
                 }
             }
         }
-        Mutex::new(FontRegistry {
+        RwLock::new(FontRegistry {
             db,
             cache: HashMap::new(),
+            fallback_cache: HashMap::new(),
             loaded_dirs,
         })
     })
@@ -99,20 +102,31 @@ fn registry() -> &'static Mutex<FontRegistry> {
 
 /// Register an additional directory of `.ttf` / `.otf` fonts for PDF rendering.
 ///
+/// Returns the number of newly loaded font faces (or `0` if the directory was already loaded).
 /// Useful in headless or minimal container environments that lack system fonts.
 /// You can also pass OS path-separated (`:` on Linux/macOS, `;` on Windows) or
 /// comma-separated paths via `RALVAH_FONTS_DIR`.
-pub fn add_font_dir<P: AsRef<Path>>(path: P) {
+pub fn add_font_dir(path: impl AsRef<Path>) -> OfficeResult<usize> {
     let p = path.as_ref().to_path_buf();
     if !p.is_dir() {
-        return;
+        return Err(OfficeError::Io(format!(
+            "Font directory does not exist or is not a directory: '{}'",
+            p.display()
+        )));
     }
-    if let Ok(mut reg) = registry().lock() {
-        if !reg.loaded_dirs.contains(&p) {
-            reg.db.load_fonts_dir(&p);
-            reg.loaded_dirs.push(p);
-        }
+    let mut reg = registry()
+        .write()
+        .map_err(|_| OfficeError::Render("Font registry lock poisoned".to_string()))?;
+    if reg.loaded_dirs.contains(&p) {
+        return Ok(0);
     }
+    let before = reg.db.len();
+    reg.db.load_fonts_dir(&p);
+    let after = reg.db.len();
+    reg.loaded_dirs.push(p);
+    // Invalidate negative fallback cache entries since newly loaded fonts may cover them.
+    reg.fallback_cache.retain(|_, v| v.is_some());
+    Ok(after.saturating_sub(before))
 }
 
 impl FontRegistry {
@@ -282,6 +296,11 @@ impl FontRegistry {
     }
 
     fn find_fallback_for_char(&mut self, ch: char, bold: bool, italic: bool) -> Option<Arc<CachedFont>> {
+        let key = (ch, bold, italic);
+        if let Some(&cached_id) = self.fallback_cache.get(&key) {
+            return cached_id.and_then(|id| self.load_id(id));
+        }
+
         let want_bold = if bold { 700u16 } else { 400u16 };
         let want_italic = if italic { Style::Italic } else { Style::Normal };
         let mut best: Option<(i32, FontId)> = None;
@@ -303,37 +322,43 @@ impl FontRegistry {
             if name.contains("emoji") && !('\u{1F000}'..='\u{1FAFF}').contains(&ch) {
                 continue;
             }
-            if let Some(cached) = self.load_id(id) {
-                if let Ok(face) = Face::parse(&cached.bytes, cached.face_index) {
-                    if face.glyph_index(ch).is_some() {
-                        let mut score = 0i32;
-                        if name.contains("segoe ui") || name.contains("arial") || name.contains("noto") || name.contains("dejavu") || name.contains("symbol") {
-                            score += 50;
-                        }
-                        if st == want_italic {
-                            score += 20;
-                        }
-                        let w_diff = (w as i32 - want_bold as i32).abs();
-                        score -= w_diff / 100;
-                        if best.map(|(bs, _)| score > bs).unwrap_or(true) {
-                            best = Some((score, id));
-                        }
-                        if score >= 65 {
-                            break;
-                        }
-                    }
+            // Probe glyph coverage without copying/loading the entire font into RAM.
+            let has_glyph = self
+                .db
+                .with_face_data(id, |data, idx| {
+                    Face::parse(data, idx)
+                        .ok()
+                        .is_some_and(|face| face.glyph_index(ch).is_some())
+                })
+                .unwrap_or(false);
+            if has_glyph {
+                let mut score = 0i32;
+                if name.contains("segoe ui") || name.contains("arial") || name.contains("noto") || name.contains("dejavu") || name.contains("symbol") {
+                    score += 50;
+                }
+                if st == want_italic {
+                    score += 20;
+                }
+                let w_diff = (w as i32 - want_bold as i32).abs();
+                score -= w_diff / 100;
+                if best.map(|(bs, _)| score > bs).unwrap_or(true) {
+                    best = Some((score, id));
+                }
+                if score >= 65 {
+                    break;
                 }
             }
         }
 
-        let (_, chosen) = best?;
-        self.load_id(chosen)
+        let chosen = best.map(|(_, id)| id);
+        self.fallback_cache.insert(key, chosen);
+        chosen.and_then(|id| self.load_id(id))
     }
 }
 
 fn resolve_font(family: Option<&str>, bold: bool, italic: bool) -> Result<Arc<CachedFont>, String> {
     let mut reg = registry()
-        .lock()
+        .write()
         .map_err(|_| "Font registry lock poisoned".to_string())?;
     reg.resolve(family, bold, italic).ok_or_else(|| {
         "No usable TrueType/OpenType font found. Install system fonts or configure RALVAH_FONTS_DIR / ralvah_office::add_font_dir()."
@@ -341,15 +366,26 @@ fn resolve_font(family: Option<&str>, bold: bool, italic: bool) -> Result<Arc<Ca
     })
 }
 
-fn font_has_char(font: &CachedFont, ch: char) -> bool {
-    if ch.is_control() || ch == '\u{00A0}' {
-        return true;
+fn lookup_fallback_font(ch: char, bold: bool, italic: bool) -> Option<Arc<CachedFont>> {
+    let key = (ch, bold, italic);
+    if let Ok(reg) = registry().read() {
+        if let Some(&cached_opt) = reg.fallback_cache.get(&key) {
+            return match cached_opt {
+                None => None,
+                Some(id) => {
+                    if let Some(font) = reg.cache.get(&id) {
+                        return Some(Arc::clone(font));
+                    }
+                    drop(reg);
+                    registry().write().ok().and_then(|mut w| w.load_id(id))
+                }
+            };
+        }
     }
-    if let Ok(face) = Face::parse(&font.bytes, font.face_index) {
-        face.glyph_index(ch).is_some()
-    } else {
-        true
-    }
+    registry()
+        .write()
+        .ok()
+        .and_then(|mut w| w.find_fallback_for_char(ch, bold, italic))
 }
 
 fn split_by_glyph_support(
@@ -361,19 +397,21 @@ fn split_by_glyph_support(
     if text.is_empty() {
         return Vec::new();
     }
+    let primary_face = Face::parse(&primary.bytes, primary.face_index).ok();
     let mut out: Vec<(Arc<CachedFont>, String)> = Vec::new();
     let mut cur_font = Arc::clone(primary);
     let mut cur_text = String::new();
 
     for ch in text.chars() {
-        let target_font = if font_has_char(primary, ch) {
+        let supported = ch.is_control()
+            || ch == '\u{00A0}'
+            || primary_face
+                .as_ref()
+                .is_none_or(|face| face.glyph_index(ch).is_some());
+        let target_font = if supported {
             Arc::clone(primary)
         } else {
-            let mut found = None;
-            if let Ok(mut reg) = registry().lock() {
-                found = reg.find_fallback_for_char(ch, bold, italic);
-            }
-            found.unwrap_or_else(|| Arc::clone(primary))
+            lookup_fallback_font(ch, bold, italic).unwrap_or_else(|| Arc::clone(primary))
         };
 
         if !cur_text.is_empty() && !Arc::ptr_eq(&cur_font, &target_font) {
@@ -1765,14 +1803,11 @@ fn render_blocks_in_box(
     Ok(y)
 }
 
-fn extract_docx_header_footer(docx_path: &str) -> (Option<String>, Option<String>) {
-    let Ok(file) = fs::File::open(docx_path) else {
+fn extract_docx_header_footer_slice(bytes: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(mut zip) = ZipArchive::new(Cursor::new(bytes)) else {
         return (None, None);
     };
-    let Ok(mut zip) = ZipArchive::new(file) else {
-        return (None, None);
-    };
-    let read_plain = |zip: &mut ZipArchive<fs::File>, name: &str| -> Option<String> {
+    let read_plain = |zip: &mut ZipArchive<Cursor<&[u8]>>, name: &str| -> Option<String> {
         let mut xml = String::new();
         zip.by_name(name).ok()?.read_to_string(&mut xml).ok()?;
         let mut reader = XmlReader::from_str(&xml);
@@ -2093,9 +2128,9 @@ fn parse_pptx_rels_map(xml: &str) -> HashMap<String, String> {
     map
 }
 
-fn parse_pptx_visual_slides(path: &str) -> Result<VisualPresentation, String> {
-    let file = fs::File::open(path).map_err(|e| format!("Failed to open PPTX '{path}': {e}"))?;
-    let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid PPTX archive '{path}': {e}"))?;
+fn parse_pptx_visual_slides_slice(bytes: &[u8]) -> Result<VisualPresentation, String> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| format!("Invalid PPTX archive: {e}"))?;
 
     // Slide dimensions from ppt/presentation.xml
     let (mut width_pt, mut height_pt) = (960.0f32, 540.0f32);
@@ -2397,15 +2432,6 @@ fn parse_pptx_visual_slides(path: &str) -> Result<VisualPresentation, String> {
                             assign_color(fill_target, rgb, &mut bg_rgb, &mut sh_fill, &mut sh_stroke, &mut cur_run);
                         }
                     }
-                    b"bodyPr" if in_txbody => {
-                        let l = attr_value_by_local(&e, b"lIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
-                        let t = attr_value_by_local(&e, b"tIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
-                        let r = attr_value_by_local(&e, b"rIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
-                        let b = attr_value_by_local(&e, b"bIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
-                        if l.is_some() || t.is_some() || r.is_some() || b.is_some() {
-                            sh_insets = Some((l.unwrap_or(0.0), t.unwrap_or(0.0), r.unwrap_or(0.0), b.unwrap_or(0.0)));
-                        }
-                    }
                     b"pPr" if in_p => {
                         if let Some(a) = attr_value_by_local(&e, b"algn") {
                             cur_para.align = match a.as_str() {
@@ -2595,9 +2621,9 @@ fn parse_odp_len_pt(raw: &str) -> f32 {
     }
 }
 
-fn parse_odp_visual_slides(path: &str) -> Result<VisualPresentation, String> {
-    let file = fs::File::open(path).map_err(|e| format!("Failed to open ODP '{path}': {e}"))?;
-    let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid ODP archive '{path}': {e}"))?;
+fn parse_odp_visual_slides_slice(bytes: &[u8]) -> Result<VisualPresentation, String> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| format!("Invalid ODP archive: {e}"))?;
     let mut content_xml = String::new();
     zip.by_name("content.xml")
         .map_err(|e| format!("Missing content.xml in ODP: {e}"))?
@@ -2833,177 +2859,241 @@ fn render_presentation_to_pdf(pres: &VisualPresentation, pdfa_2b: bool, title: O
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "pdf-import")]
-fn render_pdf_bytes_to_pdfa(input_pdf_path: &str, title: Option<&str>) -> Result<Vec<u8>, String> {
+struct TempDirGuard(PathBuf);
+
+#[cfg(feature = "pdf-import")]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(feature = "pdf-import")]
+fn render_pdf_bytes_to_pdfa(input_pdf_path: &Path, title: Option<&str>) -> OfficeResult<Vec<u8>> {
     let pdfium = bind_pdfium()?;
     let src_doc = pdfium
         .load_pdf_from_file(input_pdf_path, None)
-        .map_err(|e| format!("Failed to open PDF '{input_pdf_path}': {e}"))?;
+        .map_err(|e| OfficeError::Pdf(format!("Failed to open PDF '{}': {e}", input_pdf_path.display())))?;
     let page_count = src_doc.pages().len();
     if page_count == 0 {
-        return Err("Input PDF has no pages".to_string());
+        return Err(OfficeError::Parse("Input PDF has no pages".to_string()));
     }
     let mut page_sizes = Vec::with_capacity(page_count as usize);
     for i in 0..page_count {
         let src_page = src_doc
             .pages()
             .get(i)
-            .map_err(|e| format!("Failed to read page {}: {e}", i + 1))?;
+            .map_err(|e| OfficeError::Pdf(format!("Failed to read page {}: {e}", i + 1)))?;
         page_sizes.push((src_page.width().value.max(72.0), src_page.height().value.max(72.0)));
     }
     drop(src_doc);
 
-    let tmp_dir = std::env::temp_dir().join(format!("ralvah_pdfa_img_{}", Uuid::new_v4()));
-    let tmp_dir_str = tmp_dir.to_string_lossy().to_string();
-    let img_paths = ralvah_pdf::pdf_to_images(input_pdf_path, &tmp_dir_str, "jpg", 200)?;
+    let tmp_guard = TempDirGuard(std::env::temp_dir().join(format!("ralvah_pdfa_img_{}", Uuid::new_v4())));
+    let img_paths = ralvah_pdf::pdf_to_images(
+        input_pdf_path,
+        &tmp_guard.0,
+        ralvah_pdf::ImageOutputFormat::Jpeg,
+        200,
+    )?;
 
-    let mut out_doc = make_document(true, title)?;
+    let mut out_doc = make_document(true, title).map_err(map_render_err)?;
     for (idx, (w_pt, h_pt)) in page_sizes.into_iter().enumerate() {
         let img_path = img_paths
             .get(idx)
-            .ok_or_else(|| format!("Missing rendered image for page {}", idx + 1))?;
+            .ok_or_else(|| OfficeError::Render(format!("Missing rendered image for page {}", idx + 1)))?;
         let jpeg_bytes = fs::read(img_path)
-            .map_err(|e| format!("Failed to read rendered page {}: {e}", idx + 1))?;
-        let img = Image::from_jpeg(Data::from(jpeg_bytes), false)?;
+            .map_err(|e| OfficeError::Io(format!("Failed to read rendered page {}: {e}", idx + 1)))?;
+        let img = Image::from_jpeg(Data::from(jpeg_bytes), false)
+            .map_err(OfficeError::Render)?;
 
         let settings = PageSettings::from_wh(w_pt, h_pt)
-            .ok_or_else(|| "Invalid page size for PDF/A-2b".to_string())?;
+            .ok_or_else(|| OfficeError::Render("Invalid page size for PDF/A-2b".to_string()))?;
         let mut page = out_doc.start_page_with(settings);
         let mut surface = page.surface();
         draw_image_at(&mut surface, img, 0.0, 0.0, w_pt, h_pt);
         surface.finish();
         page.finish();
     }
-    let _ = fs::remove_dir_all(&tmp_dir);
 
-    finish_document(out_doc)
+    finish_document(out_doc).map_err(map_render_err)
 }
 
 // ---------------------------------------------------------------------------
 // Public Native Conversion Entry Points
 // ---------------------------------------------------------------------------
 
-fn render_input_to_pdf_bytes(input_path: &str, pdfa_2b: bool) -> Result<Vec<u8>, String> {
-    if !Path::new(input_path).is_file() {
-        return Err(format!("File not found: '{input_path}'"));
+fn map_render_err(msg: String) -> OfficeError {
+    if msg.contains("No usable TrueType/OpenType font") {
+        OfficeError::NoFonts(msg)
+    } else {
+        OfficeError::Render(msg)
     }
-    let ext = file_ext_lower(input_path);
-    let title = Path::new(input_path).file_stem().and_then(|s| s.to_str());
+}
 
-    match ext.as_str() {
-        "pdf" if pdfa_2b => {
-            #[cfg(feature = "pdf-import")]
-            {
-                render_pdf_bytes_to_pdfa(input_path, title)
-            }
-            #[cfg(not(feature = "pdf-import"))]
-            {
-                let _ = title;
-                Err("Converting an existing PDF to PDF/A-2b requires the `pdf-import` feature in `ralvah-office`".to_string())
-            }
-        }
-        "docx" => {
-            let (html, _plain, page_meta) = parse_docx_bytes(input_path)?;
-            let (hdr, ftr) = extract_docx_header_footer(input_path);
+fn extract_html_body(raw: &str) -> String {
+    static SCRIPT_STYLE_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static BODY_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let script_re = SCRIPT_STYLE_RE.get_or_init(|| {
+        regex::Regex::new(r"(?is)<script[^>]*>.*?</script>|<style[^>]*>.*?</style>").unwrap()
+    });
+    let safe = script_re.replace_all(raw, "").to_string();
+    let body_re = BODY_RE.get_or_init(|| regex::Regex::new(r"(?is)<body[^>]*>(.*?)</body>").unwrap());
+    body_re
+        .captures(&safe)
+        .map(|c| c[1].trim().to_string())
+        .unwrap_or_else(|| safe.trim().to_string())
+}
+
+pub(crate) fn html_str_to_pdf_bytes_native(
+    html: &str,
+    page_meta: Option<&PageLayoutMeta>,
+    pdfa_2b: bool,
+) -> OfficeResult<Vec<u8>> {
+    let body = extract_html_body(html);
+    let blocks = parse_html_to_docx_blocks(&body);
+    let mut renderer = RichTextRenderer::new(page_meta, None, None, pdfa_2b, None).map_err(map_render_err)?;
+    renderer.render_blocks(&blocks).map_err(map_render_err)
+}
+
+fn render_bytes_to_pdf_with_title(
+    bytes: &[u8],
+    format: OfficeFormat,
+    pdfa_2b: bool,
+    title: Option<&str>,
+) -> OfficeResult<Vec<u8>> {
+    match format {
+        OfficeFormat::Docx => {
+            let (html, _plain, page_meta) = parse_docx_slice(bytes).map_err(OfficeError::Parse)?;
+            let (hdr, ftr) = extract_docx_header_footer_slice(bytes);
             let blocks = parse_html_to_docx_blocks(&html);
-            let mut renderer = RichTextRenderer::new(page_meta.as_ref(), hdr, ftr, pdfa_2b, title)?;
-            renderer.render_blocks(&blocks)
+            let mut renderer =
+                RichTextRenderer::new(page_meta.as_ref(), hdr, ftr, pdfa_2b, title).map_err(map_render_err)?;
+            renderer.render_blocks(&blocks).map_err(map_render_err)
         }
-        "odt" => {
-            let (html, _plain, page_meta) = parse_odt_bytes(input_path)?;
+        OfficeFormat::Odt => {
+            let (html, _plain, page_meta) = parse_odt_slice(bytes).map_err(OfficeError::Parse)?;
             let blocks = parse_html_to_docx_blocks(&html);
-            let mut renderer = RichTextRenderer::new(page_meta.as_ref(), None, None, pdfa_2b, title)?;
-            renderer.render_blocks(&blocks)
+            let mut renderer =
+                RichTextRenderer::new(page_meta.as_ref(), None, None, pdfa_2b, title).map_err(map_render_err)?;
+            renderer.render_blocks(&blocks).map_err(map_render_err)
         }
-        "rtf" => {
-            let (html, _plain, page_meta) = parse_rtf_bytes(input_path)?;
+        OfficeFormat::Rtf => {
+            let (html, _plain, page_meta) = parse_rtf_slice(bytes).map_err(OfficeError::Parse)?;
             let blocks = parse_html_to_docx_blocks(&html);
-            let mut renderer = RichTextRenderer::new(page_meta.as_ref(), None, None, pdfa_2b, title)?;
-            renderer.render_blocks(&blocks)
+            let mut renderer =
+                RichTextRenderer::new(page_meta.as_ref(), None, None, pdfa_2b, title).map_err(map_render_err)?;
+            renderer.render_blocks(&blocks).map_err(map_render_err)
         }
-        "html" | "htm" => {
-            let raw = fs::read_to_string(input_path)
-                .map_err(|e| format!("Failed to read HTML '{input_path}': {e}"))?;
-            let script_re = regex::Regex::new(r"(?is)<script[^>]*>.*?</script>|<style[^>]*>.*?</style>").unwrap();
-            let safe = script_re.replace_all(&raw, "").to_string();
-            let body_re = regex::Regex::new(r"(?is)<body[^>]*>(.*?)</body>").unwrap();
-            let body = body_re
-                .captures(&safe)
-                .map(|c| c[1].trim().to_string())
-                .unwrap_or_else(|| safe.trim().to_string());
+        OfficeFormat::Html => {
+            let raw = std::str::from_utf8(bytes)
+                .map_err(|e| OfficeError::Parse(format!("Invalid UTF-8 in HTML: {e}")))?;
+            let body = extract_html_body(raw);
             let blocks = parse_html_to_docx_blocks(&body);
-            let mut renderer = RichTextRenderer::new(None, None, None, pdfa_2b, title)?;
-            renderer.render_blocks(&blocks)
+            let mut renderer =
+                RichTextRenderer::new(None, None, None, pdfa_2b, title).map_err(map_render_err)?;
+            renderer.render_blocks(&blocks).map_err(map_render_err)
         }
-        "md" | "markdown" => {
-            let raw = fs::read_to_string(input_path)
-                .map_err(|e| format!("Failed to read Markdown '{input_path}': {e}"))?;
-            let html = markdown_to_html(&raw);
+        OfficeFormat::Markdown => {
+            let raw = std::str::from_utf8(bytes)
+                .map_err(|e| OfficeError::Parse(format!("Invalid UTF-8 in Markdown: {e}")))?;
+            let html = markdown_to_html(raw);
             let blocks = parse_html_to_docx_blocks(&html);
-            let mut renderer = RichTextRenderer::new(None, None, None, pdfa_2b, title)?;
-            renderer.render_blocks(&blocks)
+            let mut renderer =
+                RichTextRenderer::new(None, None, None, pdfa_2b, title).map_err(map_render_err)?;
+            renderer.render_blocks(&blocks).map_err(map_render_err)
         }
-        "txt" => {
-            let raw = fs::read_to_string(input_path)
-                .map_err(|e| format!("Failed to read text file '{input_path}': {e}"))?;
-            let html = plain_text_to_html(&raw);
+        OfficeFormat::Txt => {
+            let raw = std::str::from_utf8(bytes)
+                .map_err(|e| OfficeError::Parse(format!("Invalid UTF-8 in TXT: {e}")))?;
+            let html = plain_text_to_html(raw);
             let blocks = parse_html_to_docx_blocks(&html);
-            let mut renderer = RichTextRenderer::new(None, None, None, pdfa_2b, title)?;
-            renderer.render_blocks(&blocks)
+            let mut renderer =
+                RichTextRenderer::new(None, None, None, pdfa_2b, title).map_err(map_render_err)?;
+            renderer.render_blocks(&blocks).map_err(map_render_err)
         }
-        "xlsx" | "xls" | "ods" => {
-            if let EditableDocument::Spreadsheet { sheets, .. } = load_spreadsheet_calamine(input_path, &ext)? {
-                render_spreadsheet_to_pdf(&sheets, pdfa_2b, title)
+        OfficeFormat::Xlsx | OfficeFormat::Xls | OfficeFormat::Ods => {
+            if let EditableDocument::Spreadsheet { sheets, .. } =
+                load_spreadsheet_calamine_slice(bytes, format.as_ext()).map_err(OfficeError::Parse)?
+            {
+                render_spreadsheet_to_pdf(&sheets, pdfa_2b, title).map_err(map_render_err)
             } else {
-                Err("Unexpected document kind for spreadsheet".to_string())
+                Err(OfficeError::Parse("Unexpected document kind for spreadsheet".to_string()))
             }
         }
-        "csv" => {
+        OfficeFormat::Csv => {
             let mut rdr = csv::ReaderBuilder::new()
                 .has_headers(false)
                 .flexible(true)
-                .from_path(input_path)
-                .map_err(|e| format!("Failed to open CSV '{input_path}': {e}"))?;
+                .from_reader(Cursor::new(bytes));
             let mut rows = Vec::new();
             for rec in rdr.records() {
-                let record = rec.map_err(|e| format!("CSV parse error: {e}"))?;
+                let record = rec.map_err(|e| OfficeError::Parse(format!("CSV parse error: {e}")))?;
                 rows.push(record.iter().map(|s| s.to_string()).collect());
             }
             let name = title.unwrap_or("Sheet1").to_string();
-            render_spreadsheet_to_pdf(&[SheetData { name, rows }], pdfa_2b, title)
+            render_spreadsheet_to_pdf(&[SheetData { name, rows }], pdfa_2b, title).map_err(map_render_err)
         }
-        "pptx" => {
-            let pres = parse_pptx_visual_slides(input_path)?;
-            render_presentation_to_pdf(&pres, pdfa_2b, title)
+        OfficeFormat::Pptx => {
+            let pres = parse_pptx_visual_slides_slice(bytes).map_err(OfficeError::Parse)?;
+            render_presentation_to_pdf(&pres, pdfa_2b, title).map_err(map_render_err)
         }
-        "odp" => {
-            let pres = parse_odp_visual_slides(input_path)?;
-            render_presentation_to_pdf(&pres, pdfa_2b, title)
+        OfficeFormat::Odp => {
+            let pres = parse_odp_visual_slides_slice(bytes).map_err(OfficeError::Parse)?;
+            render_presentation_to_pdf(&pres, pdfa_2b, title).map_err(map_render_err)
         }
-        "doc" | "ppt" => Err(format!(
-            "Legacy binary '.{ext}' format is not supported by pure-Rust ralvah-office; please save it as '.{}x' first.",
-            ext
-        )),
-        other => Err(format!("Unsupported format '.{other}' for PDF conversion")),
     }
 }
 
-pub(crate) fn office_to_pdf_native(input_path: &str, output_path: Option<&str>) -> Result<String, String> {
-    let default_out = Path::new(input_path).with_extension("pdf");
-    let out = output_path
-        .map(PathBuf::from)
-        .unwrap_or(default_out)
-        .to_string_lossy()
-        .to_string();
-    let bytes = render_input_to_pdf_bytes(input_path, false)?;
-    write_bytes_atomic(&out, &bytes)
+pub(crate) fn office_bytes_to_pdf_native(
+    bytes: &[u8],
+    format: OfficeFormat,
+    pdfa_2b: bool,
+) -> OfficeResult<Vec<u8>> {
+    render_bytes_to_pdf_with_title(bytes, format, pdfa_2b, None)
 }
 
-pub(crate) fn html_to_pdf_native(input_path: &str, output_path: &str) -> Result<String, String> {
+fn render_input_to_pdf_bytes(input_path: &Path, pdfa_2b: bool) -> OfficeResult<Vec<u8>> {
+    if !input_path.is_file() {
+        return Err(OfficeError::Io(format!("File not found: '{}'", input_path.display())));
+    }
+    let ext = input_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let title = input_path.file_stem().and_then(|s| s.to_str());
+
+    if ext == "pdf" && pdfa_2b {
+        #[cfg(feature = "pdf-import")]
+        {
+            return render_pdf_bytes_to_pdfa(input_path, title);
+        }
+        #[cfg(not(feature = "pdf-import"))]
+        {
+            let _ = title;
+            return Err(OfficeError::FeatureDisabled("pdf-import"));
+        }
+    }
+
+    let format = OfficeFormat::from_path(input_path)?;
+    let bytes = fs::read(input_path)
+        .map_err(|e| OfficeError::Io(format!("Failed to read '{}': {e}", input_path.display())))?;
+    render_bytes_to_pdf_with_title(&bytes, format, pdfa_2b, title)
+}
+
+pub(crate) fn office_to_pdf_native(input_path: &Path, output_path: Option<&Path>) -> OfficeResult<PathBuf> {
+    let default_out = input_path.with_extension("pdf");
+    let out = output_path.unwrap_or(&default_out);
+    let bytes = render_input_to_pdf_bytes(input_path, false)?;
+    write_bytes_atomic(out, &bytes)
+}
+
+pub(crate) fn html_to_pdf_native(input_path: &Path, output_path: &Path) -> OfficeResult<PathBuf> {
     let bytes = render_input_to_pdf_bytes(input_path, false)?;
     write_bytes_atomic(output_path, &bytes)
 }
 
-pub(crate) fn pdf_to_pdfa_native(input_path: &str, output_path: &str) -> Result<String, String> {
+pub(crate) fn pdf_to_pdfa_native(input_path: &Path, output_path: &Path) -> OfficeResult<PathBuf> {
     let bytes = render_input_to_pdf_bytes(input_path, true)?;
     write_bytes_atomic(output_path, &bytes)
 }

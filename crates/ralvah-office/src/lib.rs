@@ -19,23 +19,32 @@
 //!
 //! ## Quick Start
 //! ```no_run
-//! use ralvah_office::{load_editable_document, save_editable_document};
+//! use std::path::Path;
+//! use ralvah_office::{load_editable_document, save_editable_document, OfficeResult};
 //!
-//! let doc = load_editable_document("report.docx")?;
-//! save_editable_document("copy.docx", &doc)?;
-//! # #[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
-//! # {
-//! let docx = ralvah_office::convert_pdf_for_edit("report.pdf", "docx", Some("report.docx"))?;
-//! let pdf = ralvah_office::office_to_pdf(&docx, Some("roundtrip.pdf"))?;
-//! println!("Created: {docx} -> {pdf}");
-//! # }
-//! # Ok::<(), String>(())
+//! fn main() -> OfficeResult<()> {
+//!     let doc = load_editable_document("report.docx")?;
+//!     save_editable_document("copy.docx", &doc)?;
+//!     #[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
+//!     {
+//!         let docx = ralvah_office::convert_pdf_for_edit(
+//!             "report.pdf",
+//!             ralvah_office::PdfExportTarget::Docx,
+//!             Some(Path::new("report.docx")),
+//!         )?;
+//!         let pdf = ralvah_office::office_to_pdf(&docx, Some(Path::new("roundtrip.pdf")))?;
+//!         println!("Created: {} -> {}", docx.display(), pdf.display());
+//!     }
+//!     Ok(())
+//! }
 //! ```
 
+pub mod error;
 pub mod office;
 #[cfg(feature = "pdf-export")]
 mod pdf_render;
 
+pub use error::{OfficeError, OfficeResult};
 pub use office::*;
 #[cfg(feature = "pdf-export")]
 pub use pdf_render::add_font_dir;

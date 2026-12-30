@@ -26,17 +26,26 @@
 //!
 //! ## Quick Start
 //! ```no_run
-//! use ralvah_ocr::{run_ocr_with_lang, set_models_dir};
+//! use ralvah_ocr::{
+//!     run_ocr_with_lang, set_models_dir, GpuMode, OcrError, OcrLangProfile, OcrMode,
+//! };
 //!
 //! set_models_dir("./resources/models");
-//! let res = run_ocr_with_lang("scan.png", "precise", "auto", "latin")?;
+//! let res = run_ocr_with_lang(
+//!     "scan.png",
+//!     OcrMode::Precise,
+//!     GpuMode::Auto,
+//!     OcrLangProfile::Latin,
+//! )?;
 //! println!("[{} | {}] {}", res.profile, res.backend, res.text);
-//! # Ok::<(), String>(())
+//! # Ok::<(), OcrError>(())
 //! ```
 
 pub mod engine;
+pub mod error;
 pub mod hardware;
 mod platform;
 
 pub use engine::*;
-pub use hardware::{detect_hardware, HardwareInfo};
+pub use error::OcrError;
+pub use hardware::{detect_hardware, GpuMode, HardwareInfo};

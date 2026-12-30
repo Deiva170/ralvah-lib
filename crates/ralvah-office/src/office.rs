@@ -1,3 +1,4 @@
+use crate::error::{OfficeError, OfficeResult};
 #[cfg(feature = "pdf-import")]
 use ralvah_pdf::bind_pdfium;
 #[cfg(feature = "pdf-import")]
@@ -7,7 +8,7 @@ use ralvah_pdf::layout::{
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use calamine::{open_workbook_auto, Data, Reader};
+use calamine::{open_workbook_auto_from_rs, Data, Reader};
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 use regex::Regex;
@@ -18,18 +19,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read, Write};
-use std::path::Path;
-#[cfg(any(feature = "pdf-import", test))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::OnceLock;
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 // ---------------------------------------------------------------------------
-// Public DTOs
+// Public DTOs & typed formats
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct PageLayoutMeta {
     pub width_pt: f32,
     pub height_pt: f32,
@@ -39,15 +40,171 @@ pub struct PageLayoutMeta {
     pub margin_left_pt: f32,
 }
 
+impl PageLayoutMeta {
+    /// Standard A4 portrait page (`595.28 × 841.89 pt`) with 54 pt margins.
+    pub fn a4() -> Self {
+        Self::default()
+    }
+
+    /// Standard US Letter portrait page (`612.0 × 792.0 pt`) with 54 pt margins.
+    pub fn letter() -> Self {
+        Self {
+            width_pt: 612.0,
+            height_pt: 792.0,
+            ..Self::default()
+        }
+    }
+
+    /// Swap page width and height to produce landscape orientation.
+    pub fn landscape(mut self) -> Self {
+        std::mem::swap(&mut self.width_pt, &mut self.height_pt);
+        self
+    }
+}
+
 impl Default for PageLayoutMeta {
     fn default() -> Self {
         Self {
-            width_pt: 595.3,
-            height_pt: 841.9,
+            width_pt: 595.28,
+            height_pt: 841.89,
             margin_top_pt: 54.0,
             margin_right_pt: 54.0,
             margin_bottom_pt: 54.0,
             margin_left_pt: 54.0,
+        }
+    }
+}
+
+/// Supported Office / text document formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OfficeFormat {
+    Docx,
+    Odt,
+    Rtf,
+    Html,
+    Markdown,
+    Txt,
+    Xlsx,
+    Xls,
+    Ods,
+    Csv,
+    Pptx,
+    Odp,
+}
+
+impl OfficeFormat {
+    /// Canonical lowercase file extension without a leading dot.
+    pub fn as_ext(self) -> &'static str {
+        match self {
+            Self::Docx => "docx",
+            Self::Odt => "odt",
+            Self::Rtf => "rtf",
+            Self::Html => "html",
+            Self::Markdown => "md",
+            Self::Txt => "txt",
+            Self::Xlsx => "xlsx",
+            Self::Xls => "xls",
+            Self::Ods => "ods",
+            Self::Csv => "csv",
+            Self::Pptx => "pptx",
+            Self::Odp => "odp",
+        }
+    }
+
+    /// Infer [`OfficeFormat`] from a file path's extension.
+    pub fn from_path(path: impl AsRef<Path>) -> OfficeResult<Self> {
+        let p = path.as_ref();
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        if ext.eq_ignore_ascii_case("doc") {
+            return Err(OfficeError::LegacyFormat(
+                "Legacy binary '.doc' format is not supported by pure-Rust ralvah-office; please save it as '.docx' first."
+                    .to_string(),
+            ));
+        }
+        if ext.eq_ignore_ascii_case("ppt") {
+            return Err(OfficeError::LegacyFormat(
+                "Legacy binary '.ppt' format is not supported by pure-Rust ralvah-office; please save it as '.pptx' first."
+                    .to_string(),
+            ));
+        }
+        Self::from_str(ext)
+    }
+}
+
+impl FromStr for OfficeFormat {
+    type Err = OfficeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let norm = s.trim().trim_start_matches('.').to_lowercase();
+        match norm.as_str() {
+            "docx" => Ok(Self::Docx),
+            "odt" => Ok(Self::Odt),
+            "rtf" => Ok(Self::Rtf),
+            "html" | "htm" => Ok(Self::Html),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "txt" => Ok(Self::Txt),
+            "xlsx" => Ok(Self::Xlsx),
+            "xls" => Ok(Self::Xls),
+            "ods" => Ok(Self::Ods),
+            "csv" => Ok(Self::Csv),
+            "pptx" => Ok(Self::Pptx),
+            "odp" => Ok(Self::Odp),
+            other => Err(OfficeError::UnsupportedFormat(format!(
+                "Unsupported office document format '.{other}'"
+            ))),
+        }
+    }
+}
+
+/// Supported target formats for PDF → Office reconstruction.
+#[cfg(feature = "pdf-import")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PdfExportTarget {
+    Docx,
+    Odt,
+    Html,
+    Markdown,
+    Txt,
+    Xlsx,
+    Pptx,
+}
+
+#[cfg(feature = "pdf-import")]
+impl PdfExportTarget {
+    /// Canonical lowercase file extension without a leading dot.
+    pub fn as_ext(self) -> &'static str {
+        match self {
+            Self::Docx => "docx",
+            Self::Odt => "odt",
+            Self::Html => "html",
+            Self::Markdown => "md",
+            Self::Txt => "txt",
+            Self::Xlsx => "xlsx",
+            Self::Pptx => "pptx",
+        }
+    }
+}
+
+#[cfg(feature = "pdf-import")]
+impl FromStr for PdfExportTarget {
+    type Err = OfficeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let norm = s.trim().trim_start_matches('.').to_lowercase();
+        match norm.as_str() {
+            "docx" => Ok(Self::Docx),
+            "odt" => Ok(Self::Odt),
+            "html" | "htm" => Ok(Self::Html),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "txt" => Ok(Self::Txt),
+            "xlsx" => Ok(Self::Xlsx),
+            "pptx" => Ok(Self::Pptx),
+            other => Err(OfficeError::UnsupportedFormat(format!(
+                "Unsupported target format '{other}' for convert_pdf_for_edit"
+            ))),
         }
     }
 }
@@ -117,43 +274,45 @@ pub struct SlideData {
 // Atomic file helpers & XML/HTML utilities
 // ---------------------------------------------------------------------------
 
-fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+fn ensure_parent_dir(path: &Path) -> OfficeResult<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
-                format!("Failed to create directory {}: {e}", parent.display())
+                OfficeError::Io(format!("Failed to create directory {}: {e}", parent.display()))
             })?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn write_bytes_atomic(path: &str, bytes: &[u8]) -> Result<String, String> {
-    let target = Path::new(path);
-    ensure_parent_dir(target)?;
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> OfficeResult<PathBuf> {
+    ensure_parent_dir(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!(".ralvah_tmp_{}", Uuid::new_v4()));
-    {
+    let write_res = (|| -> OfficeResult<()> {
         let mut f = fs::File::create(&tmp)
-            .map_err(|e| format!("Failed to create temp file: {e}"))?;
+            .map_err(|e| OfficeError::Io(format!("Failed to create temp file: {e}")))?;
         f.write_all(bytes)
-            .map_err(|e| format!("Failed to write temp file: {e}"))?;
+            .map_err(|e| OfficeError::Io(format!("Failed to write temp file: {e}")))?;
         f.sync_all()
-            .map_err(|e| format!("Failed to flush temp file: {e}"))?;
-    }
-    if let Err(e) = fs::rename(&tmp, target) {
+            .map_err(|e| OfficeError::Io(format!("Failed to flush temp file: {e}")))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed to rename temp file to {}: {e}", target.display()));
+        return Err(err);
     }
-    Ok(path.to_string())
-}
-
-pub(crate) fn file_ext_lower(path: &str) -> String {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase()
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(OfficeError::Io(format!(
+            "Failed to rename temp file to {}: {e}",
+            path.display()
+        )));
+    }
+    Ok(path.to_path_buf())
 }
 
 fn escape_html(s: &str) -> String {
@@ -182,12 +341,15 @@ fn unescape_html(s: &str) -> String {
 }
 
 fn strip_html_tags(html: &str) -> String {
-    let br_re = Regex::new(r"(?i)<br\s*/?>|</p>|</div>|</h[1-6]>|</li>|</tr>").unwrap();
-    let tag_re = Regex::new(r"(?s)<[^>]*>").unwrap();
+    static BR_RE: OnceLock<Regex> = OnceLock::new();
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static MULTI_NL: OnceLock<Regex> = OnceLock::new();
+    let br_re = BR_RE.get_or_init(|| Regex::new(r"(?i)<br\s*/?>|</p>|</div>|</h[1-6]>|</li>|</tr>").unwrap());
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"(?s)<[^>]*>").unwrap());
     let spaced = br_re.replace_all(html, "\n");
     let stripped = tag_re.replace_all(&spaced, "");
     let unescaped = unescape_html(&stripped);
-    let multi_nl = Regex::new(r"\n{3,}").unwrap();
+    let multi_nl = MULTI_NL.get_or_init(|| Regex::new(r"\n{3,}").unwrap());
     multi_nl.replace_all(unescaped.trim(), "\n\n").to_string()
 }
 
@@ -222,8 +384,11 @@ pub(crate) fn plain_text_to_html(text: &str) -> String {
 }
 
 pub(crate) fn markdown_to_html(md: &str) -> String {
-    let bold_re = Regex::new(r"\*\*([^*]+)\*\*").unwrap();
-    let italic_re = Regex::new(r"\*([^*]+)\*").unwrap();
+    static BOLD_RE: OnceLock<Regex> = OnceLock::new();
+    static ITALIC_RE: OnceLock<Regex> = OnceLock::new();
+    static OL_RE: OnceLock<Regex> = OnceLock::new();
+    let bold_re = BOLD_RE.get_or_init(|| Regex::new(r"\*\*([^*]+)\*\*").unwrap());
+    let italic_re = ITALIC_RE.get_or_init(|| Regex::new(r"\*([^*]+)\*").unwrap());
     let inline = |s: &str| -> String {
         let esc = escape_html(s);
         let b = bold_re.replace_all(&esc, "<strong>$1</strong>");
@@ -235,7 +400,7 @@ pub(crate) fn markdown_to_html(md: &str) -> String {
     let mut in_ol = false;
     let mut has_emitted = false;
     let mut last_was_break = false;
-    let ol_re = Regex::new(r"^\d+\.\s+(.*)$").unwrap();
+    let ol_re = OL_RE.get_or_init(|| Regex::new(r"^\d+\.\s+(.*)$").unwrap());
 
     for raw_line in md.replace("\r\n", "\n").replace('\x0C', "\n\x0C\n").lines() {
         let line = raw_line.trim_end();
@@ -305,24 +470,32 @@ pub(crate) fn markdown_to_html(md: &str) -> String {
 }
 
 fn html_to_markdown(html: &str) -> String {
+    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    static MULTI_NL: OnceLock<Regex> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        [
+            (r"(?is)<h1[^>]*>(.*?)</h1>", "# $1\n\n"),
+            (r"(?is)<h2[^>]*>(.*?)</h2>", "## $1\n\n"),
+            (r"(?is)<h3[^>]*>(.*?)</h3>", "### $1\n\n"),
+            (r"(?is)<(strong|b)[^>]*>(.*?)</(strong|b)>", "**$2**"),
+            (r"(?is)<(em|i)[^>]*>(.*?)</(em|i)>", "*$2*"),
+            (r"(?is)<li[^>]*>(.*?)</li>", "- $1\n"),
+            (r"(?is)<br\s*/?>", "\n"),
+            (r"(?is)<p[^>]*>(.*?)</p>", "$1\n\n"),
+            (r"(?is)</?(ul|ol|div|table|thead|tbody|tr|th|td|u)[^>]*>", "\n"),
+        ]
+        .into_iter()
+        .map(|(pat, rep)| (Regex::new(pat).unwrap(), rep))
+        .collect()
+    });
     let mut s = html.to_string();
-    for (pat, rep) in [
-        (r"(?is)<h1[^>]*>(.*?)</h1>", "# $1\n\n"),
-        (r"(?is)<h2[^>]*>(.*?)</h2>", "## $1\n\n"),
-        (r"(?is)<h3[^>]*>(.*?)</h3>", "### $1\n\n"),
-        (r"(?is)<(strong|b)[^>]*>(.*?)</(strong|b)>", "**$2**"),
-        (r"(?is)<(em|i)[^>]*>(.*?)</(em|i)>", "*$2*"),
-        (r"(?is)<li[^>]*>(.*?)</li>", "- $1\n"),
-        (r"(?is)<br\s*/?>", "\n"),
-        (r"(?is)<p[^>]*>(.*?)</p>", "$1\n\n"),
-        (r"(?is)</?(ul|ol|div|table|thead|tbody|tr|th|td|u)[^>]*>", "\n"),
-    ] {
-        let re = Regex::new(pat).unwrap();
-        s = re.replace_all(&s, rep).to_string();
+    for (re, rep) in rules {
+        s = re.replace_all(&s, *rep).to_string();
     }
-    let tag_re = Regex::new(r"(?s)<[^>]*>").unwrap();
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"(?s)<[^>]*>").unwrap());
     let plain = unescape_html(&tag_re.replace_all(&s, ""));
-    let multi_nl = Regex::new(r"\n{3,}").unwrap();
+    let multi_nl = MULTI_NL.get_or_init(|| Regex::new(r"\n{3,}").unwrap());
     multi_nl.replace_all(plain.trim(), "\n\n").to_string()
 }
 
@@ -902,8 +1075,8 @@ fn parse_docx_rels(rels_xml: &str) -> HashMap<String, String> {
     map
 }
 
-fn load_docx_media_data_url(
-    zip: &mut ZipArchive<fs::File>,
+fn load_docx_media_data_url<R: Read + std::io::Seek>(
+    zip: &mut ZipArchive<R>,
     rels: &HashMap<String, String>,
     cache: &mut HashMap<String, String>,
     rid: &str,
@@ -1000,9 +1173,9 @@ fn parse_numbering_ordered_map(numbering_xml: &str) -> HashMap<String, bool> {
     out
 }
 
-pub(crate) fn parse_docx_bytes(path: &str) -> Result<(String, String, Option<PageLayoutMeta>), String> {
-    let file = fs::File::open(path).map_err(|e| format!("Failed to open DOCX '{path}': {e}"))?;
-    let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid DOCX archive '{path}': {e}"))?;
+pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<PageLayoutMeta>), String> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| format!("Invalid DOCX archive: {e}"))?;
 
     let rels: HashMap<String, String> = match zip.by_name("word/_rels/document.xml.rels") {
         Ok(mut entry) => {
@@ -1024,7 +1197,7 @@ pub(crate) fn parse_docx_bytes(path: &str) -> Result<(String, String, Option<Pag
 
     let mut doc_xml = String::new();
     zip.by_name("word/document.xml")
-        .map_err(|e| format!("Missing word/document.xml in '{path}': {e}"))?
+        .map_err(|e| format!("Missing word/document.xml: {e}"))?
         .read_to_string(&mut doc_xml)
         .map_err(|e| format!("Failed reading word/document.xml: {e}"))?;
 
@@ -2070,6 +2243,7 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
     let mut callout_bw: f32 = 1.0;
     let mut callout_inner = String::new();
     let mut capture_cell_inner = false;
+    let mut cell_depth = 0usize;
     let mut cell_inner_buf = String::new();
 
     let current_style = |stack: &[StyleFrame]| -> RunStyle {
@@ -2173,7 +2347,10 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
         st
     };
 
-    let token_re = Regex::new(r"(?s)<(/?)([a-zA-Z0-9]+)((?:\s+[^>]*)?)(/?)>|([^<]+)").unwrap();
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    let token_re = TOKEN_RE.get_or_init(|| {
+        Regex::new(r"(?s)<(/?)([a-zA-Z0-9]+)((?:\s+[^>]*)?)(/?)>|([^<]+)").unwrap()
+    });
     for cap in token_re.captures_iter(html) {
         let raw_match = cap.get(0).map(|m| m.as_str()).unwrap_or("");
         if in_callout {
@@ -2205,20 +2382,26 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
 
         // Capture full raw inner HTML for multi-block table cells (e.g. 2-column layout sidebars!)
         if capture_cell_inner {
-            let is_end_cell = cap.get(1).map(|m| m.as_str() == "/").unwrap_or(false)
-                && cap
-                    .get(2)
-                    .map(|m| {
-                        let t = m.as_str().to_lowercase();
-                        t == "td" || t == "th"
-                    })
-                    .unwrap_or(false);
-            if is_end_cell {
-                cur_cell.inner_html = Some(std::mem::take(&mut cell_inner_buf));
-                capture_cell_inner = false;
-                cur_row.push(std::mem::take(&mut cur_cell));
-                in_cell = false;
-                continue;
+            if let Some(tag_m) = cap.get(2) {
+                let tn = tag_m.as_str().to_lowercase();
+                if tn == "td" || tn == "th" {
+                    let is_c = cap.get(1).map(|m| m.as_str() == "/").unwrap_or(false);
+                    let is_sc = cap.get(4).map(|m| m.as_str() == "/").unwrap_or(false);
+                    if !is_sc {
+                        if is_c {
+                            cell_depth = cell_depth.saturating_sub(1);
+                            if cell_depth == 0 {
+                                cur_cell.inner_html = Some(std::mem::take(&mut cell_inner_buf));
+                                capture_cell_inner = false;
+                                cur_row.push(std::mem::take(&mut cur_cell));
+                                in_cell = false;
+                                continue;
+                            }
+                        } else {
+                            cell_depth += 1;
+                        }
+                    }
+                }
             }
             cell_inner_buf.push_str(raw_match);
             continue;
@@ -2582,6 +2765,7 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                 if cur_table.border_style == "none" {
                     // Preserve each heading/paragraph/list as a real separate <w:p> inside borderless layout columns
                     capture_cell_inner = true;
+                    cell_depth = 1;
                     cell_inner_buf.clear();
                     continue;
                 }
@@ -3225,10 +3409,11 @@ fn build_docx_bytes(html: &str, page_meta: Option<&PageLayoutMeta>) -> Result<Ve
 // PPTX reader & writer
 // ---------------------------------------------------------------------------
 
-fn parse_pptx_slides(path: &str) -> Result<Vec<SlideData>, String> {
-    let file = fs::File::open(path).map_err(|e| format!("Failed to open PPTX '{path}': {e}"))?;
-    let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid PPTX archive '{path}': {e}"))?;
-    let slide_re = Regex::new(r"^ppt/slides/slide(\d+)\.xml$").unwrap();
+fn parse_pptx_slides_slice(bytes: &[u8]) -> Result<Vec<SlideData>, String> {
+    static SLIDE_RE: OnceLock<Regex> = OnceLock::new();
+    let mut zip = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| format!("Invalid PPTX archive: {e}"))?;
+    let slide_re = SLIDE_RE.get_or_init(|| Regex::new(r"^ppt/slides/slide(\d+)\.xml$").unwrap());
 
     let mut indexed_names: BTreeMap<usize, String> = BTreeMap::new();
     for i in 0..zip.len() {
@@ -3577,9 +3762,9 @@ fn cell_to_string(cell: &Data) -> String {
     }
 }
 
-pub(crate) fn load_spreadsheet_calamine(path: &str, format: &str) -> Result<EditableDocument, String> {
-    let mut wb = open_workbook_auto(path)
-        .map_err(|e| format!("Failed to open spreadsheet '{path}': {e}"))?;
+pub(crate) fn load_spreadsheet_calamine_slice(bytes: &[u8], format: &str) -> Result<EditableDocument, String> {
+    let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes))
+        .map_err(|e| format!("Failed to open spreadsheet bytes: {e}"))?;
     let names = wb.sheet_names().to_vec();
     let mut sheets = Vec::with_capacity(names.len());
     for name in names {
@@ -3795,9 +3980,9 @@ fn parse_odt_page_meta(styles_xml: &str) -> Option<PageLayoutMeta> {
     if found { Some(meta) } else { None }
 }
 
-pub(crate) fn parse_odt_bytes(path: &str) -> Result<(String, String, Option<PageLayoutMeta>), String> {
-    let file = fs::File::open(path).map_err(|e| format!("Failed to open ODT '{path}': {e}"))?;
-    let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid ODT archive '{path}': {e}"))?;
+pub(crate) fn parse_odt_slice(bytes: &[u8]) -> Result<(String, String, Option<PageLayoutMeta>), String> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| format!("Invalid ODT archive: {e}"))?;
 
     let mut styles: HashMap<String, OdtStyleDef> = HashMap::new();
     let mut page_meta = None;
@@ -3810,7 +3995,7 @@ pub(crate) fn parse_odt_bytes(path: &str) -> Result<(String, String, Option<Page
 
     let mut content_xml = String::new();
     zip.by_name("content.xml")
-        .map_err(|e| format!("Missing content.xml in ODT '{path}': {e}"))?
+        .map_err(|e| format!("Missing content.xml in ODT: {e}"))?
         .read_to_string(&mut content_xml)
         .map_err(|e| format!("Failed reading ODT content.xml: {e}"))?;
     parse_odt_styles(&content_xml, &mut styles);
@@ -4181,13 +4366,42 @@ fn build_odt_bytes(html: &str, page_meta: Option<&PageLayoutMeta>) -> Result<Vec
                     body_xml.push_str("<table:table-row>");
                     for cell in row {
                         let mut c_inner = String::new();
-                        push_runs(&cell.runs, &mut c_inner, &mut auto_styles, &mut style_idx, &mut pictures);
+                        if !cell.runs.is_empty() {
+                            push_runs(&cell.runs, &mut c_inner, &mut auto_styles, &mut style_idx, &mut pictures);
+                        } else if let Some(ref ih) = cell.inner_html {
+                            let inner_blocks = parse_html_to_docx_blocks(ih);
+                            let mut cell_ps = String::new();
+                            for ib in inner_blocks {
+                                if let DocxBlock::Paragraph { runs, .. } = ib {
+                                    let mut pi = String::new();
+                                    push_runs(&runs, &mut pi, &mut auto_styles, &mut style_idx, &mut pictures);
+                                    cell_ps.push_str(&format!("<text:p>{pi}</text:p>"));
+                                }
+                            }
+                            if cell_ps.is_empty() {
+                                c_inner.push_str(&escape_xml(&strip_html_tags(ih)));
+                            } else {
+                                let cs_attr = if cell.colspan > 1 {
+                                    format!(r#" table:number-columns-spanned="{}""#, cell.colspan)
+                                } else {
+                                    String::new()
+                                };
+                                body_xml.push_str(&format!(r#"<table:table-cell{cs_attr}>{cell_ps}</table:table-cell>"#));
+                                for _ in 1..cell.colspan {
+                                    body_xml.push_str("<table:covered-table-cell/>");
+                                }
+                                continue;
+                            }
+                        }
                         let cs_attr = if cell.colspan > 1 {
                             format!(r#" table:number-columns-spanned="{}""#, cell.colspan)
                         } else {
                             String::new()
                         };
                         body_xml.push_str(&format!(r#"<table:table-cell{cs_attr}><text:p>{c_inner}</text:p></table:table-cell>"#));
+                        for _ in 1..cell.colspan {
+                            body_xml.push_str("<table:covered-table-cell/>");
+                        }
                     }
                     body_xml.push_str("</table:table-row>");
                 }
@@ -4261,12 +4475,12 @@ fn build_odt_bytes(html: &str, page_meta: Option<&PageLayoutMeta>) -> Result<Vec
     Ok(cursor.into_inner())
 }
 
-fn parse_odp_slides(path: &str) -> Result<Vec<SlideData>, String> {
-    let file = fs::File::open(path).map_err(|e| format!("Failed to open ODP '{path}': {e}"))?;
-    let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid ODP archive '{path}': {e}"))?;
+fn parse_odp_slides_slice(bytes: &[u8]) -> Result<Vec<SlideData>, String> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| format!("Invalid ODP archive: {e}"))?;
     let mut xml = String::new();
     zip.by_name("content.xml")
-        .map_err(|e| format!("Missing content.xml in ODP '{path}': {e}"))?
+        .map_err(|e| format!("Missing content.xml in ODP: {e}"))?
         .read_to_string(&mut xml)
         .map_err(|e| format!("Failed reading ODP content.xml: {e}"))?;
 
@@ -4357,9 +4571,8 @@ fn decode_win1252_byte(b: u8) -> char {
     }
 }
 
-pub(crate) fn parse_rtf_bytes(path: &str) -> Result<(String, String, Option<PageLayoutMeta>), String> {
-    let raw = fs::read(path).map_err(|e| format!("Failed to read RTF '{path}': {e}"))?;
-    let bytes = &raw;
+pub(crate) fn parse_rtf_slice(bytes: &[u8]) -> Result<(String, String, Option<PageLayoutMeta>), String> {
+    static RGB_RE: OnceLock<Regex> = OnceLock::new();
 
     // Pre-scan \colortbl for \cfN color references
     let raw_str = String::from_utf8_lossy(bytes);
@@ -4374,17 +4587,19 @@ pub(crate) fn parse_rtf_bytes(path: &str) -> Result<(String, String, Option<Page
                 if depth == 0 { end = ct_start + i; break; }
             }
         }
-        let inner = &raw_str[ct_start + 10..end];
-        let rgb_re = Regex::new(r"\\red(\d+)\\green(\d+)\\blue(\d+)").unwrap();
-        color_table.clear();
-        for entry in inner.split(';') {
-            if let Some(cap) = rgb_re.captures(entry) {
-                let r = cap[1].parse::<u8>().unwrap_or(0);
-                let g = cap[2].parse::<u8>().unwrap_or(0);
-                let b = cap[3].parse::<u8>().unwrap_or(0);
-                color_table.push(Some(format!("{r:02X}{g:02X}{b:02X}")));
-            } else {
-                color_table.push(None);
+        if end > ct_start + 10 {
+            let inner = &raw_str[ct_start + 10..end];
+            let rgb_re = RGB_RE.get_or_init(|| Regex::new(r"\\red(\d+)\\green(\d+)\\blue(\d+)").unwrap());
+            color_table.clear();
+            for entry in inner.split(';') {
+                if let Some(cap) = rgb_re.captures(entry) {
+                    let r = cap[1].parse::<u8>().unwrap_or(0);
+                    let g = cap[2].parse::<u8>().unwrap_or(0);
+                    let b = cap[3].parse::<u8>().unwrap_or(0);
+                    color_table.push(Some(format!("{r:02X}{g:02X}{b:02X}")));
+                } else {
+                    color_table.push(None);
+                }
             }
         }
     }
@@ -4618,18 +4833,43 @@ pub(crate) fn parse_rtf_bytes(path: &str) -> Result<(String, String, Option<Page
 }
 
 // ---------------------------------------------------------------------------
-// Public Document Loading / Saving
+// Public Document Loading / Saving (path & headless byte APIs)
 // ---------------------------------------------------------------------------
 
-pub fn load_editable_document(path: &str) -> Result<EditableDocument, String> {
-    if !Path::new(path).is_file() {
-        return Err(format!("File not found: '{path}'"));
+fn normalize_loaded_html(raw: &str) -> String {
+    static SCRIPT_RE: OnceLock<Regex> = OnceLock::new();
+    static BODY_RE: OnceLock<Regex> = OnceLock::new();
+    static PAGE_WRAP_RE: OnceLock<Regex> = OnceLock::new();
+    static HR_PB_RE: OnceLock<Regex> = OnceLock::new();
+    static DIV_PB_RE: OnceLock<Regex> = OnceLock::new();
+
+    let script_re = SCRIPT_RE.get_or_init(|| Regex::new(r"(?is)<script[^>]*>.*?</script>").unwrap());
+    let safe = script_re.replace_all(raw, "").to_string();
+    let body_re = BODY_RE.get_or_init(|| Regex::new(r"(?is)<body[^>]*>(.*?)</body>").unwrap());
+    let mut html = body_re
+        .captures(&safe)
+        .map(|c| c[1].trim().to_string())
+        .unwrap_or_else(|| safe.trim().to_string());
+    let page_wrap_re = PAGE_WRAP_RE
+        .get_or_init(|| Regex::new(r#"(?is)^\s*<div\s+class=["']page["']\s*>(.*)</div>\s*$"#).unwrap());
+    if let Some(caps) = page_wrap_re.captures(&html) {
+        html = caps[1].trim().to_string();
     }
-    let ext = file_ext_lower(path);
-    match ext.as_str() {
-        "txt" => {
-            let text = fs::read_to_string(path)
-                .map_err(|e| format!("Failed to read text file '{path}': {e}"))?;
+    let hr_pb_re = HR_PB_RE.get_or_init(|| Regex::new(r#"(?is)<hr[^>]*page-break[^>]*>"#).unwrap());
+    html = hr_pb_re.replace_all(&html, r#"<hr data-page-break="true" />"#).to_string();
+    let div_pb_re = DIV_PB_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div[^>]*page-break-(?:after|before)\s*:\s*always[^>]*>\s*</div>"#).unwrap()
+    });
+    div_pb_re.replace_all(&html, r#"<hr data-page-break="true" />"#).to_string()
+}
+
+/// Load an [`EditableDocument`] directly from in-memory bytes without touching the filesystem.
+pub fn load_editable_document_bytes(bytes: &[u8], format: OfficeFormat) -> OfficeResult<EditableDocument> {
+    match format {
+        OfficeFormat::Txt => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|e| OfficeError::Parse(format!("Invalid UTF-8 in TXT document: {e}")))?
+                .to_string();
             Ok(EditableDocument::RichText {
                 format: "txt".to_string(),
                 html: plain_text_to_html(&text),
@@ -4637,9 +4877,10 @@ pub fn load_editable_document(path: &str) -> Result<EditableDocument, String> {
                 page_meta: None,
             })
         }
-        "md" | "markdown" => {
-            let text = fs::read_to_string(path)
-                .map_err(|e| format!("Failed to read markdown file '{path}': {e}"))?;
+        OfficeFormat::Markdown => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|e| OfficeError::Parse(format!("Invalid UTF-8 in Markdown document: {e}")))?
+                .to_string();
             Ok(EditableDocument::RichText {
                 format: "md".to_string(),
                 html: markdown_to_html(&text),
@@ -4647,34 +4888,21 @@ pub fn load_editable_document(path: &str) -> Result<EditableDocument, String> {
                 page_meta: None,
             })
         }
-        "html" | "htm" => {
-            let raw = fs::read_to_string(path)
-                .map_err(|e| format!("Failed to read HTML file '{path}': {e}"))?;
-            let script_re = Regex::new(r"(?is)<script[^>]*>.*?</script>").unwrap();
-            let safe = script_re.replace_all(&raw, "").to_string();
-            let body_re = Regex::new(r"(?is)<body[^>]*>(.*?)</body>").unwrap();
-            let mut html = body_re
-                .captures(&safe)
-                .map(|c| c[1].trim().to_string())
-                .unwrap_or_else(|| safe.trim().to_string());
-            let page_wrap_re = Regex::new(r#"(?is)^\s*<div\s+class=["']page["']\s*>(.*)</div>\s*$"#).unwrap();
-            if let Some(caps) = page_wrap_re.captures(&html) {
-                html = caps[1].trim().to_string();
-            }
-            let hr_pb_re = Regex::new(r#"(?is)<hr[^>]*page-break[^>]*>"#).unwrap();
-            html = hr_pb_re.replace_all(&html, r#"<hr data-page-break="true" />"#).to_string();
-            let div_pb_re = Regex::new(r#"(?is)<div[^>]*page-break-(?:after|before)\s*:\s*always[^>]*>\s*</div>"#).unwrap();
-            html = div_pb_re.replace_all(&html, r#"<hr data-page-break="true" />"#).to_string();
+        OfficeFormat::Html => {
+            let raw = std::str::from_utf8(bytes)
+                .map_err(|e| OfficeError::Parse(format!("Invalid UTF-8 in HTML document: {e}")))?;
+            let html = normalize_loaded_html(raw);
             let plain_text = strip_html_tags(&html);
             Ok(EditableDocument::RichText {
-                format: ext,
+                format: "html".to_string(),
                 html,
                 plain_text,
                 page_meta: None,
             })
         }
-        "docx" => {
-            let (html, plain_text, page_meta) = parse_docx_bytes(path)?;
+        OfficeFormat::Docx => {
+            let (html, plain_text, page_meta) =
+                parse_docx_slice(bytes).map_err(OfficeError::Parse)?;
             Ok(EditableDocument::RichText {
                 format: "docx".to_string(),
                 html,
@@ -4682,8 +4910,9 @@ pub fn load_editable_document(path: &str) -> Result<EditableDocument, String> {
                 page_meta,
             })
         }
-        "odt" => {
-            let (html, plain_text, page_meta) = parse_odt_bytes(path)?;
+        OfficeFormat::Odt => {
+            let (html, plain_text, page_meta) =
+                parse_odt_slice(bytes).map_err(OfficeError::Parse)?;
             Ok(EditableDocument::RichText {
                 format: "odt".to_string(),
                 html,
@@ -4691,8 +4920,9 @@ pub fn load_editable_document(path: &str) -> Result<EditableDocument, String> {
                 page_meta,
             })
         }
-        "rtf" => {
-            let (html, plain_text, page_meta) = parse_rtf_bytes(path)?;
+        OfficeFormat::Rtf => {
+            let (html, plain_text, page_meta) =
+                parse_rtf_slice(bytes).map_err(OfficeError::Parse)?;
             Ok(EditableDocument::RichText {
                 format: "rtf".to_string(),
                 html,
@@ -4700,119 +4930,129 @@ pub fn load_editable_document(path: &str) -> Result<EditableDocument, String> {
                 page_meta,
             })
         }
-        "doc" => Err(
-            "Legacy binary '.doc' format is not supported by pure-Rust ralvah-office; please save it as '.docx' first."
-                .to_string(),
-        ),
-        "xlsx" | "xls" | "ods" => load_spreadsheet_calamine(path, &ext),
-        "csv" => {
+        OfficeFormat::Xlsx | OfficeFormat::Xls | OfficeFormat::Ods => {
+            load_spreadsheet_calamine_slice(bytes, format.as_ext()).map_err(OfficeError::Parse)
+        }
+        OfficeFormat::Csv => {
             let mut rdr = csv::ReaderBuilder::new()
                 .has_headers(false)
                 .flexible(true)
-                .from_path(path)
-                .map_err(|e| format!("Failed to open CSV '{path}': {e}"))?;
+                .from_reader(Cursor::new(bytes));
             let mut rows = Vec::new();
             for rec in rdr.records() {
-                let record = rec.map_err(|e| format!("CSV parse error: {e}"))?;
+                let record = rec.map_err(|e| OfficeError::Parse(format!("CSV parse error: {e}")))?;
                 rows.push(record.iter().map(|s| s.to_string()).collect());
             }
-            let name = Path::new(path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Sheet1")
-                .to_string();
             Ok(EditableDocument::Spreadsheet {
                 format: "csv".to_string(),
-                sheets: vec![SheetData { name, rows }],
+                sheets: vec![SheetData {
+                    name: "Sheet1".to_string(),
+                    rows,
+                }],
             })
         }
-        "pptx" => {
-            let slides = parse_pptx_slides(path)?;
+        OfficeFormat::Pptx => {
+            let slides = parse_pptx_slides_slice(bytes).map_err(OfficeError::Parse)?;
             Ok(EditableDocument::Presentation {
                 format: "pptx".to_string(),
                 slides,
             })
         }
-        "odp" => {
-            let slides = parse_odp_slides(path)?;
+        OfficeFormat::Odp => {
+            let slides = parse_odp_slides_slice(bytes).map_err(OfficeError::Parse)?;
             Ok(EditableDocument::Presentation {
                 format: "odp".to_string(),
                 slides,
             })
         }
-        "ppt" => Err(
-            "Legacy binary '.ppt' format is not supported by pure-Rust ralvah-office; please save it as '.pptx' first."
-                .to_string(),
-        ),
-        other => Err(format!("Unsupported editable document format '.{other}'")),
     }
 }
 
-pub fn save_editable_document(path: &str, doc: &EditableDocument) -> Result<String, String> {
-    let ext = file_ext_lower(path);
+/// Serialize an [`EditableDocument`] directly into bytes without touching the filesystem.
+pub fn save_editable_document_bytes(doc: &EditableDocument, format: OfficeFormat) -> OfficeResult<Vec<u8>> {
     match doc {
         EditableDocument::RichText {
             html,
             plain_text,
             page_meta,
             ..
-        } => match ext.as_str() {
-            "txt" => {
+        } => match format {
+            OfficeFormat::Txt => {
                 let text = if !plain_text.is_empty() {
                     plain_text.clone()
                 } else {
                     strip_html_tags(html)
                 };
-                write_bytes_atomic(path, text.as_bytes())
+                Ok(text.into_bytes())
             }
-            "md" | "markdown" => {
-                let md = html_to_markdown(html);
-                write_bytes_atomic(path, md.as_bytes())
-            }
-            "html" | "htm" => {
+            OfficeFormat::Markdown => Ok(html_to_markdown(html).into_bytes()),
+            OfficeFormat::Html => {
                 let doc_html = format!(
                     "<!DOCTYPE html>\n<html lang=\"es\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Document</title></head>\n<body>\n{html}\n</body>\n</html>\n"
                 );
-                write_bytes_atomic(path, doc_html.as_bytes())
+                Ok(doc_html.into_bytes())
             }
-            "docx" => {
-                let bytes = build_docx_bytes(html, page_meta.as_ref())?;
-                write_bytes_atomic(path, &bytes)
-            }
-            "odt" => {
-                let bytes = build_odt_bytes(html, page_meta.as_ref())?;
-                write_bytes_atomic(path, &bytes)
-            }
-            other => Err(format!("Cannot save RichText document as '.{other}'")),
+            OfficeFormat::Docx => build_docx_bytes(html, page_meta.as_ref()).map_err(OfficeError::Serialize),
+            OfficeFormat::Odt => build_odt_bytes(html, page_meta.as_ref()).map_err(OfficeError::Serialize),
+            other => Err(OfficeError::UnsupportedFormat(format!(
+                "Cannot save RichText document as '.{}'",
+                other.as_ext()
+            ))),
         },
-        EditableDocument::Spreadsheet { sheets, .. } => match ext.as_str() {
-            "xlsx" => {
-                let bytes = build_xlsx_bytes(sheets)?;
-                write_bytes_atomic(path, &bytes)
-            }
-            "csv" => {
+        EditableDocument::Spreadsheet { sheets, .. } => match format {
+            OfficeFormat::Xlsx => build_xlsx_bytes(sheets).map_err(OfficeError::Serialize),
+            OfficeFormat::Csv => {
                 let mut wtr = csv::Writer::from_writer(Vec::new());
                 if let Some(sheet) = sheets.first() {
                     for row in &sheet.rows {
                         wtr.write_record(row)
-                            .map_err(|e| format!("CSV write error: {e}"))?;
+                            .map_err(|e| OfficeError::Serialize(format!("CSV write error: {e}")))?;
                     }
                 }
-                let data = wtr
-                    .into_inner()
-                    .map_err(|e| format!("CSV flush error: {e}"))?;
-                write_bytes_atomic(path, &data)
+                wtr.into_inner()
+                    .map_err(|e| OfficeError::Serialize(format!("CSV flush error: {e}")))
             }
-            other => Err(format!("Cannot save Spreadsheet document as '.{other}'")),
+            other => Err(OfficeError::UnsupportedFormat(format!(
+                "Cannot save Spreadsheet document as '.{}'",
+                other.as_ext()
+            ))),
         },
-        EditableDocument::Presentation { slides, .. } => match ext.as_str() {
-            "pptx" => {
-                let bytes = build_pptx_bytes(slides)?;
-                write_bytes_atomic(path, &bytes)
-            }
-            other => Err(format!("Cannot save Presentation document as '.{other}'")),
+        EditableDocument::Presentation { slides, .. } => match format {
+            OfficeFormat::Pptx => build_pptx_bytes(slides).map_err(OfficeError::Serialize),
+            other => Err(OfficeError::UnsupportedFormat(format!(
+                "Cannot save Presentation document as '.{}'",
+                other.as_ext()
+            ))),
         },
     }
+}
+
+pub fn load_editable_document(path: impl AsRef<Path>) -> OfficeResult<EditableDocument> {
+    let path = path.as_ref();
+    if !path.is_file() {
+        return Err(OfficeError::Io(format!("File not found: '{}'", path.display())));
+    }
+    let format = OfficeFormat::from_path(path)?;
+    let bytes = fs::read(path)
+        .map_err(|e| OfficeError::Io(format!("Failed to read '{}': {e}", path.display())))?;
+    let mut doc = load_editable_document_bytes(&bytes, format)?;
+    if let (OfficeFormat::Csv, EditableDocument::Spreadsheet { sheets, .. }) = (format, &mut doc) {
+        if let Some(sheet) = sheets.first_mut() {
+            sheet.name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Sheet1")
+                .to_string();
+        }
+    }
+    Ok(doc)
+}
+
+pub fn save_editable_document(path: impl AsRef<Path>, doc: &EditableDocument) -> OfficeResult<PathBuf> {
+    let path = path.as_ref();
+    let format = OfficeFormat::from_path(path)?;
+    let bytes = save_editable_document_bytes(doc, format)?;
+    write_bytes_atomic(path, &bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -4820,33 +5060,53 @@ pub fn save_editable_document(path: &str, doc: &EditableDocument) -> Result<Stri
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "pdf-export")]
-pub fn office_to_pdf(input_path: &str, output_path: Option<&str>) -> Result<String, String> {
-    crate::pdf_render::office_to_pdf_native(input_path, output_path)
+pub fn office_to_pdf(input_path: impl AsRef<Path>, output_path: Option<&Path>) -> OfficeResult<PathBuf> {
+    crate::pdf_render::office_to_pdf_native(input_path.as_ref(), output_path)
 }
 
 #[cfg(feature = "pdf-export")]
-pub fn html_to_pdf(input_path: &str, output_path: &str) -> Result<String, String> {
-    crate::pdf_render::html_to_pdf_native(input_path, output_path)
+pub fn html_to_pdf(input_path: impl AsRef<Path>, output_path: impl AsRef<Path>) -> OfficeResult<PathBuf> {
+    crate::pdf_render::html_to_pdf_native(input_path.as_ref(), output_path.as_ref())
 }
 
 #[cfg(feature = "pdf-export")]
-pub fn pdf_to_pdfa(input_path: &str, output_path: &str) -> Result<String, String> {
-    crate::pdf_render::pdf_to_pdfa_native(input_path, output_path)
+pub fn pdf_to_pdfa(input_path: impl AsRef<Path>, output_path: impl AsRef<Path>) -> OfficeResult<PathBuf> {
+    crate::pdf_render::pdf_to_pdfa_native(input_path.as_ref(), output_path.as_ref())
+}
+
+/// Render an HTML string directly to PDF (or PDF/A-2b) bytes in memory.
+#[cfg(feature = "pdf-export")]
+pub fn html_str_to_pdf_bytes(
+    html: &str,
+    page_meta: Option<&PageLayoutMeta>,
+    pdfa_2b: bool,
+) -> OfficeResult<Vec<u8>> {
+    crate::pdf_render::html_str_to_pdf_bytes_native(html, page_meta, pdfa_2b)
+}
+
+/// Render in-memory Office/text document bytes directly to PDF (or PDF/A-2b) bytes.
+#[cfg(feature = "pdf-export")]
+pub fn office_bytes_to_pdf(
+    bytes: &[u8],
+    format: OfficeFormat,
+    pdfa_2b: bool,
+) -> OfficeResult<Vec<u8>> {
+    crate::pdf_render::office_bytes_to_pdf_native(bytes, format, pdfa_2b)
 }
 
 #[cfg(feature = "pdf-import")]
-fn extract_pdf_page_texts(pdf_path: &str) -> Result<Vec<String>, String> {
+fn extract_pdf_page_texts(pdf_path: &Path) -> OfficeResult<Vec<String>> {
     let pdfium = bind_pdfium()?;
     let doc = pdfium
         .load_pdf_from_file(pdf_path, None)
-        .map_err(|e| format!("Failed to open PDF '{pdf_path}': {e}"))?;
+        .map_err(|e| OfficeError::Pdf(format!("Failed to open PDF '{}': {e}", pdf_path.display())))?;
     let count = doc.pages().len();
     let mut pages = Vec::with_capacity(count as usize);
     for i in 0..count {
         let page = doc
             .pages()
             .get(i)
-            .map_err(|e| format!("Failed to read page {}: {e}", i + 1))?;
+            .map_err(|e| OfficeError::Pdf(format!("Failed to read page {}: {e}", i + 1)))?;
         let text = page
             .text()
             .map(|t| t.all().replace("\r\n", "\n"))
@@ -4871,7 +5131,7 @@ fn hex_to_xl_color(hex: &str) -> Option<XlColor> {
 }
 
 #[cfg(feature = "pdf-import")]
-fn build_visual_xlsx_bytes(pdf_path: &str) -> Result<Vec<u8>, String> {
+fn build_visual_xlsx_bytes(pdf_path: &Path) -> OfficeResult<Vec<u8>> {
     let pages = extract_pdf_tables_for_xlsx(pdf_path)?;
     let mut wb = Workbook::new();
 
@@ -4914,7 +5174,7 @@ fn build_visual_xlsx_bytes(pdf_path: &str) -> Result<Vec<u8>, String> {
                             fmt = fmt.set_font_color(c);
                         }
                     }
-                    match cell.align {
+                    match cell.align.as_str() {
                         "center" => fmt = fmt.set_align(FormatAlign::Center),
                         "right" => fmt = fmt.set_align(FormatAlign::Right),
                         _ => {}
@@ -4946,11 +5206,15 @@ fn build_visual_xlsx_bytes(pdf_path: &str) -> Result<Vec<u8>, String> {
                     }
 
                     let trimmed = cell.text.trim();
-                    let is_num_str = !trimmed.is_empty()
+                    let parsed_num = if !trimmed.is_empty()
                         && !(trimmed.len() > 1
                             && trimmed.starts_with('0')
                             && !trimmed.starts_with("0."))
-                        && trimmed.parse::<f64>().is_ok();
+                    {
+                        trimmed.parse::<f64>().ok().filter(|n| n.is_finite())
+                    } else {
+                        None
+                    };
 
                     if cell.colspan > 1 {
                         let end_col = col_cursor + cell.colspan as u16 - 1;
@@ -4962,8 +5226,7 @@ fn build_visual_xlsx_bytes(pdf_path: &str) -> Result<Vec<u8>, String> {
                             &cell.text,
                             &fmt,
                         );
-                    } else if is_num_str {
-                        let num = trimmed.parse::<f64>().unwrap();
+                    } else if let Some(num) = parsed_num {
                         let _ = ws.write_number_with_format(row_cursor, col_cursor, num, &fmt);
                     } else {
                         let _ = ws.write_string_with_format(
@@ -4989,7 +5252,7 @@ fn build_visual_xlsx_bytes(pdf_path: &str) -> Result<Vec<u8>, String> {
     }
 
     wb.save_to_buffer()
-        .map_err(|e| format!("Failed to serialize XLSX workbook: {e}"))
+        .map_err(|e| OfficeError::Serialize(format!("Failed to serialize XLSX workbook: {e}")))
 }
 
 #[cfg(feature = "pdf-import")]
@@ -5178,7 +5441,7 @@ fn build_visual_pptx_bytes(slides: &[PptxPageSlide]) -> Result<Vec<u8>, String> 
                         let sz_hundredths = (*font_size_pt * 100.0).round().clamp(600.0, 14400.0) as u32;
                         let b_attr = if *bold { r#" b="1""# } else { "" };
                         let i_attr = if *italic { r#" i="1""# } else { "" };
-                        let algn = match *align {
+                        let algn = match align.as_str() {
                             "center" => "ctr",
                             "right" => "r",
                             _ => "l",
@@ -5233,30 +5496,28 @@ fn build_visual_pptx_bytes(slides: &[PptxPageSlide]) -> Result<Vec<u8>, String> 
 }
 
 #[cfg(feature = "pdf-import")]
-pub fn extract_pdf_visual_html(pdf_path: &str) -> Result<String, String> {
-    Ok(extract_pdf_visual_document(pdf_path)?.html)
+pub fn extract_pdf_visual_html(pdf_path: impl AsRef<Path>) -> OfficeResult<String> {
+    Ok(extract_pdf_visual_document(pdf_path.as_ref())?.html)
 }
 
 #[cfg(feature = "pdf-import")]
 pub fn convert_pdf_for_edit(
-    pdf_path: &str,
-    target_format: &str,
-    output_path: Option<&str>,
-) -> Result<String, String> {
-    let fmt = target_format.trim().trim_start_matches('.').to_lowercase();
+    pdf_path: impl AsRef<Path>,
+    target: PdfExportTarget,
+    output_path: Option<&Path>,
+) -> OfficeResult<PathBuf> {
+    let pdf_path = pdf_path.as_ref();
     let out = output_path
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(pdf_path).with_extension(&fmt))
-        .to_string_lossy()
-        .to_string();
+        .unwrap_or_else(|| pdf_path.with_extension(target.as_ext()));
 
-    match fmt.as_str() {
-        "txt" => {
+    match target {
+        PdfExportTarget::Txt => {
             let pages = extract_pdf_page_texts(pdf_path)?;
             let joined = pages.join("\n\n--- Page Break ---\n\n");
             write_bytes_atomic(&out, joined.as_bytes())
         }
-        "md" | "markdown" => {
+        PdfExportTarget::Markdown => {
             let pages = extract_pdf_page_texts(pdf_path)?;
             let md = pages
                 .iter()
@@ -5266,7 +5527,7 @@ pub fn convert_pdf_for_edit(
                 .join("\n\n");
             write_bytes_atomic(&out, md.as_bytes())
         }
-        "html" | "htm" => {
+        PdfExportTarget::Html => {
             let vis = extract_pdf_visual_document(pdf_path)?;
             let pw = vis.page_meta.width_pt;
             let ml = vis.page_meta.margin_left_pt;
@@ -5279,28 +5540,27 @@ pub fn convert_pdf_for_edit(
             );
             write_bytes_atomic(&out, doc_html.as_bytes())
         }
-        "docx" => {
+        PdfExportTarget::Docx => {
             let vis = extract_pdf_visual_document(pdf_path)?;
             let meta: PageLayoutMeta = vis.page_meta.into();
-            let bytes = build_docx_bytes(&vis.html, Some(&meta))?;
+            let bytes = build_docx_bytes(&vis.html, Some(&meta)).map_err(OfficeError::Serialize)?;
             write_bytes_atomic(&out, &bytes)
         }
-        "odt" => {
+        PdfExportTarget::Odt => {
             let vis = extract_pdf_visual_document(pdf_path)?;
             let meta: PageLayoutMeta = vis.page_meta.into();
-            let bytes = build_odt_bytes(&vis.html, Some(&meta))?;
+            let bytes = build_odt_bytes(&vis.html, Some(&meta)).map_err(OfficeError::Serialize)?;
             write_bytes_atomic(&out, &bytes)
         }
-        "xlsx" => {
+        PdfExportTarget::Xlsx => {
             let bytes = build_visual_xlsx_bytes(pdf_path)?;
             write_bytes_atomic(&out, &bytes)
         }
-        "pptx" => {
+        PdfExportTarget::Pptx => {
             let slides = extract_pdf_slides_for_pptx(pdf_path)?;
-            let bytes = build_visual_pptx_bytes(&slides)?;
+            let bytes = build_visual_pptx_bytes(&slides).map_err(OfficeError::Serialize)?;
             write_bytes_atomic(&out, &bytes)
         }
-        other => Err(format!("Unsupported target format '{other}' for convert_pdf_for_edit")),
     }
 }
 
@@ -5328,8 +5588,8 @@ mod tests {
             plain_text: "Hello\n\nWorld".into(),
             page_meta: None,
         };
-        save_editable_document(&txt_path.to_string_lossy(), &txt_doc).unwrap();
-        let loaded_txt = load_editable_document(&txt_path.to_string_lossy()).unwrap();
+        save_editable_document(&txt_path, &txt_doc).unwrap();
+        let loaded_txt = load_editable_document(&txt_path).unwrap();
         match loaded_txt {
             EditableDocument::RichText { plain_text, html, .. } => {
                 assert!(plain_text.contains("Hello"));
@@ -5342,7 +5602,7 @@ mod tests {
         let md_path = d.join("doc.md");
         fs::write(&md_path, "# Title\n\nSome **bold** and *italic* text.\n\n- Item A\n- Item B\n")
             .unwrap();
-        let loaded_md = load_editable_document(&md_path.to_string_lossy()).unwrap();
+        let loaded_md = load_editable_document(&md_path).unwrap();
         match &loaded_md {
             EditableDocument::RichText { html, .. } => {
                 assert!(html.contains("<h1>Title</h1>"));
@@ -5353,7 +5613,7 @@ mod tests {
             _ => panic!("Expected RichText"),
         }
         let md_out = d.join("doc_out.md");
-        save_editable_document(&md_out.to_string_lossy(), &loaded_md).unwrap();
+        save_editable_document(&md_out, &loaded_md).unwrap();
         let md_saved = fs::read_to_string(&md_out).unwrap();
         assert!(md_saved.contains("# Title"));
         assert!(md_saved.contains("**bold**"));
@@ -5365,7 +5625,7 @@ mod tests {
             "<html><body><script>alert(1)</script><p>Safe content</p></body></html>",
         )
         .unwrap();
-        let loaded_html = load_editable_document(&html_path.to_string_lossy()).unwrap();
+        let loaded_html = load_editable_document(&html_path).unwrap();
         match &loaded_html {
             EditableDocument::RichText { html, .. } => {
                 assert!(!html.contains("<script"));
@@ -5374,7 +5634,7 @@ mod tests {
             _ => panic!("Expected RichText"),
         }
         let html_out = d.join("page_out.html");
-        save_editable_document(&html_out.to_string_lossy(), &loaded_html).unwrap();
+        save_editable_document(&html_out, &loaded_html).unwrap();
         assert!(fs::read_to_string(&html_out).unwrap().contains("<!DOCTYPE html>"));
 
         let _ = fs::remove_dir_all(&d);
@@ -5392,8 +5652,8 @@ mod tests {
             plain_text: String::new(),
             page_meta: None,
         };
-        save_editable_document(&docx_path.to_string_lossy(), &doc).unwrap();
-        let loaded = load_editable_document(&docx_path.to_string_lossy()).unwrap();
+        save_editable_document(&docx_path, &doc).unwrap();
+        let loaded = load_editable_document(&docx_path).unwrap();
         match loaded {
             EditableDocument::RichText { html, plain_text, .. } => {
                 assert!(html.contains("<h1") && html.contains(">Report</h1>"), "got: {html}");
@@ -5429,7 +5689,7 @@ mod tests {
         ];
         let xlsx_path = d.join("data.xlsx");
         save_editable_document(
-            &xlsx_path.to_string_lossy(),
+            &xlsx_path,
             &EditableDocument::Spreadsheet {
                 format: "xlsx".into(),
                 sheets: sheets.clone(),
@@ -5437,7 +5697,7 @@ mod tests {
         )
         .unwrap();
 
-        let loaded_xlsx = load_editable_document(&xlsx_path.to_string_lossy()).unwrap();
+        let loaded_xlsx = load_editable_document(&xlsx_path).unwrap();
         match loaded_xlsx {
             EditableDocument::Spreadsheet { sheets: s, .. } => {
                 assert_eq!(s.len(), 2);
@@ -5451,14 +5711,14 @@ mod tests {
 
         let csv_path = d.join("data.csv");
         save_editable_document(
-            &csv_path.to_string_lossy(),
+            &csv_path,
             &EditableDocument::Spreadsheet {
                 format: "csv".into(),
                 sheets: vec![sheets[0].clone()],
             },
         )
         .unwrap();
-        let loaded_csv = load_editable_document(&csv_path.to_string_lossy()).unwrap();
+        let loaded_csv = load_editable_document(&csv_path).unwrap();
         match loaded_csv {
             EditableDocument::Spreadsheet { sheets: s, .. } => {
                 assert_eq!(s.len(), 1);
@@ -5488,14 +5748,14 @@ mod tests {
             },
         ];
         save_editable_document(
-            &pptx_path.to_string_lossy(),
+            &pptx_path,
             &EditableDocument::Presentation {
                 format: "pptx".into(),
                 slides: slides.clone(),
             },
         )
         .unwrap();
-        let loaded = load_editable_document(&pptx_path.to_string_lossy()).unwrap();
+        let loaded = load_editable_document(&pptx_path).unwrap();
         match loaded {
             EditableDocument::Presentation { slides: s, .. } => {
                 assert_eq!(s.len(), 2);
@@ -5518,16 +5778,16 @@ mod tests {
         create_sample_pdf(&pdf, &["Chapter One\nHello PDF Edit", "Chapter Two\nPage two body"]);
 
         let txt_out = d.join("sample.txt");
-        convert_pdf_for_edit(&pdf.to_string_lossy(), "txt", Some(&txt_out.to_string_lossy()))
+        convert_pdf_for_edit(&pdf, PdfExportTarget::Txt, Some(&txt_out))
             .unwrap();
         let txt_content = fs::read_to_string(&txt_out).unwrap();
         assert!(txt_content.contains("Hello PDF Edit"));
         assert!(txt_content.contains("Page two body"));
 
         let docx_out = d.join("sample.docx");
-        convert_pdf_for_edit(&pdf.to_string_lossy(), "docx", Some(&docx_out.to_string_lossy()))
+        convert_pdf_for_edit(&pdf, PdfExportTarget::Docx, Some(&docx_out))
             .unwrap();
-        let loaded_docx = load_editable_document(&docx_out.to_string_lossy()).unwrap();
+        let loaded_docx = load_editable_document(&docx_out).unwrap();
         match loaded_docx {
             EditableDocument::RichText { plain_text, .. } => {
                 assert!(plain_text.contains("Hello PDF Edit"));
@@ -5536,15 +5796,15 @@ mod tests {
         }
 
         let xlsx_out = d.join("sample.xlsx");
-        convert_pdf_for_edit(&pdf.to_string_lossy(), "xlsx", Some(&xlsx_out.to_string_lossy()))
+        convert_pdf_for_edit(&pdf, PdfExportTarget::Xlsx, Some(&xlsx_out))
             .unwrap();
-        let loaded_xlsx = load_editable_document(&xlsx_out.to_string_lossy()).unwrap();
+        let loaded_xlsx = load_editable_document(&xlsx_out).unwrap();
         assert!(matches!(loaded_xlsx, EditableDocument::Spreadsheet { .. }));
 
         let pptx_out = d.join("sample.pptx");
-        convert_pdf_for_edit(&pdf.to_string_lossy(), "pptx", Some(&pptx_out.to_string_lossy()))
+        convert_pdf_for_edit(&pdf, PdfExportTarget::Pptx, Some(&pptx_out))
             .unwrap();
-        let loaded_pptx = load_editable_document(&pptx_out.to_string_lossy()).unwrap();
+        let loaded_pptx = load_editable_document(&pptx_out).unwrap();
         match loaded_pptx {
             EditableDocument::Presentation { slides, .. } => {
                 assert_eq!(slides.len(), 2);
@@ -5707,14 +5967,9 @@ mod tests {
         build_rich_synthetic_pdf(&pdf_path);
 
         let docx_out = d.join("rich_visual.docx");
-        convert_pdf_for_edit(
-            &pdf_path.to_string_lossy(),
-            "docx",
-            Some(&docx_out.to_string_lossy()),
-        )
-        .unwrap();
+        convert_pdf_for_edit(&pdf_path, PdfExportTarget::Docx, Some(&docx_out)).unwrap();
 
-        let loaded = load_editable_document(&docx_out.to_string_lossy()).unwrap();
+        let loaded = load_editable_document(&docx_out).unwrap();
         let html = match &loaded {
             EditableDocument::RichText { html, plain_text, .. } => {
                 assert!(plain_text.contains("Project Report"), "plain: {plain_text}");
@@ -5748,8 +6003,8 @@ mod tests {
 
         // Save -> load roundtrip confirming styles, shading, fonts, and inline image all survive!
         let docx_rt = d.join("rich_visual_rt.docx");
-        save_editable_document(&docx_rt.to_string_lossy(), &loaded).unwrap();
-        let reloaded = load_editable_document(&docx_rt.to_string_lossy()).unwrap();
+        save_editable_document(&docx_rt, &loaded).unwrap();
+        let reloaded = load_editable_document(&docx_rt).unwrap();
         let rt_html = match reloaded {
             EditableDocument::RichText { html, .. } => html,
             _ => panic!("Expected RichText from roundtripped DOCX"),
@@ -5778,12 +6033,7 @@ mod tests {
 
         // Also verify HTML export preserves the same rich output.
         let html_out = d.join("rich_visual.html");
-        convert_pdf_for_edit(
-            &pdf_path.to_string_lossy(),
-            "html",
-            Some(&html_out.to_string_lossy()),
-        )
-        .unwrap();
+        convert_pdf_for_edit(&pdf_path, PdfExportTarget::Html, Some(&html_out)).unwrap();
         let html_file = fs::read_to_string(&html_out).unwrap();
         assert!(html_file.contains("<!DOCTYPE html>"));
         assert!(html_file.contains(r#"<img src="data:image/png;base64,"#));
@@ -5802,8 +6052,8 @@ mod tests {
         let b1_pdf = d.join("b1.pdf");
         build_benchmark1_exam_pdf(&b1_pdf);
         let b1_docx = d.join("b1.docx");
-        convert_pdf_for_edit(&b1_pdf.to_string_lossy(), "docx", Some(&b1_docx.to_string_lossy())).unwrap();
-        let b1_loaded = load_editable_document(&b1_docx.to_string_lossy()).unwrap();
+        convert_pdf_for_edit(&b1_pdf, PdfExportTarget::Docx, Some(&b1_docx)).unwrap();
+        let b1_loaded = load_editable_document(&b1_docx).unwrap();
         match &b1_loaded {
             EditableDocument::RichText { html, page_meta, .. } => {
                 assert!(page_meta.is_some(), "expected page_meta on converted DOCX");
@@ -5816,8 +6066,8 @@ mod tests {
 
         // Benchmark 1 -> styled XLSX
         let b1_xlsx = d.join("b1.xlsx");
-        convert_pdf_for_edit(&b1_pdf.to_string_lossy(), "xlsx", Some(&b1_xlsx.to_string_lossy())).unwrap();
-        let b1_xl_loaded = load_editable_document(&b1_xlsx.to_string_lossy()).unwrap();
+        convert_pdf_for_edit(&b1_pdf, PdfExportTarget::Xlsx, Some(&b1_xlsx)).unwrap();
+        let b1_xl_loaded = load_editable_document(&b1_xlsx).unwrap();
         match b1_xl_loaded {
             EditableDocument::Spreadsheet { sheets, .. } => {
                 assert_eq!(sheets.len(), 1);
@@ -5831,8 +6081,8 @@ mod tests {
         let b2_pdf = d.join("b2.pdf");
         build_benchmark2_invoice_pdf(&b2_pdf);
         let b2_docx = d.join("b2.docx");
-        convert_pdf_for_edit(&b2_pdf.to_string_lossy(), "docx", Some(&b2_docx.to_string_lossy())).unwrap();
-        let b2_loaded = load_editable_document(&b2_docx.to_string_lossy()).unwrap();
+        convert_pdf_for_edit(&b2_pdf, PdfExportTarget::Docx, Some(&b2_docx)).unwrap();
+        let b2_loaded = load_editable_document(&b2_docx).unwrap();
         match &b2_loaded {
             EditableDocument::RichText { html, .. } => {
                 assert!(html.contains(r#"data-border-style="grid""#), "expected grid table: {html}");
@@ -5847,7 +6097,7 @@ mod tests {
 
         // Benchmark 2 -> visual PPTX
         let b2_pptx = d.join("b2.pptx");
-        convert_pdf_for_edit(&b2_pdf.to_string_lossy(), "pptx", Some(&b2_pptx.to_string_lossy())).unwrap();
+        convert_pdf_for_edit(&b2_pdf, PdfExportTarget::Pptx, Some(&b2_pptx)).unwrap();
         let zip_file = fs::File::open(&b2_pptx).unwrap();
         let mut archive = ZipArchive::new(zip_file).unwrap();
         let mut slide_xml = String::new();
@@ -5881,7 +6131,8 @@ mod tests {
             zip.finish().unwrap();
         }
 
-        let (html, _plain, _meta) = parse_docx_bytes(&tmp.to_string_lossy()).unwrap();
+        let raw = fs::read(&tmp).unwrap();
+        let (html, _plain, _meta) = parse_docx_slice(&raw).unwrap();
         let _ = fs::remove_file(&tmp);
 
         assert!(!html.trim_start().starts_with("<hr"), "Must not emit leading page break: {html}");
@@ -5921,7 +6172,8 @@ mod tests {
             zip.finish().unwrap();
         }
 
-        let (_html, _plain, meta) = parse_docx_bytes(&tmp.to_string_lossy()).unwrap();
+        let raw = fs::read(&tmp).unwrap();
+        let (_html, _plain, meta) = parse_docx_slice(&raw).unwrap();
         let _ = fs::remove_file(&tmp);
         let m = meta.expect("page_meta should be parsed");
         assert!(m.width_pt > m.height_pt, "Expected landscape width > height, got {m:?}");
@@ -5973,7 +6225,7 @@ mod tests {
         fs::write(&docx_path, &docx_bytes).unwrap();
 
         let pdf_path = d.join("rich.pdf");
-        office_to_pdf(&docx_path.to_string_lossy(), Some(&pdf_path.to_string_lossy())).unwrap();
+        office_to_pdf(&docx_path, Some(&pdf_path)).unwrap();
 
         let pdfium = bind_pdfium().unwrap();
         let doc = pdfium.load_pdf_from_file(&pdf_path, None).unwrap();
@@ -5996,7 +6248,7 @@ mod tests {
 
         // Rasterize page 1 and confirm non-white colored pixels (callout/image/red text)
         let img_dir = d.join("imgs");
-        let rendered = ralvah_pdf::pdf_to_images(&pdf_path.to_string_lossy(), &img_dir.to_string_lossy(), "png", 96).unwrap();
+        let rendered = ralvah_pdf::pdf_to_images(&pdf_path, &img_dir, ralvah_pdf::ImageOutputFormat::Png, 96).unwrap();
         let rgb = image::open(&rendered[0]).unwrap().to_rgb8();
         let colored_px = rgb.pixels().filter(|p| {
             let maxc = p[0].max(p[1]).max(p[2]);
@@ -6006,11 +6258,11 @@ mod tests {
         assert!(colored_px > 500, "Expected rich colored pixels on rendered page 1, got {colored_px}");
 
         // Also test Landscape DOCX -> PDF
-        let land_meta = PageLayoutMeta { width_pt: 841.89, height_pt: 595.28, ..Default::default() };
+        let land_meta = PageLayoutMeta::a4().landscape();
         let land_docx = d.join("land.docx");
         fs::write(&land_docx, build_docx_bytes("<p>Hoja horizontal</p>", Some(&land_meta)).unwrap()).unwrap();
         let land_pdf = d.join("land.pdf");
-        office_to_pdf(&land_docx.to_string_lossy(), Some(&land_pdf.to_string_lossy())).unwrap();
+        office_to_pdf(&land_docx, Some(&land_pdf)).unwrap();
         let ldoc = pdfium.load_pdf_from_file(&land_pdf, None).unwrap();
         let lp1 = ldoc.pages().get(0).unwrap();
         assert!(lp1.width().value > lp1.height().value, "Expected landscape PDF page");
@@ -6041,13 +6293,13 @@ mod tests {
         ).unwrap();
 
         let pdf1 = d.join("step1.pdf");
-        html_to_pdf(&src_html.to_string_lossy(), &pdf1.to_string_lossy()).unwrap();
+        html_to_pdf(&src_html, &pdf1).unwrap();
 
         let docx = d.join("step2.docx");
-        convert_pdf_for_edit(&pdf1.to_string_lossy(), "docx", Some(&docx.to_string_lossy())).unwrap();
+        convert_pdf_for_edit(&pdf1, PdfExportTarget::Docx, Some(&docx)).unwrap();
 
         let pdf2 = d.join("step3.pdf");
-        office_to_pdf(&docx.to_string_lossy(), Some(&pdf2.to_string_lossy())).unwrap();
+        office_to_pdf(&docx, Some(&pdf2)).unwrap();
 
         let pdfium = bind_pdfium().unwrap();
         let d1 = pdfium.load_pdf_from_file(&pdf1, None).unwrap();
@@ -6080,7 +6332,7 @@ mod tests {
         let html = d.join("doc.html");
         fs::write(&html, "<html><body><h1>Hola Mundo</h1><p>HTML nativo.</p></body></html>").unwrap();
         let html_pdf = d.join("doc_html.pdf");
-        html_to_pdf(&html.to_string_lossy(), &html_pdf.to_string_lossy()).unwrap();
+        html_to_pdf(&html, &html_pdf).unwrap();
         let hdoc = pdfium.load_pdf_from_file(&html_pdf, None).unwrap();
         assert_eq!(hdoc.pages().len(), 1);
         assert!(hdoc.pages().get(0).unwrap().text().unwrap().all().contains("Hola Mundo"));
@@ -6088,7 +6340,7 @@ mod tests {
         let md = d.join("doc.md");
         fs::write(&md, "# Título Markdown\n\nTexto con **énfasis** y lista:\n\n- Uno\n- Dos\n").unwrap();
         let md_pdf = d.join("doc_md.pdf");
-        office_to_pdf(&md.to_string_lossy(), Some(&md_pdf.to_string_lossy())).unwrap();
+        office_to_pdf(&md, Some(&md_pdf)).unwrap();
         let mdoc = pdfium.load_pdf_from_file(&md_pdf, None).unwrap();
         assert_eq!(mdoc.pages().len(), 1);
         assert!(mdoc.pages().get(0).unwrap().text().unwrap().all().contains("Título Markdown"));
@@ -6096,7 +6348,7 @@ mod tests {
         let txt = d.join("doc.txt");
         fs::write(&txt, "Primera página TXT\x0CSegunda página TXT").unwrap();
         let txt_pdf = d.join("doc_txt.pdf");
-        office_to_pdf(&txt.to_string_lossy(), Some(&txt_pdf.to_string_lossy())).unwrap();
+        office_to_pdf(&txt, Some(&txt_pdf)).unwrap();
         let tdoc = pdfium.load_pdf_from_file(&txt_pdf, None).unwrap();
         assert_eq!(tdoc.pages().len(), 2);
         assert!(tdoc.pages().get(1).unwrap().text().unwrap().all().contains("Segunda página TXT"));
@@ -6129,9 +6381,9 @@ mod tests {
                 },
             ],
         };
-        save_editable_document(&xlsx.to_string_lossy(), &doc).unwrap();
+        save_editable_document(&xlsx, &doc).unwrap();
         let xlsx_pdf = d.join("book.pdf");
-        office_to_pdf(&xlsx.to_string_lossy(), Some(&xlsx_pdf.to_string_lossy())).unwrap();
+        office_to_pdf(&xlsx, Some(&xlsx_pdf)).unwrap();
         let xdoc = pdfium.load_pdf_from_file(&xlsx_pdf, None).unwrap();
         assert_eq!(xdoc.pages().len(), 2, "Expected 1 page per sheet");
         assert!(xdoc.pages().get(0).unwrap().text().unwrap().all().contains("Laptop"));
@@ -6140,7 +6392,7 @@ mod tests {
         let csv_p = d.join("data.csv");
         fs::write(&csv_p, "Nombre,Edad\nAna,28\nLuis,34\n").unwrap();
         let csv_pdf = d.join("data.pdf");
-        office_to_pdf(&csv_p.to_string_lossy(), Some(&csv_pdf.to_string_lossy())).unwrap();
+        office_to_pdf(&csv_p, Some(&csv_pdf)).unwrap();
         let cdoc = pdfium.load_pdf_from_file(&csv_pdf, None).unwrap();
         assert_eq!(cdoc.pages().len(), 1);
         assert!(cdoc.pages().get(0).unwrap().text().unwrap().all().contains("Ana"));
@@ -6155,9 +6407,9 @@ mod tests {
         let src_pdf = d.join("b2.pdf");
         ralvah_pdf::layout::test_helpers::build_benchmark2_invoice_pdf(&src_pdf);
         let pptx = d.join("vis.pptx");
-        convert_pdf_for_edit(&src_pdf.to_string_lossy(), "pptx", Some(&pptx.to_string_lossy())).unwrap();
+        convert_pdf_for_edit(&src_pdf, PdfExportTarget::Pptx, Some(&pptx)).unwrap();
         let out_pdf = d.join("vis_out.pdf");
-        office_to_pdf(&pptx.to_string_lossy(), Some(&out_pdf.to_string_lossy())).unwrap();
+        office_to_pdf(&pptx, Some(&out_pdf)).unwrap();
 
         let pdfium = bind_pdfium().unwrap();
         let pdoc = pdfium.load_pdf_from_file(&out_pdf, None).unwrap();
@@ -6175,9 +6427,9 @@ mod tests {
                 SlideData { index: 2, title: "Diapositiva Dos".into(), body: "Segundo contenido".into() },
             ],
         };
-        save_editable_document(&simple_pptx.to_string_lossy(), &pres).unwrap();
+        save_editable_document(&simple_pptx, &pres).unwrap();
         let simple_pdf = d.join("simple.pdf");
-        office_to_pdf(&simple_pptx.to_string_lossy(), Some(&simple_pdf.to_string_lossy())).unwrap();
+        office_to_pdf(&simple_pptx, Some(&simple_pdf)).unwrap();
         let sdoc = pdfium.load_pdf_from_file(&simple_pdf, None).unwrap();
         assert_eq!(sdoc.pages().len(), 2);
         assert!(sdoc.pages().get(0).unwrap().text().unwrap().all().contains("Diapositiva Uno"));
@@ -6196,8 +6448,8 @@ mod tests {
         let src_pdf = d.join("src.pdf");
         create_sample_pdf(&src_pdf, &["Hola desde ODT nativo"]);
         let odt = d.join("native.odt");
-        convert_pdf_for_edit(&src_pdf.to_string_lossy(), "odt", Some(&odt.to_string_lossy())).unwrap();
-        let loaded_odt = load_editable_document(&odt.to_string_lossy()).unwrap();
+        convert_pdf_for_edit(&src_pdf, PdfExportTarget::Odt, Some(&odt)).unwrap();
+        let loaded_odt = load_editable_document(&odt).unwrap();
         match &loaded_odt {
             EditableDocument::RichText { format, plain_text, .. } => {
                 assert_eq!(format, "odt");
@@ -6206,7 +6458,7 @@ mod tests {
             _ => panic!("Expected RichText for ODT"),
         }
         let odt_pdf = d.join("native_odt.pdf");
-        office_to_pdf(&odt.to_string_lossy(), Some(&odt_pdf.to_string_lossy())).unwrap();
+        office_to_pdf(&odt, Some(&odt_pdf)).unwrap();
         let odoc = pdfium.load_pdf_from_file(&odt_pdf, None).unwrap();
         assert!(odoc.pages().get(0).unwrap().text().unwrap().all().contains("Hola desde ODT nativo"));
 
@@ -6216,7 +6468,7 @@ mod tests {
             &rtf,
             r"{\rtf1\ansi{\colortbl;\red220\green38\blue38;}{\b Espa\'f1a} y \u225?rbol\par Segunda l\'ednea\page P\'e1gina dos}",
         ).unwrap();
-        let loaded_rtf = load_editable_document(&rtf.to_string_lossy()).unwrap();
+        let loaded_rtf = load_editable_document(&rtf).unwrap();
         match &loaded_rtf {
             EditableDocument::RichText { format, html, plain_text, .. } => {
                 assert_eq!(format, "rtf");
@@ -6226,7 +6478,7 @@ mod tests {
             _ => panic!("Expected RichText for RTF"),
         }
         let rtf_pdf = d.join("sample_rtf.pdf");
-        office_to_pdf(&rtf.to_string_lossy(), Some(&rtf_pdf.to_string_lossy())).unwrap();
+        office_to_pdf(&rtf, Some(&rtf_pdf)).unwrap();
         let rdoc = pdfium.load_pdf_from_file(&rtf_pdf, None).unwrap();
         assert_eq!(rdoc.pages().len(), 2, "Expected 2 pages from RTF \\page");
         assert!(rdoc.pages().get(0).unwrap().text().unwrap().all().contains("España"));
@@ -6245,7 +6497,7 @@ mod tests {
         let docx = d.join("archive.docx");
         fs::write(&docx, build_docx_bytes("<h1>Archivo Legal 2026</h1><p>Documento PDF/A-2b puro.</p>", None).unwrap()).unwrap();
         let pdfa_from_docx = d.join("archive_docx_pdfa.pdf");
-        pdf_to_pdfa(&docx.to_string_lossy(), &pdfa_from_docx.to_string_lossy()).unwrap();
+        pdf_to_pdfa(&docx, &pdfa_from_docx).unwrap();
         let raw1 = String::from_utf8_lossy(&fs::read(&pdfa_from_docx).unwrap()).into_owned();
         assert!(raw1.contains("pdfaid:part>2<") || raw1.contains("pdfaid:part=\"2\""), "Missing pdfaid:part=2 in DOCX PDF/A");
         assert!(raw1.contains("pdfaid:conformance>B<") || raw1.contains("pdfaid:conformance=\"B\""), "Missing pdfaid:conformance=B in DOCX PDF/A");
@@ -6255,7 +6507,7 @@ mod tests {
         let src_pdf = d.join("src.pdf");
         create_sample_pdf(&src_pdf, &["Archival test page 1", "Archival test page 2"]);
         let pdfa_from_pdf = d.join("archive_pdf_pdfa.pdf");
-        pdf_to_pdfa(&src_pdf.to_string_lossy(), &pdfa_from_pdf.to_string_lossy()).unwrap();
+        pdf_to_pdfa(&src_pdf, &pdfa_from_pdf).unwrap();
         let raw2 = String::from_utf8_lossy(&fs::read(&pdfa_from_pdf).unwrap()).into_owned();
         assert!(raw2.contains("pdfaid:part>2<") || raw2.contains("pdfaid:part=\"2\""), "Missing pdfaid:part=2 in PDF PDF/A");
         assert!(raw2.contains("pdfaid:conformance>B<") || raw2.contains("pdfaid:conformance=\"B\""), "Missing pdfaid:conformance=B in PDF PDF/A");
@@ -6272,14 +6524,17 @@ mod tests {
         fs::write(&doc_f, b"fake legacy doc").unwrap();
         fs::write(&ppt_f, b"fake legacy ppt").unwrap();
 
-        let e1 = load_editable_document(&doc_f.to_string_lossy()).unwrap_err();
-        assert!(e1.contains(".docx"), "Expected clear .docx guidance: {e1}");
-        let e2 = load_editable_document(&ppt_f.to_string_lossy()).unwrap_err();
-        assert!(e2.contains(".pptx"), "Expected clear .pptx guidance: {e2}");
+        let e1 = load_editable_document(&doc_f).unwrap_err();
+        assert!(matches!(e1, OfficeError::LegacyFormat(_)), "Expected LegacyFormat, got {e1:?}");
+        assert!(e1.to_string().contains(".docx"), "Expected clear .docx guidance: {e1}");
+        let e2 = load_editable_document(&ppt_f).unwrap_err();
+        assert!(matches!(e2, OfficeError::LegacyFormat(_)), "Expected LegacyFormat, got {e2:?}");
+        assert!(e2.to_string().contains(".pptx"), "Expected clear .pptx guidance: {e2}");
         #[cfg(feature = "pdf-export")]
         {
-            let e3 = office_to_pdf(&doc_f.to_string_lossy(), None).unwrap_err();
-            assert!(e3.contains(".docx"), "Expected clear .docx guidance from office_to_pdf: {e3}");
+            let e3 = office_to_pdf(&doc_f, None).unwrap_err();
+            assert!(matches!(e3, OfficeError::LegacyFormat(_)), "Expected LegacyFormat, got {e3:?}");
+            assert!(e3.to_string().contains(".docx"), "Expected clear .docx guidance from office_to_pdf: {e3}");
         }
 
         let _ = fs::remove_dir_all(&d);
@@ -6298,12 +6553,12 @@ mod tests {
         fs::write(&docx, &bytes).unwrap();
 
         let out_pdf = d.join("standalone.pdf");
-        office_to_pdf(&docx.to_string_lossy(), Some(&out_pdf.to_string_lossy())).unwrap();
+        office_to_pdf(&docx, Some(&out_pdf)).unwrap();
         let pdf_bytes = fs::read(&out_pdf).unwrap();
         assert!(pdf_bytes.starts_with(b"%PDF-"), "Expected valid PDF header");
 
         let out_pdfa = d.join("standalone_pdfa.pdf");
-        pdf_to_pdfa(&docx.to_string_lossy(), &out_pdfa.to_string_lossy()).unwrap();
+        pdf_to_pdfa(&docx, &out_pdfa).unwrap();
         let pdfa_raw = String::from_utf8_lossy(&fs::read(&out_pdfa).unwrap()).into_owned();
         assert!(
             pdfa_raw.contains("pdfaid:part>2<") || pdfa_raw.contains("pdfaid:part=\"2\""),
@@ -6312,16 +6567,85 @@ mod tests {
 
         let dummy_pdf = d.join("input.pdf");
         fs::write(&dummy_pdf, b"%PDF-1.4\n").unwrap();
-        let err = pdf_to_pdfa(
-            &dummy_pdf.to_string_lossy(),
-            &d.join("out.pdf").to_string_lossy(),
-        )
-        .unwrap_err();
+        let err = pdf_to_pdfa(&dummy_pdf, &d.join("out.pdf")).unwrap_err();
         assert!(
-            err.contains("pdf-import"),
-            "Expected error mentioning pdf-import feature, got: {err}"
+            matches!(err, OfficeError::FeatureDisabled("pdf-import")),
+            "Expected FeatureDisabled(pdf-import), got: {err:?}"
         );
 
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_malformed_rtf_unclosed_colortbl_no_panic() {
+        let res = load_editable_document_bytes(br"{\rtf1{\colortbl", OfficeFormat::Rtf);
+        assert!(res.is_ok(), "Expected graceful parse of malformed RTF, got: {res:?}");
+    }
+
+    #[test]
+    fn test_headless_bytes_roundtrip_all_kinds() {
+        let doc = EditableDocument::RichText {
+            format: "docx".into(),
+            html: "<h1>Headless</h1><p>Pure <strong>bytes</strong>.</p>".into(),
+            plain_text: String::new(),
+            page_meta: Some(PageLayoutMeta::letter().landscape()),
+        };
+        let docx_bytes = save_editable_document_bytes(&doc, OfficeFormat::Docx).unwrap();
+        let loaded = load_editable_document_bytes(&docx_bytes, OfficeFormat::Docx).unwrap();
+        match loaded {
+            EditableDocument::RichText { html, page_meta, .. } => {
+                assert!(html.contains("Headless") && html.contains("<strong>bytes</strong>"));
+                let m = page_meta.expect("expected landscape page_meta");
+                assert!(m.width_pt > m.height_pt);
+            }
+            _ => panic!("Expected RichText"),
+        }
+
+        let odt_bytes = save_editable_document_bytes(&doc, OfficeFormat::Odt).unwrap();
+        let loaded_odt = load_editable_document_bytes(&odt_bytes, OfficeFormat::Odt).unwrap();
+        assert!(matches!(loaded_odt, EditableDocument::RichText { .. }));
+
+        let xl = EditableDocument::Spreadsheet {
+            format: "xlsx".into(),
+            sheets: vec![SheetData {
+                name: "Data".into(),
+                rows: vec![vec!["A".into(), "1".into()]],
+            }],
+        };
+        let xl_bytes = save_editable_document_bytes(&xl, OfficeFormat::Xlsx).unwrap();
+        let loaded_xl = load_editable_document_bytes(&xl_bytes, OfficeFormat::Xlsx).unwrap();
+        assert!(matches!(loaded_xl, EditableDocument::Spreadsheet { .. }));
+
+        let pres = EditableDocument::Presentation {
+            format: "pptx".into(),
+            slides: vec![SlideData {
+                index: 1,
+                title: "Deck".into(),
+                body: "Body".into(),
+            }],
+        };
+        let pp_bytes = save_editable_document_bytes(&pres, OfficeFormat::Pptx).unwrap();
+        let loaded_pp = load_editable_document_bytes(&pp_bytes, OfficeFormat::Pptx).unwrap();
+        assert!(matches!(loaded_pp, EditableDocument::Presentation { .. }));
+    }
+
+    #[cfg(feature = "pdf-export")]
+    #[test]
+    fn test_html_str_to_pdf_bytes_and_office_bytes_to_pdf() {
+        let meta = PageLayoutMeta::a4();
+        let pdf_bytes = html_str_to_pdf_bytes("<h1>Bytes PDF</h1><p>Direct HTML.</p>", Some(&meta), false).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"), "Expected valid PDF header");
+
+        let docx_bytes = build_docx_bytes("<p>In-memory DOCX</p>", Some(&meta)).unwrap();
+        let from_docx = office_bytes_to_pdf(&docx_bytes, OfficeFormat::Docx, false).unwrap();
+        assert!(from_docx.starts_with(b"%PDF-"), "Expected valid PDF header from DOCX bytes");
+    }
+
+    #[cfg(feature = "pdf-export")]
+    #[test]
+    fn test_add_font_dir_nonexistent_returns_err() {
+        let err = crate::add_font_dir(std::env::temp_dir().join(format!("ralvah_missing_fonts_{}", Uuid::new_v4())))
+            .unwrap_err();
+        assert!(matches!(err, OfficeError::Io(_)), "Expected OfficeError::Io, got {err:?}");
     }
 }

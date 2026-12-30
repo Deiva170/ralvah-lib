@@ -35,11 +35,18 @@ ralvah-ocr = { version = "0.1.0", features = ["cuda", "load-dynamic"] }
 Download the Apache 2.0 PP-OCRv5 weights with `scripts/download_models.*` and set `RALVAH_MODELS_DIR` (or call `ralvah_ocr::set_models_dir`).
 
 ```rust
-use ralvah_ocr::{run_ocr_with_lang, set_models_dir};
+use ralvah_ocr::{
+    run_ocr_with_lang, set_models_dir, GpuMode, OcrError, OcrLangProfile, OcrMode,
+};
 
-fn main() -> Result<(), String> {
+fn main() -> Result<(), OcrError> {
     set_models_dir("./resources/models");
-    let res = run_ocr_with_lang("scan.pdf", "precise", "auto", "latin")?;
+    let res = run_ocr_with_lang(
+        "scan.pdf",
+        OcrMode::Precise,
+        GpuMode::Auto,
+        OcrLangProfile::Latin,
+    )?;
     println!("[{} | {}] {}", res.profile, res.backend, res.text);
     Ok(())
 }

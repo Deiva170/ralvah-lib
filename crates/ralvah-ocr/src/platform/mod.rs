@@ -1,9 +1,12 @@
 use ort::environment::Environment;
 use ort::session::Session;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::OnceLock;
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+
+use crate::error::OcrError;
 
 #[cfg(target_os = "windows")]
 mod windows;
@@ -20,7 +23,36 @@ mod other;
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 use other as imp;
 
-#[derive(Debug, Clone, Serialize)]
+/// Execution provider selection mode for OCR inference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuMode {
+    /// Automatically select a compiled GPU backend when eligible hardware is detected.
+    #[default]
+    Auto,
+    /// Prefer a compiled GPU backend whenever a GPU adapter is present.
+    Gpu,
+    /// Force CPU inference.
+    Cpu,
+}
+
+impl FromStr for GpuMode {
+    type Err = OcrError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "gpu" => Ok(Self::Gpu),
+            "cpu" => Ok(Self::Cpu),
+            other => Err(OcrError::InvalidArgument(format!(
+                "Invalid GPU mode '{other}': expected 'auto', 'gpu', or 'cpu'"
+            ))),
+        }
+    }
+}
+
+/// Host hardware and resolved OCR inference backend information.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareInfo {
     pub cpu_name: String,
     pub cpu_cores: usize,
@@ -99,27 +131,26 @@ pub(crate) fn try_build_gpu_session(
 }
 
 /// Detects host CPU, RAM, and platform GPU capabilities (cached once per process)
-/// and resolves the active inference backend for the requested `gpu_mode`
-/// (`"auto"`, `"gpu"`, or `"cpu"`).
+/// and resolves the active inference backend for the requested `gpu_mode`.
 ///
 /// Only reports a GPU backend when a matching execution provider feature
 /// (`directml`, `cuda`, `openvino`, or `coreml`) is compiled in for the current OS.
-pub fn detect_hardware(gpu_mode: &str) -> HardwareInfo {
+pub fn detect_hardware(gpu_mode: GpuMode) -> HardwareInfo {
     let probe = static_probe();
     let compiled_gpu = compiled_gpu_backend();
     let hw_gpu_ok = probe.gpu_name.is_some() && probe.gpu_vram_mb >= 1024;
     let gpu_eligible = hw_gpu_ok && compiled_gpu.is_some();
 
-    let active_backend = match (gpu_mode.trim().to_ascii_lowercase().as_str(), compiled_gpu) {
-        ("cpu", _) | (_, None) => "cpu",
-        ("gpu", Some(ep)) => {
+    let active_backend = match (gpu_mode, compiled_gpu) {
+        (GpuMode::Cpu, _) | (_, None) => "cpu",
+        (GpuMode::Gpu, Some(ep)) => {
             if probe.gpu_name.is_some() {
                 ep
             } else {
                 "cpu"
             }
         }
-        (_, Some(ep)) => {
+        (GpuMode::Auto, Some(ep)) => {
             if hw_gpu_ok {
                 ep
             } else {

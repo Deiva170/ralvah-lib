@@ -1,3 +1,4 @@
+use crate::error::{PdfError, PdfResult};
 use crate::platform::{push_library_candidates, system_search_dirs};
 use image::{ColorType, DynamicImage, ImageEncoder, ImageFormat, Rgb, RgbImage};
 use lopdf::content::{Content, Operation};
@@ -7,12 +8,111 @@ use lopdf::{
 };
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
+
+const MAX_RENDER_DIM: i32 = 6000;
+const MAX_RENDER_PIXELS: u64 = 36_000_000;
+
+/// Split strategy for [`split_pdf`] and [`split_pdf_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitMode<'a> {
+    /// Emit one PDF per page.
+    All,
+    /// Emit one PDF per comma-separated range group (e.g. `"1-3, 5"`).
+    Ranges(&'a str),
+}
+
+/// Unit for crop margins in [`crop_pdf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CropUnit {
+    Points,
+    Percent,
+}
+
+impl FromStr for CropUnit {
+    type Err = PdfError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pt" | "pts" | "point" | "points" => Ok(Self::Points),
+            "pct" | "%" | "percent" => Ok(Self::Percent),
+            other => Err(PdfError::InvalidArgument(format!(
+                "Invalid crop unit '{other}' (expected 'pt' or 'pct')"
+            ))),
+        }
+    }
+}
+
+/// Anchor position for [`add_page_numbers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PageNumberPosition {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl FromStr for PageNumberPosition {
+    type Err = PdfError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_")
+            .replace(' ', "_")
+            .as_str()
+        {
+            "top_left" => Ok(Self::TopLeft),
+            "top_center" | "top" => Ok(Self::TopCenter),
+            "top_right" => Ok(Self::TopRight),
+            "bottom_left" => Ok(Self::BottomLeft),
+            "bottom_center" | "bottom" => Ok(Self::BottomCenter),
+            "bottom_right" => Ok(Self::BottomRight),
+            other => Err(PdfError::InvalidArgument(format!(
+                "Invalid page number position '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Output raster image format for [`pdf_to_images`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageOutputFormat {
+    Png,
+    Jpeg,
+}
+
+impl ImageOutputFormat {
+    pub fn as_ext(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+        }
+    }
+}
+
+impl FromStr for ImageOutputFormat {
+    type Err = PdfError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "png" => Ok(Self::Png),
+            "jpg" | "jpeg" => Ok(Self::Jpeg),
+            other => Err(PdfError::InvalidArgument(format!(
+                "Invalid image format '{other}' (expected 'png' or 'jpg')"
+            ))),
+        }
+    }
+}
 
 static PDFIUM_PATH: OnceLock<PathBuf> = OnceLock::new();
 static CUSTOM_PDFIUM_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
@@ -79,7 +179,7 @@ pub struct MetadataInput {
 /// Locate the PDFium shared library. Checks `set_pdfium_path`, `RALVAH_PDFIUM_PATH`,
 /// executable directory, current working directory, and platform library directories
 /// (`LD_LIBRARY_PATH` / FHS paths on Linux, `DYLD_LIBRARY_PATH` / Homebrew on macOS).
-pub fn find_pdfium_library() -> Result<PathBuf, String> {
+pub fn find_pdfium_library() -> PdfResult<PathBuf> {
     if let Some(p) = PDFIUM_PATH.get() {
         if p.is_file() {
             return Ok(p.clone());
@@ -120,26 +220,26 @@ pub fn find_pdfium_library() -> Result<PathBuf, String> {
         }
     }
 
-    Err(format!(
+    Err(PdfError::PdfiumBind(format!(
         "Could not locate PDFium library (set RALVAH_PDFIUM_PATH or call ralvah_pdf::set_pdfium_path). Searched: {}",
         candidates
             .iter()
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
             .join(", ")
-    ))
+    )))
 }
 
 #[doc(hidden)]
 #[deprecated(note = "use find_pdfium_library instead")]
-pub fn find_pdfium_dll() -> Result<PathBuf, String> {
+pub fn find_pdfium_dll() -> PdfResult<PathBuf> {
     find_pdfium_library()
 }
 
-pub fn bind_pdfium() -> Result<Pdfium, String> {
+pub fn bind_pdfium() -> PdfResult<Pdfium> {
     let _guard = PDFIUM_INIT_LOCK
         .lock()
-        .map_err(|e| format!("Pdfium initialization lock poisoned: {e}"))?;
+        .map_err(|e| PdfError::PdfiumBind(format!("Pdfium initialization lock poisoned: {e}")))?;
 
     if let Ok(lib_path) = find_pdfium_library() {
         match Pdfium::bind_to_library(&lib_path) {
@@ -151,10 +251,10 @@ pub fn bind_pdfium() -> Result<Pdfium, String> {
                 return Ok(Pdfium::default());
             }
             Err(e) => {
-                return Err(format!(
+                return Err(PdfError::PdfiumBind(format!(
                     "Failed to bind PDFium at {}: {e}",
                     lib_path.display()
-                ));
+                )));
             }
         }
     }
@@ -162,9 +262,9 @@ pub fn bind_pdfium() -> Result<Pdfium, String> {
     match Pdfium::bind_to_system_library() {
         Ok(bindings) => Ok(Pdfium::new(bindings)),
         Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Ok(Pdfium::default()),
-        Err(e) => Err(format!(
+        Err(e) => Err(PdfError::PdfiumBind(format!(
             "Could not bind PDFium (set RALVAH_PDFIUM_PATH or call ralvah_pdf::set_pdfium_path): {e}"
-        )),
+        ))),
     }
 }
 
@@ -172,11 +272,11 @@ pub fn bind_pdfium() -> Result<Pdfium, String> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+fn ensure_parent_dir(path: &Path) -> PdfResult<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
-                format!("Failed to create directory {}: {e}", parent.display())
+                PdfError::Io(format!("Failed to create directory {}: {e}", parent.display()))
             })?;
         }
     }
@@ -188,33 +288,47 @@ fn temp_sibling_path(target: &Path, ext: &str) -> PathBuf {
     parent.join(format!(".ralvah_tmp_{}.{}", Uuid::new_v4(), ext))
 }
 
-fn save_doc_atomic(doc: &mut Document, output_path: &str) -> Result<String, String> {
-    let target = Path::new(output_path);
-    ensure_parent_dir(target)?;
-    let tmp = temp_sibling_path(target, "pdf");
+fn save_doc_atomic(doc: &mut Document, output_path: &Path) -> PdfResult<PathBuf> {
+    ensure_parent_dir(output_path)?;
+    let tmp = temp_sibling_path(output_path, "pdf");
 
     if let Err(e) = doc.save(&tmp) {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("Failed to save PDF to temp file: {e}"));
+        return Err(PdfError::Io(format!("Failed to save PDF to temp file: {e}")));
     }
-    if let Err(e) = fs::rename(&tmp, target) {
+    if let Err(e) = fs::rename(&tmp, output_path) {
         let _ = fs::remove_file(&tmp);
-        return Err(format!(
+        return Err(PdfError::Io(format!(
             "Failed to move temp PDF into {}: {e}",
-            target.display()
-        ));
+            output_path.display()
+        )));
     }
-    Ok(output_path.to_string())
+    Ok(output_path.to_path_buf())
 }
 
-fn load_doc(path: &str) -> Result<Document, String> {
+fn save_doc_to_bytes(doc: &mut Document) -> PdfResult<Vec<u8>> {
+    let mut buf = Vec::new();
+    doc.save_to(&mut buf)
+        .map_err(|e| PdfError::PdfParse(format!("Failed to serialize PDF: {e}")))?;
+    Ok(buf)
+}
+
+fn load_doc(path: &Path) -> PdfResult<Document> {
     match Document::load(path) {
         Ok(doc) => Ok(doc),
         Err(first_err) => match Document::load_with_password(path, "") {
             Ok(doc) => Ok(doc),
-            Err(_) => Err(format!("Failed to open PDF '{path}': {first_err}")),
+            Err(_) => Err(PdfError::PdfParse(format!(
+                "Failed to open PDF '{}': {first_err}",
+                path.display()
+            ))),
         },
     }
+}
+
+fn load_doc_mem(bytes: &[u8]) -> PdfResult<Document> {
+    Document::load_mem(bytes)
+        .map_err(|e| PdfError::PdfParse(format!("Failed to parse PDF bytes: {e}")))
 }
 
 fn decode_info_field(doc: &Document, info_dict: &Dictionary, key: &[u8]) -> String {
@@ -346,7 +460,7 @@ fn get_inherited_resources_dict(doc: &Document, page_id: ObjectId) -> Option<Obj
 }
 
 /// Parses a 1-based page specification like "1-3, 5, 8-10" into a list of page numbers.
-fn parse_page_list(spec: &str, max_pages: u32) -> Result<Vec<u32>, String> {
+fn parse_page_list(spec: &str, max_pages: u32) -> PdfResult<Vec<u32>> {
     let mut out = Vec::new();
     for raw_part in spec.split(',') {
         let part = raw_part.trim();
@@ -357,15 +471,15 @@ fn parse_page_list(spec: &str, max_pages: u32) -> Result<Vec<u32>, String> {
             let a: u32 = a_str
                 .trim()
                 .parse()
-                .map_err(|_| format!("Invalid page number '{a_str}' in range '{part}'"))?;
+                .map_err(|_| PdfError::InvalidRange(format!("Invalid page number '{a_str}' in range '{part}'")))?;
             let b: u32 = b_str
                 .trim()
                 .parse()
-                .map_err(|_| format!("Invalid page number '{b_str}' in range '{part}'"))?;
+                .map_err(|_| PdfError::InvalidRange(format!("Invalid page number '{b_str}' in range '{part}'")))?;
             if a == 0 || b == 0 || a > max_pages || b > max_pages {
-                return Err(format!(
+                return Err(PdfError::InvalidRange(format!(
                     "Page range '{part}' is out of bounds (1..={max_pages})"
-                ));
+                )));
             }
             if a <= b {
                 for p in a..=b {
@@ -379,9 +493,9 @@ fn parse_page_list(spec: &str, max_pages: u32) -> Result<Vec<u32>, String> {
         } else {
             let p: u32 = part
                 .parse()
-                .map_err(|_| format!("Invalid page number '{part}'"))?;
+                .map_err(|_| PdfError::InvalidRange(format!("Invalid page number '{part}'")))?;
             if p == 0 || p > max_pages {
-                return Err(format!("Page {p} is out of bounds (1..={max_pages})"));
+                return Err(PdfError::PageOutOfBounds { page: p, total: max_pages });
             }
             out.push(p);
         }
@@ -390,7 +504,7 @@ fn parse_page_list(spec: &str, max_pages: u32) -> Result<Vec<u32>, String> {
 }
 
 /// Parses comma-separated range groups like "1-3, 5" -> [[1,2,3], [5]].
-fn parse_range_groups(spec: &str, max_pages: u32) -> Result<Vec<Vec<u32>>, String> {
+fn parse_range_groups(spec: &str, max_pages: u32) -> PdfResult<Vec<Vec<u32>>> {
     let mut groups = Vec::new();
     for raw_part in spec.split(',') {
         let part = raw_part.trim();
@@ -403,9 +517,60 @@ fn parse_range_groups(spec: &str, max_pages: u32) -> Result<Vec<Vec<u32>>, Strin
         }
     }
     if groups.is_empty() {
-        return Err("No valid page ranges specified".to_string());
+        return Err(PdfError::InvalidRange("No valid page ranges specified".to_string()));
     }
     Ok(groups)
+}
+
+fn collect_refs_in_object(obj: &Object, stack: &mut Vec<ObjectId>, skip_parent: bool) {
+    match obj {
+        Object::Reference(id) => stack.push(*id),
+        Object::Array(arr) => {
+            for item in arr {
+                collect_refs_in_object(item, stack, false);
+            }
+        }
+        Object::Dictionary(dict) => {
+            for (k, v) in dict.iter() {
+                if skip_parent && k == b"Parent" {
+                    continue;
+                }
+                collect_refs_in_object(v, stack, false);
+            }
+        }
+        Object::Stream(stream) => {
+            for (k, v) in stream.dict.iter() {
+                if skip_parent && k == b"Parent" {
+                    continue;
+                }
+                collect_refs_in_object(v, stack, false);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects only objects reachable from `seeds` without walking `/Parent` links,
+/// avoiding copying unrelated sibling pages during `split_pdf` / `organize_pdf`.
+fn collect_reachable_objects(
+    src_doc: &Document,
+    seeds: &[ObjectId],
+    extra_objs: &[Object],
+) -> HashSet<ObjectId> {
+    let mut visited = HashSet::new();
+    let mut stack: Vec<ObjectId> = seeds.to_vec();
+    for obj in extra_objs {
+        collect_refs_in_object(obj, &mut stack, true);
+    }
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        if let Ok(obj) = src_doc.get_object(id) {
+            collect_refs_in_object(obj, &mut stack, true);
+        }
+    }
+    visited
 }
 
 /// Recursively shifts all ObjectId references inside an Object by `offset`.
@@ -434,10 +599,10 @@ fn offset_object_refs(obj: &mut Object, offset: u32) {
 }
 
 /// Builds a fresh PDF document containing the selected pages (with optional duplication and rotation)
-/// from multiple `(Document, page_number)` entries, preserving all resources and streams cleanly.
+/// from multiple `(&Document, page_numbers, rotations)` entries, copying only reachable objects.
 fn build_document_from_pages(
-    sources: &[(Document, Vec<u32>, Vec<Option<i64>>)],
-) -> Result<Document, String> {
+    sources: &[(&Document, Vec<u32>, Vec<Option<i64>>)],
+) -> PdfResult<Document> {
     let mut out = Document::with_version("1.5");
     let pages_id = out.new_object_id();
     let mut all_page_ids: Vec<ObjectId> = Vec::new();
@@ -447,17 +612,33 @@ fn build_document_from_pages(
             continue;
         }
         let src_pages = src_doc.get_pages();
-        // Copy source objects once under a disjoint ID offset.
+        let mut seed_ids = Vec::with_capacity(page_nums.len());
+        let mut extra_res: Vec<Object> = Vec::new();
+        let total = src_pages.len() as u32;
+        for &pnum in page_nums {
+            let &orig_page_id = src_pages
+                .get(&pnum)
+                .ok_or(PdfError::PageOutOfBounds { page: pnum, total })?;
+            seed_ids.push(orig_page_id);
+            if let Some(res) = get_inherited_resources_dict(src_doc, orig_page_id) {
+                extra_res.push(res);
+            }
+        }
+        let reachable = collect_reachable_objects(src_doc, &seed_ids, &extra_res);
+
+        // Copy only reachable source objects under a disjoint ID offset.
         let offset = out.max_id;
         let mut max_src_id = offset;
-        for (&(obj_num, gen_num), obj) in &src_doc.objects {
-            let mut cloned = obj.clone();
-            offset_object_refs(&mut cloned, offset);
-            let new_id = (obj_num + offset, gen_num);
-            if new_id.0 > max_src_id {
-                max_src_id = new_id.0;
+        for id in reachable {
+            if let Some(obj) = src_doc.objects.get(&id) {
+                let mut cloned = obj.clone();
+                offset_object_refs(&mut cloned, offset);
+                let new_id = (id.0 + offset, id.1);
+                if new_id.0 > max_src_id {
+                    max_src_id = new_id.0;
+                }
+                out.objects.insert(new_id, cloned);
             }
-            out.objects.insert(new_id, cloned);
         }
         out.max_id = max_src_id;
 
@@ -465,7 +646,7 @@ fn build_document_from_pages(
         for (idx, &pnum) in page_nums.iter().enumerate() {
             let &orig_page_id = src_pages
                 .get(&pnum)
-                .ok_or_else(|| format!("Page {pnum} not found in source PDF"))?;
+                .ok_or(PdfError::PageOutOfBounds { page: pnum, total })?;
 
             // Capture inherited attributes from original source doc before reparenting.
             let media_box = get_inherited_box(src_doc, orig_page_id, b"MediaBox");
@@ -483,14 +664,14 @@ fn build_document_from_pages(
                 // Duplicate page gets its own page dictionary object so rotations/edits stay independent.
                 let dup_dict = out
                     .get_dictionary(mapped_id)
-                    .map_err(|e| format!("Failed to duplicate page {pnum}: {e}"))?
+                    .map_err(|e| PdfError::PdfParse(format!("Failed to duplicate page {pnum}: {e}")))?
                     .clone();
                 out.add_object(Object::Dictionary(dup_dict))
             };
 
             let page_dict = out
                 .get_dictionary_mut(target_page_id)
-                .map_err(|e| format!("Page dictionary missing for page {pnum}: {e}"))?;
+                .map_err(|e| PdfError::PdfParse(format!("Page dictionary missing for page {pnum}: {e}")))?;
             page_dict.set(b"Parent", Object::Reference(pages_id));
 
             if !page_dict.has(b"MediaBox") {
@@ -528,7 +709,9 @@ fn build_document_from_pages(
     }
 
     if all_page_ids.is_empty() {
-        return Err("Resulting PDF would have zero pages".to_string());
+        return Err(PdfError::InvalidArgument(
+            "Resulting PDF would have zero pages".to_string(),
+        ));
     }
 
     let mut pages_dict = Dictionary::new();
@@ -556,7 +739,7 @@ fn append_isolated_overlay(
     doc: &mut Document,
     page_id: ObjectId,
     overlay_bytes: Vec<u8>,
-) -> Result<(), String> {
+) -> PdfResult<()> {
     let q_start = doc.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec()));
     let q_end = doc.add_object(Stream::new(Dictionary::new(), b"\nQ\n".to_vec()));
     let mut wrapped_overlay = Vec::with_capacity(overlay_bytes.len() + 6);
@@ -570,7 +753,7 @@ fn append_isolated_overlay(
     let existing_refs: Vec<ObjectId> = {
         let page = doc
             .get_dictionary(page_id)
-            .map_err(|e| format!("Page dict error: {e}"))?;
+            .map_err(|e| PdfError::PdfParse(format!("Page dict error: {e}")))?;
         match page.get(b"Contents") {
             Ok(Object::Reference(id)) => {
                 let id = *id;
@@ -597,7 +780,7 @@ fn append_isolated_overlay(
 
     let page = doc
         .get_dictionary_mut(page_id)
-        .map_err(|e| format!("Page dict mut error: {e}"))?;
+        .map_err(|e| PdfError::PdfParse(format!("Page dict mut error: {e}")))?;
     page.set(b"Contents", Object::Array(new_contents));
     Ok(())
 }
@@ -608,7 +791,7 @@ fn ensure_standard_font(
     page_id: ObjectId,
     res_name: &[u8],
     base_font: &[u8],
-) -> Result<(), String> {
+) -> PdfResult<()> {
     let mut font_dict = Dictionary::new();
     font_dict.set(b"Type", Object::Name(b"Font".to_vec()));
     font_dict.set(b"Subtype", Object::Name(b"Type1".to_vec()));
@@ -618,10 +801,10 @@ fn ensure_standard_font(
 
     let res_obj = doc
         .get_or_create_resources(page_id)
-        .map_err(|e| format!("Failed to get page resources: {e}"))?;
+        .map_err(|e| PdfError::PdfParse(format!("Failed to get page resources: {e}")))?;
     let res_dict = res_obj
         .as_dict_mut()
-        .map_err(|e| format!("Resources is not a dict: {e}"))?;
+        .map_err(|e| PdfError::PdfParse(format!("Resources is not a dict: {e}")))?;
 
     if !res_dict.has(b"Font") {
         res_dict.set(b"Font", Object::Dictionary(Dictionary::new()));
@@ -634,19 +817,19 @@ fn ensure_standard_font(
         }
         let fdict = doc
             .get_dictionary_mut(fid)
-            .map_err(|e| format!("Font resource dict error: {e}"))?;
+            .map_err(|e| PdfError::PdfParse(format!("Font resource dict error: {e}")))?;
         fdict.set(res_name.to_vec(), Object::Reference(font_id));
     } else {
         let res_obj = doc
             .get_or_create_resources(page_id)
-            .map_err(|e| format!("Failed to get page resources: {e}"))?;
+            .map_err(|e| PdfError::PdfParse(format!("Failed to get page resources: {e}")))?;
         let res_dict = res_obj
             .as_dict_mut()
-            .map_err(|e| format!("Resources is not a dict: {e}"))?;
+            .map_err(|e| PdfError::PdfParse(format!("Resources is not a dict: {e}")))?;
         let fonts = res_dict
             .get_mut(b"Font")
             .and_then(Object::as_dict_mut)
-            .map_err(|e| format!("Font entry is not a dict: {e}"))?;
+            .map_err(|e| PdfError::PdfParse(format!("Font entry is not a dict: {e}")))?;
         fonts.set(res_name.to_vec(), Object::Reference(font_id));
     }
     Ok(())
@@ -693,13 +876,13 @@ fn to_win_ansi_bytes(s: &str) -> Vec<u8> {
     out
 }
 
-fn encode_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
+fn encode_jpeg(rgb: &RgbImage, quality: u8) -> PdfResult<Vec<u8>> {
     let mut buf = Vec::new();
     let encoder =
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(15, 98));
     encoder
         .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ColorType::Rgb8.into())
-        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+        .map_err(|e| PdfError::Image(format!("JPEG encode failed: {e}")))?;
     Ok(buf)
 }
 
@@ -793,21 +976,36 @@ fn ensure_trailer_id(doc: &mut Document) {
     );
 }
 
-fn render_page_to_rgb(page: &PdfPage<'_>, dpi: u32) -> Result<RgbImage, String> {
+fn render_page_to_rgb(page: &PdfPage<'_>, dpi: u32) -> PdfResult<RgbImage> {
     let scale = (dpi.clamp(36, 600) as f32) / 72.0;
-    let target_w = ((page.width().value * scale).round() as i32).max(16);
-    let target_h = ((page.height().value * scale).round() as i32).max(16);
+    let mut target_w = (page.width().value * scale).round().max(16.0);
+    let mut target_h = (page.height().value * scale).round().max(16.0);
+
+    // Cap dimensions and total pixel count to prevent OOM DoS on pathological pages.
+    let max_side = MAX_RENDER_DIM as f32;
+    if target_w > max_side || target_h > max_side {
+        let ratio = (max_side / target_w).min(max_side / target_h);
+        target_w = (target_w * ratio).max(16.0);
+        target_h = (target_h * ratio).max(16.0);
+    }
+    let pixels = (target_w as f64) * (target_h as f64);
+    if pixels > MAX_RENDER_PIXELS as f64 {
+        let ratio = ((MAX_RENDER_PIXELS as f64) / pixels).sqrt() as f32;
+        target_w = (target_w * ratio).max(16.0);
+        target_h = (target_h * ratio).max(16.0);
+    }
+
     let cfg = PdfRenderConfig::new()
-        .set_target_width(target_w)
-        .set_target_height(target_h)
+        .set_target_width(target_w.round() as i32)
+        .set_target_height(target_h.round() as i32)
         .render_form_data(true)
         .render_annotations(true);
     let bitmap = page
         .render_with_config(&cfg)
-        .map_err(|e| format!("Failed to render PDF page: {e}"))?;
+        .map_err(|e| PdfError::Pdfium(format!("Failed to render PDF page: {e}")))?;
     let dyn_img = bitmap
         .as_image()
-        .map_err(|e| format!("Failed to convert rendered bitmap to image: {e}"))?;
+        .map_err(|e| PdfError::Image(format!("Failed to convert rendered bitmap to image: {e}")))?;
     Ok(composite_rgba_on_white(&dyn_img))
 }
 
@@ -816,7 +1014,7 @@ fn replace_page_with_image(
     page_id: ObjectId,
     img_id: ObjectId,
     box_rect: [f32; 4],
-) -> Result<(), String> {
+) -> PdfResult<()> {
     let [x0, y0, x1, y1] = box_rect;
     let w = (x1 - x0).max(1.0);
     let h = (y1 - y0).max(1.0);
@@ -837,7 +1035,7 @@ fn replace_page_with_image(
 
     let page = doc
         .get_dictionary_mut(page_id)
-        .map_err(|e| format!("Failed to access page dictionary: {e}"))?;
+        .map_err(|e| PdfError::PdfParse(format!("Failed to access page dictionary: {e}")))?;
     page.set(b"Resources", Object::Dictionary(res));
     page.set(b"Contents", Object::Reference(content_id));
     page.set(b"Rotate", Object::Integer(0));
@@ -859,9 +1057,10 @@ fn replace_page_with_image(
 // Public PDF Operations
 // ---------------------------------------------------------------------------
 
-pub fn pdf_info(path: &str) -> Result<PdfInfo, String> {
+pub fn pdf_info(path: impl AsRef<Path>) -> PdfResult<PdfInfo> {
+    let path = path.as_ref();
     let file_size = fs::metadata(path)
-        .map_err(|e| format!("Cannot read file metadata for '{path}': {e}"))?
+        .map_err(|e| PdfError::Io(format!("Cannot read file metadata for '{}': {e}", path.display())))?
         .len();
 
     let doc = match Document::load(path) {
@@ -873,7 +1072,7 @@ pub fn pdf_info(path: &str) -> Result<PdfInfo, String> {
                     let msg = format!("{pe}");
                     if msg.to_lowercase().contains("password") {
                         return Ok(PdfInfo {
-                            path: path.to_string(),
+                            path: path.to_string_lossy().to_string(),
                             page_count: 0,
                             encrypted: true,
                             title: String::new(),
@@ -885,7 +1084,10 @@ pub fn pdf_info(path: &str) -> Result<PdfInfo, String> {
                     }
                 }
             }
-            return Err(format!("Failed to load PDF '{path}': {err}"));
+            return Err(PdfError::PdfParse(format!(
+                "Failed to load PDF '{}': {err}",
+                path.display()
+            )));
         }
     };
 
@@ -902,7 +1104,7 @@ pub fn pdf_info(path: &str) -> Result<PdfInfo, String> {
     };
 
     Ok(PdfInfo {
-        path: path.to_string(),
+        path: path.to_string_lossy().to_string(),
         page_count,
         encrypted,
         title,
@@ -913,84 +1115,166 @@ pub fn pdf_info(path: &str) -> Result<PdfInfo, String> {
     })
 }
 
-pub fn merge_pdfs(paths: &[String], output_path: &str) -> Result<String, String> {
+/// Inspect PDF metadata and page count directly from memory bytes.
+pub fn pdf_info_bytes(bytes: &[u8]) -> PdfResult<PdfInfo> {
+    let file_size = bytes.len() as u64;
+    let doc = load_doc_mem(bytes)?;
+    let encrypted = doc.is_encrypted();
+    let page_count = doc.get_pages().len() as u32;
+    let (title, author, subject, keywords) = match get_info_dict(&doc) {
+        Some(info) => (
+            decode_info_field(&doc, info, b"Title"),
+            decode_info_field(&doc, info, b"Author"),
+            decode_info_field(&doc, info, b"Subject"),
+            decode_info_field(&doc, info, b"Keywords"),
+        ),
+        None => (String::new(), String::new(), String::new(), String::new()),
+    };
+    Ok(PdfInfo {
+        path: String::new(),
+        page_count,
+        encrypted,
+        title,
+        author,
+        subject,
+        keywords,
+        file_size,
+    })
+}
+
+pub fn merge_pdfs<P: AsRef<Path>>(paths: &[P], output_path: impl AsRef<Path>) -> PdfResult<PathBuf> {
     if paths.is_empty() {
-        return Err("At least one PDF path is required to merge".to_string());
+        return Err(PdfError::InvalidArgument(
+            "At least one PDF path is required to merge".to_string(),
+        ));
     }
-    let mut sources = Vec::with_capacity(paths.len());
+    let mut loaded_docs = Vec::with_capacity(paths.len());
     for p in paths {
-        let doc = load_doc(p)?;
-        let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
-        let rots = vec![None; pages.len()];
-        sources.push((doc, pages, rots));
+        loaded_docs.push(load_doc(p.as_ref())?);
     }
+    let sources: Vec<(&Document, Vec<u32>, Vec<Option<i64>>)> = loaded_docs
+        .iter()
+        .map(|doc| {
+            let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+            let rots = vec![None; pages.len()];
+            (doc, pages, rots)
+        })
+        .collect();
     let mut merged = build_document_from_pages(&sources)?;
     merged.compress();
-    save_doc_atomic(&mut merged, output_path)
+    save_doc_atomic(&mut merged, output_path.as_ref())
+}
+
+/// Merge multiple in-memory PDF byte slices into a single PDF buffer.
+pub fn merge_pdfs_bytes(inputs: &[&[u8]]) -> PdfResult<Vec<u8>> {
+    if inputs.is_empty() {
+        return Err(PdfError::InvalidArgument(
+            "At least one PDF input is required to merge".to_string(),
+        ));
+    }
+    let mut loaded_docs = Vec::with_capacity(inputs.len());
+    for bytes in inputs {
+        loaded_docs.push(load_doc_mem(bytes)?);
+    }
+    let sources: Vec<(&Document, Vec<u32>, Vec<Option<i64>>)> = loaded_docs
+        .iter()
+        .map(|doc| {
+            let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+            let rots = vec![None; pages.len()];
+            (doc, pages, rots)
+        })
+        .collect();
+    let mut merged = build_document_from_pages(&sources)?;
+    merged.compress();
+    save_doc_to_bytes(&mut merged)
 }
 
 pub fn split_pdf(
-    path: &str,
-    output_dir: &str,
-    mode: &str,
-    ranges: Option<&str>,
-) -> Result<Vec<String>, String> {
+    path: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    mode: SplitMode<'_>,
+) -> PdfResult<Vec<PathBuf>> {
+    let path = path.as_ref();
+    let out_dir = output_dir.as_ref();
     let doc = load_doc(path)?;
     let total = doc.get_pages().len() as u32;
     if total == 0 {
-        return Err("PDF contains no pages".to_string());
+        return Err(PdfError::PdfParse("PDF contains no pages".to_string()));
     }
 
-    let out_dir = Path::new(output_dir);
-    fs::create_dir_all(out_dir)
-        .map_err(|e| format!("Failed to create output directory '{output_dir}': {e}"))?;
+    fs::create_dir_all(out_dir).map_err(|e| {
+        PdfError::Io(format!("Failed to create output directory '{}': {e}", out_dir.display()))
+    })?;
 
-    let stem = Path::new(path)
+    let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("document");
 
-    let groups: Vec<Vec<u32>> = match mode.trim().to_lowercase().as_str() {
-        "all" => (1..=total).map(|p| vec![p]).collect(),
-        "ranges" => {
-            let spec = ranges.unwrap_or("").trim();
+    let (groups, is_all) = match mode {
+        SplitMode::All => ((1..=total).map(|p| vec![p]).collect::<Vec<_>>(), true),
+        SplitMode::Ranges(spec) => {
+            let spec = spec.trim();
             if spec.is_empty() {
-                return Err("Ranges string is required when mode is 'ranges'".to_string());
+                return Err(PdfError::InvalidRange(
+                    "Ranges string cannot be empty".to_string(),
+                ));
             }
-            parse_range_groups(spec, total)?
+            (parse_range_groups(spec, total)?, false)
         }
-        other => return Err(format!("Unsupported split mode '{other}' (expected 'all' or 'ranges')")),
     };
 
     let mut outputs = Vec::with_capacity(groups.len());
     for (idx, group) in groups.iter().enumerate() {
-        let file_name = if mode.eq_ignore_ascii_case("all") {
+        let file_name = if is_all {
             format!("{stem}_page_{:03}.pdf", group[0])
         } else {
             format!("{stem}_part_{:03}.pdf", idx + 1)
         };
         let out_path = out_dir.join(file_name);
-        let out_str = out_path.to_string_lossy().to_string();
         let rots = vec![None; group.len()];
-        let mut part_doc = build_document_from_pages(&[(doc.clone(), group.clone(), rots)])?;
+        let mut part_doc = build_document_from_pages(&[(&doc, group.clone(), rots)])?;
         part_doc.compress();
-        save_doc_atomic(&mut part_doc, &out_str)?;
-        outputs.push(out_str);
+        save_doc_atomic(&mut part_doc, &out_path)?;
+        outputs.push(out_path);
     }
     Ok(outputs)
 }
 
-pub fn rotate_pdf(
-    path: &str,
-    output_path: &str,
-    angle: i64,
-    pages: Option<&str>,
-) -> Result<String, String> {
-    let mut doc = load_doc(path)?;
+/// Split an in-memory PDF into multiple PDF byte buffers.
+pub fn split_pdf_bytes(bytes: &[u8], mode: SplitMode<'_>) -> PdfResult<Vec<Vec<u8>>> {
+    let doc = load_doc_mem(bytes)?;
+    let total = doc.get_pages().len() as u32;
+    if total == 0 {
+        return Err(PdfError::PdfParse("PDF contains no pages".to_string()));
+    }
+    let groups: Vec<Vec<u32>> = match mode {
+        SplitMode::All => (1..=total).map(|p| vec![p]).collect(),
+        SplitMode::Ranges(spec) => {
+            let spec = spec.trim();
+            if spec.is_empty() {
+                return Err(PdfError::InvalidRange(
+                    "Ranges string cannot be empty".to_string(),
+                ));
+            }
+            parse_range_groups(spec, total)?
+        }
+    };
+    let mut outputs = Vec::with_capacity(groups.len());
+    for group in groups {
+        let rots = vec![None; group.len()];
+        let mut part_doc = build_document_from_pages(&[(&doc, group, rots)])?;
+        part_doc.compress();
+        outputs.push(save_doc_to_bytes(&mut part_doc)?);
+    }
+    Ok(outputs)
+}
+
+fn rotate_doc_pages(doc: &mut Document, angle: i64, pages: Option<&str>) -> PdfResult<()> {
     let page_map = doc.get_pages();
     let total = page_map.len() as u32;
     if total == 0 {
-        return Err("PDF contains no pages".to_string());
+        return Err(PdfError::PdfParse("PDF contains no pages".to_string()));
     }
 
     let target_pages: HashSet<u32> = match pages.map(str::trim) {
@@ -1001,59 +1285,76 @@ pub fn rotate_pdf(
     let snapped_delta = ((angle as f64 / 90.0).round() as i64) * 90;
     for (pnum, page_id) in page_map {
         if target_pages.contains(&pnum) {
-            let current = get_inherited_int(&doc, page_id, b"Rotate");
+            let current = get_inherited_int(doc, page_id, b"Rotate");
             let next = (current + snapped_delta).rem_euclid(360);
             let dict = doc
                 .get_dictionary_mut(page_id)
-                .map_err(|e| format!("Failed to update rotation for page {pnum}: {e}"))?;
+                .map_err(|e| PdfError::PdfParse(format!("Failed to update rotation for page {pnum}: {e}")))?;
             dict.set(b"Rotate", Object::Integer(next));
         }
     }
+    Ok(())
+}
 
-    save_doc_atomic(&mut doc, output_path)
+pub fn rotate_pdf(
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    angle: i64,
+    pages: Option<&str>,
+) -> PdfResult<PathBuf> {
+    let mut doc = load_doc(path.as_ref())?;
+    rotate_doc_pages(&mut doc, angle, pages)?;
+    save_doc_atomic(&mut doc, output_path.as_ref())
+}
+
+/// Rotate pages of an in-memory PDF and return the updated PDF bytes.
+pub fn rotate_pdf_bytes(bytes: &[u8], angle_deg: i64, pages_spec: Option<&str>) -> PdfResult<Vec<u8>> {
+    let mut doc = load_doc_mem(bytes)?;
+    rotate_doc_pages(&mut doc, angle_deg, pages_spec)?;
+    save_doc_to_bytes(&mut doc)
 }
 
 pub fn organize_pdf(
-    path: &str,
-    output_path: &str,
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
     page_order: &[u32],
-    rotations: Option<&HashMap<String, i64>>,
-) -> Result<String, String> {
+    rotations: Option<&HashMap<usize, i64>>,
+) -> PdfResult<PathBuf> {
     if page_order.is_empty() {
-        return Err("page_order cannot be empty".to_string());
+        return Err(PdfError::InvalidArgument("page_order cannot be empty".to_string()));
     }
-    let doc = load_doc(path)?;
+    let doc = load_doc(path.as_ref())?;
     let total = doc.get_pages().len() as u32;
 
     let mut per_entry_rot: Vec<Option<i64>> = Vec::with_capacity(page_order.len());
     for (idx, &p) in page_order.iter().enumerate() {
         if p == 0 || p > total {
-            return Err(format!("Page index {p} out of bounds (1..={total})"));
+            return Err(PdfError::PageOutOfBounds { page: p, total });
         }
         // Look up rotation by output slot (1-based) so duplicated pages rotate independently
-        let slot_key = (idx + 1).to_string();
+        let slot_key = idx + 1;
         let rot = rotations
             .and_then(|map| map.get(&slot_key).copied())
             .filter(|&r| r != 0);
         per_entry_rot.push(rot);
     }
 
-    let mut out_doc = build_document_from_pages(&[(doc, page_order.to_vec(), per_entry_rot)])?;
+    let mut out_doc = build_document_from_pages(&[(&doc, page_order.to_vec(), per_entry_rot)])?;
     out_doc.compress();
-    save_doc_atomic(&mut out_doc, output_path)
+    save_doc_atomic(&mut out_doc, output_path.as_ref())
 }
 
 pub fn crop_pdf(
-    path: &str,
-    output_path: &str,
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
     left: f32,
     top: f32,
     right: f32,
     bottom: f32,
-    unit: &str,
-) -> Result<String, String> {
-    let mut doc = load_doc(path)?;
-    let is_pct = unit.trim().eq_ignore_ascii_case("pct") || unit.trim() == "%";
+    unit: CropUnit,
+) -> PdfResult<PathBuf> {
+    let mut doc = load_doc(path.as_ref())?;
+    let is_pct = unit == CropUnit::Percent;
 
     for (pnum, page_id) in doc.get_pages() {
         let [x0, y0, x1, y1] = get_page_box(&doc, page_id);
@@ -1076,12 +1377,14 @@ pub fn crop_pdf(
         let nx1 = x1 - dr;
         let ny1 = y1 - dt;
         if nx1 <= nx0 + 1.0 || ny1 <= ny0 + 1.0 {
-            return Err(format!("Crop margins are too large for page {pnum}"));
+            return Err(PdfError::InvalidArgument(format!(
+                "Crop margins are too large for page {pnum}"
+            )));
         }
 
         let dict = doc
             .get_dictionary_mut(page_id)
-            .map_err(|e| format!("Failed to crop page {pnum}: {e}"))?;
+            .map_err(|e| PdfError::PdfParse(format!("Failed to crop page {pnum}: {e}")))?;
         dict.set(
             b"CropBox",
             Object::Array(vec![
@@ -1093,21 +1396,23 @@ pub fn crop_pdf(
         );
     }
 
-    save_doc_atomic(&mut doc, output_path)
+    save_doc_atomic(&mut doc, output_path.as_ref())
 }
 
 pub fn add_watermark(
-    path: &str,
-    output_path: &str,
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
     text: &str,
     angle: f32,
     opacity: f32,
     font_size: f32,
-) -> Result<String, String> {
+) -> PdfResult<PathBuf> {
     if text.trim().is_empty() {
-        return Err("Watermark text cannot be empty".to_string());
+        return Err(PdfError::InvalidArgument(
+            "Watermark text cannot be empty".to_string(),
+        ));
     }
-    let mut doc = load_doc(path)?;
+    let mut doc = load_doc(path.as_ref())?;
     let clamped_opacity = opacity.clamp(0.02, 1.0);
     let fsize = font_size.clamp(6.0, 240.0);
     let rad = angle.to_radians();
@@ -1131,7 +1436,7 @@ pub fn add_watermark(
         gs.set(b"CA", Object::Real(clamped_opacity as f64));
         let gs_id = doc.add_object(Object::Dictionary(gs));
         doc.add_graphics_state(page_id, b"GSAlvahWM", gs_id)
-            .map_err(|e| format!("Failed to add watermark graphics state: {e}"))?;
+            .map_err(|e| PdfError::PdfParse(format!("Failed to add watermark graphics state: {e}")))?;
 
         ensure_standard_font(&mut doc, page_id, b"FAlvahWM", b"Helvetica-Bold")?;
 
@@ -1159,30 +1464,32 @@ pub fn add_watermark(
         ];
         let content_bytes = Content { operations: ops }
             .encode()
-            .map_err(|e| format!("Failed to encode watermark content: {e}"))?;
+            .map_err(|e| PdfError::PdfParse(format!("Failed to encode watermark content: {e}")))?;
         append_isolated_overlay(&mut doc, page_id, content_bytes)?;
     }
 
-    save_doc_atomic(&mut doc, output_path)
+    save_doc_atomic(&mut doc, output_path.as_ref())
 }
 
 pub fn add_signature(
-    path: &str,
-    output_path: &str,
-    image_path: &str,
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    image_path: impl AsRef<Path>,
     page: u32,
     x_pct: f32,
     y_pct: f32,
     width_pct: f32,
-) -> Result<String, String> {
-    let mut doc = load_doc(path)?;
+) -> PdfResult<PathBuf> {
+    let image_path = image_path.as_ref();
+    let mut doc = load_doc(path.as_ref())?;
     let page_map = doc.get_pages();
+    let total = page_map.len() as u32;
     let &page_id = page_map
         .get(&page)
-        .ok_or_else(|| format!("Page {page} not found (total pages: {})", page_map.len()))?;
+        .ok_or(PdfError::PageOutOfBounds { page, total })?;
 
     let img = image::open(image_path)
-        .map_err(|e| format!("Failed to open signature image '{image_path}': {e}"))?;
+        .map_err(|e| PdfError::Image(format!("Failed to open signature image '{}': {e}", image_path.display())))?;
     let aspect = (img.height() as f32) / (img.width().max(1) as f32);
 
     let [x0, y0, x1, y1] = get_page_box(&doc, page_id);
@@ -1200,7 +1507,7 @@ pub fn add_signature(
     let img_id = make_rgba_xobject(&mut doc, &img);
     let obj_name = format!("ImSig{}", &Uuid::new_v4().simple().to_string()[..8]);
     doc.add_xobject(page_id, obj_name.as_bytes().to_vec(), img_id)
-        .map_err(|e| format!("Failed to attach signature image XObject: {e}"))?;
+        .map_err(|e| PdfError::PdfParse(format!("Failed to attach signature image XObject: {e}")))?;
 
     let content_bytes = format!(
         "{draw_w:.3} 0 0 {draw_h:.3} {draw_x:.3} {draw_y:.3} cm\n/{obj_name} Do\n"
@@ -1208,22 +1515,21 @@ pub fn add_signature(
     .into_bytes();
     append_isolated_overlay(&mut doc, page_id, content_bytes)?;
 
-    save_doc_atomic(&mut doc, output_path)
+    save_doc_atomic(&mut doc, output_path.as_ref())
 }
 
 pub fn add_page_numbers(
-    path: &str,
-    output_path: &str,
-    position: &str,
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    position: PageNumberPosition,
     format_str: &str,
     start_num: u32,
-) -> Result<String, String> {
-    let mut doc = load_doc(path)?;
+) -> PdfResult<PathBuf> {
+    let mut doc = load_doc(path.as_ref())?;
     let pages: Vec<(u32, ObjectId)> = doc.get_pages().into_iter().collect();
     let total = pages.len() as u32;
     let fsize: f32 = 10.0;
     let margin: f32 = 28.0;
-    let pos_norm = position.trim().to_lowercase().replace('-', "_").replace(' ', "_");
     let tpl = if format_str.trim().is_empty() {
         "{n} / {total}"
     } else {
@@ -1239,17 +1545,22 @@ pub fn add_page_numbers(
         let est_w = encoded.len() as f32 * fsize * 0.52;
 
         let [x0, y0, x1, y1] = get_page_box(&doc, page_id);
-        let x = if pos_norm.contains("left") {
-            x0 + margin
-        } else if pos_norm.contains("right") {
-            (x1 - margin - est_w).max(x0 + margin)
-        } else {
-            (x0 + x1 - est_w) * 0.5
+        let x = match position {
+            PageNumberPosition::TopLeft | PageNumberPosition::BottomLeft => x0 + margin,
+            PageNumberPosition::TopRight | PageNumberPosition::BottomRight => {
+                (x1 - margin - est_w).max(x0 + margin)
+            }
+            PageNumberPosition::TopCenter | PageNumberPosition::BottomCenter => {
+                (x0 + x1 - est_w) * 0.5
+            }
         };
-        let y = if pos_norm.contains("top") {
-            (y1 - margin - fsize).max(y0 + margin)
-        } else {
-            y0 + margin
+        let y = match position {
+            PageNumberPosition::TopLeft
+            | PageNumberPosition::TopCenter
+            | PageNumberPosition::TopRight => (y1 - margin - fsize).max(y0 + margin),
+            PageNumberPosition::BottomLeft
+            | PageNumberPosition::BottomCenter
+            | PageNumberPosition::BottomRight => y0 + margin,
         };
 
         ensure_standard_font(&mut doc, page_id, b"FAlvahPN", b"Helvetica")?;
@@ -1274,23 +1585,23 @@ pub fn add_page_numbers(
         ];
         let content_bytes = Content { operations: ops }
             .encode()
-            .map_err(|e| format!("Failed to encode page number content: {e}"))?;
+            .map_err(|e| PdfError::PdfParse(format!("Failed to encode page number content: {e}")))?;
         append_isolated_overlay(&mut doc, page_id, content_bytes)?;
     }
 
-    save_doc_atomic(&mut doc, output_path)
+    save_doc_atomic(&mut doc, output_path.as_ref())
 }
 
 pub fn set_metadata(
-    path: &str,
-    output_path: &str,
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
     meta: &MetadataInput,
-) -> Result<String, String> {
-    let mut doc = load_doc(path)?;
+) -> PdfResult<PathBuf> {
+    let mut doc = load_doc(path.as_ref())?;
     let info_id = get_or_create_info_id(&mut doc);
     let dict = doc
         .get_dictionary_mut(info_id)
-        .map_err(|e| format!("Failed to access Info dictionary: {e}"))?;
+        .map_err(|e| PdfError::PdfParse(format!("Failed to access Info dictionary: {e}")))?;
 
     if let Some(ref v) = meta.title {
         dict.set(b"Title", text_string(v));
@@ -1305,18 +1616,20 @@ pub fn set_metadata(
         dict.set(b"Keywords", text_string(v));
     }
 
-    save_doc_atomic(&mut doc, output_path)
+    save_doc_atomic(&mut doc, output_path.as_ref())
 }
 
 pub fn protect_pdf(
-    path: &str,
-    output_path: &str,
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
     user_password: &str,
     owner_password: Option<&str>,
-) -> Result<String, String> {
-    let mut doc = load_doc(path)?;
+) -> PdfResult<PathBuf> {
+    let mut doc = load_doc(path.as_ref())?;
     if doc.is_encrypted() {
-        return Err("PDF is already encrypted; unlock it first".to_string());
+        return Err(PdfError::Encrypted(
+            "PDF is already encrypted; unlock it first".to_string(),
+        ));
     }
     ensure_trailer_id(&mut doc);
 
@@ -1335,34 +1648,53 @@ pub fn protect_pdf(
             | Permissions::COPYABLE_FOR_ACCESSIBILITY,
     };
     let state = EncryptionState::try_from(version)
-        .map_err(|e| format!("Failed to initialize PDF encryption state: {e}"))?;
+        .map_err(|e| PdfError::PdfParse(format!("Failed to initialize PDF encryption state: {e}")))?;
     doc.encrypt(&state)
-        .map_err(|e| format!("Failed to encrypt PDF: {e}"))?;
+        .map_err(|e| PdfError::PdfParse(format!("Failed to encrypt PDF: {e}")))?;
 
-    save_doc_atomic(&mut doc, output_path)
+    save_doc_atomic(&mut doc, output_path.as_ref())
 }
 
-pub fn unlock_pdf(path: &str, output_path: &str, password: &str) -> Result<String, String> {
-    let mut doc = Document::load_with_password(path, password)
-        .map_err(|e| format!("Failed to unlock PDF (wrong password or unreadable file): {e}"))?;
+pub fn unlock_pdf(
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    password: &str,
+) -> PdfResult<PathBuf> {
+    let mut doc = Document::load_with_password(path.as_ref(), password).map_err(|e| {
+        PdfError::InvalidPassword(format!(
+            "Failed to unlock PDF (wrong password or unreadable file): {e}"
+        ))
+    })?;
     if doc.is_encrypted() {
-        doc.decrypt(password)
-            .map_err(|e| format!("Failed to decrypt PDF with provided password: {e}"))?;
+        doc.decrypt(password).map_err(|e| {
+            PdfError::InvalidPassword(format!("Failed to decrypt PDF with provided password: {e}"))
+        })?;
     }
     doc.trailer.remove(b"Encrypt");
-    save_doc_atomic(&mut doc, output_path)
+    save_doc_atomic(&mut doc, output_path.as_ref())
 }
 
-pub fn compress_pdf(
-    path: &str,
-    output_path: &str,
-    quality: u8,
-    max_dpi: u32,
-) -> Result<CompressResult, String> {
-    let original_bytes = fs::metadata(path)
-        .map_err(|e| format!("Failed to stat '{path}': {e}"))?
-        .len();
-    let mut doc = load_doc(path)?;
+fn stream_filter_name(dict: &Dictionary) -> Option<&[u8]> {
+    match dict.get(b"Filter").ok()? {
+        Object::Name(n) => Some(n.as_slice()),
+        Object::Array(arr) if arr.len() == 1 => arr[0].as_name().ok(),
+        _ => None,
+    }
+}
+
+fn is_cmyk_or_icc_colorspace(dict: &Dictionary) -> bool {
+    match dict.get(b"ColorSpace").ok() {
+        Some(Object::Name(n)) => n == b"DeviceCMYK" || n == b"ICCBased",
+        Some(Object::Array(arr)) => arr
+            .first()
+            .and_then(|o| o.as_name().ok())
+            .map(|n| n == b"ICCBased" || n == b"DeviceCMYK")
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn compress_doc_images(doc: &mut Document, quality: u8, max_dpi: u32) {
     let q = quality.clamp(15, 95);
     let max_px = if max_dpi == 0 {
         u32::MAX
@@ -1394,12 +1726,14 @@ pub fn compress_pdf(
         let Ok(Object::Stream(stream)) = doc.get_object(id) else {
             continue;
         };
-        // Skip image masks, 1-bit stencils, or images with unusual color spaces.
+        // Skip image masks, alpha-masked images, or unusual bit depths.
         if stream
             .dict
             .get(b"ImageMask")
             .and_then(Object::as_bool)
             .unwrap_or(false)
+            || stream.dict.has(b"SMask")
+            || stream.dict.has(b"Mask")
         {
             continue;
         }
@@ -1411,17 +1745,21 @@ pub fn compress_pdf(
         if bpc != 8 {
             continue;
         }
-        let width = stream.dict.get(b"Width").and_then(Object::as_i64).unwrap_or(0) as u32;
-        let height = stream.dict.get(b"Height").and_then(Object::as_i64).unwrap_or(0) as u32;
-        if width < 8 || height < 8 {
+        let raw_w = stream.dict.get(b"Width").and_then(Object::as_i64).unwrap_or(0);
+        let raw_h = stream.dict.get(b"Height").and_then(Object::as_i64).unwrap_or(0);
+        if raw_w < 8 || raw_h < 8 || raw_w > 65_535 || raw_h > 65_535 {
             continue;
         }
-        let filter_name = stream.dict.get(b"Filter").and_then(Object::as_name).ok();
+        let width = raw_w as u32;
+        let height = raw_h as u32;
+        let filter_name = stream_filter_name(&stream.dict);
         let cs_name = stream.dict.get(b"ColorSpace").and_then(Object::as_name).ok();
         let old_len = stream.content.len();
 
         let decoded_img: Option<DynamicImage> = match filter_name {
-            Some(b"DCTDecode") => image::load_from_memory_with_format(&stream.content, ImageFormat::Jpeg).ok(),
+            Some(b"DCTDecode") if !is_cmyk_or_icc_colorspace(&stream.dict) => {
+                image::load_from_memory_with_format(&stream.content, ImageFormat::Jpeg).ok()
+            }
             Some(b"FlateDecode") | None => {
                 let cloned = stream.clone();
                 let raw = if filter_name == Some(b"FlateDecode") {
@@ -1471,6 +1809,21 @@ pub fn compress_pdf(
 
     doc.prune_objects();
     doc.compress();
+}
+
+pub fn compress_pdf(
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    quality: u8,
+    max_dpi: u32,
+) -> PdfResult<CompressResult> {
+    let path = path.as_ref();
+    let output_path = output_path.as_ref();
+    let original_bytes = fs::metadata(path)
+        .map_err(|e| PdfError::Io(format!("Failed to stat '{}': {e}", path.display())))?
+        .len();
+    let mut doc = load_doc(path)?;
+    compress_doc_images(&mut doc, quality, max_dpi);
     save_doc_atomic(&mut doc, output_path)?;
 
     let compressed_bytes = fs::metadata(output_path)
@@ -1478,108 +1831,143 @@ pub fn compress_pdf(
         .unwrap_or(original_bytes);
 
     Ok(CompressResult {
-        output_path: output_path.to_string(),
+        output_path: output_path.to_string_lossy().to_string(),
         original_bytes,
         compressed_bytes,
     })
 }
 
+/// Compress embedded images inside an in-memory PDF buffer.
+pub fn compress_pdf_bytes(bytes: &[u8], quality: u8, max_dpi: u32) -> PdfResult<Vec<u8>> {
+    let mut doc = load_doc_mem(bytes)?;
+    compress_doc_images(&mut doc, quality, max_dpi);
+    save_doc_to_bytes(&mut doc)
+}
+
 pub fn redact_pdf(
-    path: &str,
-    output_path: &str,
+    path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
     query: &str,
     page: Option<u32>,
-) -> Result<RedactResult, String> {
+) -> PdfResult<RedactResult> {
+    let path = path.as_ref();
+    let output_path = output_path.as_ref();
     let q = query.trim();
     if q.is_empty() {
-        return Err("Redaction search query cannot be empty".to_string());
-    }
-
-    let pdfium = bind_pdfium()?;
-    let pdfium_doc = pdfium
-        .load_pdf_from_file(path, None)
-        .map_err(|e| format!("Failed to open PDF with Pdfium for redaction: {e}"))?;
-    let total_pages = pdfium_doc.pages().len() as u32;
-    if total_pages == 0 {
-        return Err("PDF contains no pages".to_string());
-    }
-
-    let target_pages: Vec<u32> = match page {
-        Some(p) if p >= 1 && p <= total_pages => vec![p],
-        Some(p) => return Err(format!("Redaction page {p} out of bounds (1..={total_pages})")),
-        None => (1..=total_pages).collect(),
-    };
-
-    let search_opts = PdfSearchOptions::new().match_case(false);
-    let mut hits_by_page: BTreeMap<u32, (Vec<PdfRect>, f32, f32)> = BTreeMap::new();
-    let mut total_redactions: usize = 0;
-
-    for pnum in target_pages {
-        let p = pdfium_doc
-            .pages()
-            .get((pnum - 1) as i32)
-            .map_err(|e| format!("Failed to access page {pnum}: {e}"))?;
-        let text = p
-            .text()
-            .map_err(|e| format!("Failed to extract text on page {pnum}: {e}"))?;
-        let search = text
-            .search(q, &search_opts)
-            .map_err(|e| format!("Search error on page {pnum}: {e}"))?;
-
-        let mut rects = Vec::new();
-        for segments in search.iter(PdfSearchDirection::SearchForward) {
-            for seg in segments.iter() {
-                rects.push(seg.bounds());
-            }
-            total_redactions += 1;
-        }
-        if !rects.is_empty() {
-            hits_by_page.insert(pnum, (rects, p.width().value, p.height().value));
-        }
+        return Err(PdfError::InvalidArgument(
+            "Redaction search query cannot be empty".to_string(),
+        ));
     }
 
     let mut doc = load_doc(path)?;
+    let page_map = doc.get_pages();
+    let redact_dpi: u32 = 200;
+    let mut total_redactions: usize = 0;
+    let mut rendered_redactions: Vec<(u32, RgbImage, [f32; 4])> = Vec::new();
+
+    {
+        let pdfium = bind_pdfium()?;
+        let pdfium_doc = pdfium.load_pdf_from_file(path, None).map_err(|e| {
+            PdfError::Pdfium(format!("Failed to open PDF with Pdfium for redaction: {e}"))
+        })?;
+        let total_pages = pdfium_doc.pages().len() as u32;
+        if total_pages == 0 {
+            return Err(PdfError::PdfParse("PDF contains no pages".to_string()));
+        }
+
+        let target_pages: Vec<u32> = match page {
+            Some(p) if p >= 1 && p <= total_pages => vec![p],
+            Some(p) => {
+                return Err(PdfError::PageOutOfBounds {
+                    page: p,
+                    total: total_pages,
+                })
+            }
+            None => (1..=total_pages).collect(),
+        };
+
+        let search_opts = PdfSearchOptions::new().match_case(false);
+
+        for pnum in target_pages {
+            let p = pdfium_doc
+                .pages()
+                .get((pnum - 1) as i32)
+                .map_err(|e| PdfError::Pdfium(format!("Failed to access page {pnum}: {e}")))?;
+            let text = p.text().map_err(|e| {
+                PdfError::Pdfium(format!("Failed to extract text on page {pnum}: {e}"))
+            })?;
+            let search = text
+                .search(q, &search_opts)
+                .map_err(|e| PdfError::Pdfium(format!("Search error on page {pnum}: {e}")))?;
+
+            let mut rects = Vec::new();
+            for segments in search.iter(PdfSearchDirection::SearchForward) {
+                for seg in segments.iter() {
+                    rects.push(seg.bounds());
+                }
+                total_redactions += 1;
+            }
+            if rects.is_empty() {
+                continue;
+            }
+
+            // Normalize search rects against visible CropBox (fallback MediaBox).
+            let (ox, oy, crop_w, crop_h) = match p
+                .boundaries()
+                .crop()
+                .or_else(|_| p.boundaries().media())
+                .ok()
+                .map(|b| b.bounds)
+            {
+                Some(cr) => (
+                    cr.left().value,
+                    cr.bottom().value,
+                    (cr.right().value - cr.left().value).max(1.0),
+                    (cr.top().value - cr.bottom().value).max(1.0),
+                ),
+                None => (0.0, 0.0, p.width().value.max(1.0), p.height().value.max(1.0)),
+            };
+
+            let mut rgb = render_page_to_rgb(&p, redact_dpi)?;
+            let img_w = rgb.width() as f32;
+            let img_h = rgb.height() as f32;
+            let sx = img_w / crop_w;
+            let sy = img_h / crop_h;
+
+            let pad_px = 3.0_f32;
+            for r in rects {
+                let x0 = (((r.left().value - ox) * sx) - pad_px).floor().max(0.0) as u32;
+                let x1 = (((r.right().value - ox) * sx) + pad_px).ceil().min(img_w) as u32;
+                // Flip Y from bottom-left PDF space to top-left raster space.
+                let y0 = (((crop_h - (r.top().value - oy)) * sy) - pad_px)
+                    .floor()
+                    .max(0.0) as u32;
+                let y1 = (((crop_h - (r.bottom().value - oy)) * sy) + pad_px)
+                    .ceil()
+                    .min(img_h) as u32;
+                for py in y0..y1 {
+                    for px in x0..x1 {
+                        rgb.put_pixel(px, py, Rgb([0, 0, 0]));
+                    }
+                }
+            }
+            rendered_redactions.push((pnum, rgb, [ox, oy, ox + crop_w, oy + crop_h]));
+        }
+        // pdfium_doc & pdfium drop here before saving (enables safe in-place overwrite).
+    }
+
     if total_redactions == 0 {
         save_doc_atomic(&mut doc, output_path)?;
         return Ok(RedactResult {
-            output_path: output_path.to_string(),
+            output_path: output_path.to_string_lossy().to_string(),
             redactions: 0,
         });
     }
 
-    let page_map = doc.get_pages();
-    let redact_dpi: u32 = 200;
-
-    for (pnum, (rects, pdf_w, pdf_h)) in hits_by_page {
-        let p = pdfium_doc
-            .pages()
-            .get((pnum - 1) as i32)
-            .map_err(|e| format!("Failed to re-open page {pnum}: {e}"))?;
-        let mut rgb = render_page_to_rgb(&p, redact_dpi)?;
-        let img_w = rgb.width() as f32;
-        let img_h = rgb.height() as f32;
-        let sx = img_w / pdf_w.max(1.0);
-        let sy = img_h / pdf_h.max(1.0);
-
-        let pad_px = 3.0_f32;
-        for r in rects {
-            let x0 = ((r.left().value * sx) - pad_px).floor().max(0.0) as u32;
-            let x1 = ((r.right().value * sx) + pad_px).ceil().min(img_w) as u32;
-            // Flip Y from bottom-left PDF space to top-left raster space.
-            let y0 = (((pdf_h - r.top().value) * sy) - pad_px).floor().max(0.0) as u32;
-            let y1 = (((pdf_h - r.bottom().value) * sy) + pad_px).ceil().min(img_h) as u32;
-            for py in y0..y1 {
-                for px in x0..x1 {
-                    rgb.put_pixel(px, py, Rgb([0, 0, 0]));
-                }
-            }
-        }
-
-        // Encode as PNG/Flate? JPEG is compact and visually crisp; burn-in is permanent either way.
+    for (pnum, rgb, box_rect) in rendered_redactions {
         let jpeg_bytes = encode_jpeg(&rgb, 90)?;
         let img_id = make_jpeg_xobject(&mut doc, rgb.width(), rgb.height(), jpeg_bytes);
         if let Some(&page_id) = page_map.get(&pnum) {
-            let box_rect = [0.0, 0.0, pdf_w, pdf_h];
             replace_page_with_image(&mut doc, page_id, img_id, box_rect)?;
         }
     }
@@ -1588,13 +1976,13 @@ pub fn redact_pdf(
     doc.compress();
     save_doc_atomic(&mut doc, output_path)?;
     Ok(RedactResult {
-        output_path: output_path.to_string(),
+        output_path: output_path.to_string_lossy().to_string(),
         redactions: total_redactions,
     })
 }
 
-pub fn flatten_pdf(path: &str, output_path: &str) -> Result<String, String> {
-    let mut doc = load_doc(path)?;
+pub fn flatten_pdf(path: impl AsRef<Path>, output_path: impl AsRef<Path>) -> PdfResult<PathBuf> {
+    let mut doc = load_doc(path.as_ref())?;
     let page_map = doc.get_pages();
 
     for (_pnum, page_id) in page_map {
@@ -1683,71 +2071,77 @@ pub fn flatten_pdf(path: &str, output_path: &str) -> Result<String, String> {
 
     doc.prune_objects();
     doc.compress();
-    save_doc_atomic(&mut doc, output_path)
+    save_doc_atomic(&mut doc, output_path.as_ref())
 }
 
-pub fn repair_pdf(path: &str, output_path: &str) -> Result<String, String> {
+pub fn repair_pdf(path: impl AsRef<Path>, output_path: impl AsRef<Path>) -> PdfResult<PathBuf> {
+    let path = path.as_ref();
+    let output_path = output_path.as_ref();
     if let Ok(mut doc) = load_doc(path) {
         if !doc.get_pages().is_empty() {
             doc.prune_objects();
             doc.renumber_objects();
             doc.compress();
             if save_doc_atomic(&mut doc, output_path).is_ok() {
-                return Ok(output_path.to_string());
+                return Ok(output_path.to_path_buf());
             }
         }
     }
 
     // Fallback: salvage every renderable page via Pdfium into a brand-new clean PDF.
-    let pdfium = bind_pdfium()?;
-    let src = pdfium
-        .load_pdf_from_file(path, None)
-        .map_err(|e| format!("Failed to salvage damaged PDF '{path}': {e}"))?;
-    let count = src.pages().len();
-    if count == 0 {
-        return Err("No pages could be salvaged from PDF".to_string());
-    }
-
     let mut out = Document::with_version("1.5");
     let pages_id = out.new_object_id();
-    let mut page_ids = Vec::with_capacity(count as usize);
+    let mut page_ids = Vec::new();
 
-    for i in 0..count {
-        let p = src
-            .pages()
-            .get(i)
-            .map_err(|e| format!("Failed to access page {}: {e}", i + 1))?;
-        let pw = p.width().value;
-        let ph = p.height().value;
-        let rgb = render_page_to_rgb(&p, 150)?;
-        let jpeg = encode_jpeg(&rgb, 88)?;
-        let img_id = make_jpeg_xobject(&mut out, rgb.width(), rgb.height(), jpeg);
+    {
+        let pdfium = bind_pdfium()?;
+        let src = pdfium.load_pdf_from_file(path, None).map_err(|e| {
+            PdfError::Pdfium(format!("Failed to salvage damaged PDF '{}': {e}", path.display()))
+        })?;
+        let count = src.pages().len();
+        if count == 0 {
+            return Err(PdfError::PdfParse("No pages could be salvaged from PDF".to_string()));
+        }
+        page_ids.reserve(count as usize);
 
-        let mut xobjs = Dictionary::new();
-        xobjs.set(b"Im0", Object::Reference(img_id));
-        let mut res = Dictionary::new();
-        res.set(b"XObject", Object::Dictionary(xobjs));
+        for i in 0..count {
+            let p = src
+                .pages()
+                .get(i)
+                .map_err(|e| PdfError::Pdfium(format!("Failed to access page {}: {e}", i + 1)))?;
+            let pw = p.width().value;
+            let ph = p.height().value;
+            let rgb = render_page_to_rgb(&p, 150)?;
+            let jpeg = encode_jpeg(&rgb, 88)?;
+            let img_id = make_jpeg_xobject(&mut out, rgb.width(), rgb.height(), jpeg);
 
-        let content = format!("q\n{pw:.3} 0 0 {ph:.3} 0 0 cm\n/Im0 Do\nQ\n").into_bytes();
-        let mut cstream = Stream::new(Dictionary::new(), content);
-        let _ = cstream.compress();
-        let cid = out.add_object(cstream);
+            let mut xobjs = Dictionary::new();
+            xobjs.set(b"Im0", Object::Reference(img_id));
+            let mut res = Dictionary::new();
+            res.set(b"XObject", Object::Dictionary(xobjs));
 
-        let mut pdict = Dictionary::new();
-        pdict.set(b"Type", Object::Name(b"Page".to_vec()));
-        pdict.set(b"Parent", Object::Reference(pages_id));
-        pdict.set(
-            b"MediaBox",
-            Object::Array(vec![
-                Object::Real(0.0),
-                Object::Real(0.0),
-                Object::Real(pw as f64),
-                Object::Real(ph as f64),
-            ]),
-        );
-        pdict.set(b"Resources", Object::Dictionary(res));
-        pdict.set(b"Contents", Object::Reference(cid));
-        page_ids.push(out.add_object(Object::Dictionary(pdict)));
+            let content = format!("q\n{pw:.3} 0 0 {ph:.3} 0 0 cm\n/Im0 Do\nQ\n").into_bytes();
+            let mut cstream = Stream::new(Dictionary::new(), content);
+            let _ = cstream.compress();
+            let cid = out.add_object(cstream);
+
+            let mut pdict = Dictionary::new();
+            pdict.set(b"Type", Object::Name(b"Page".to_vec()));
+            pdict.set(b"Parent", Object::Reference(pages_id));
+            pdict.set(
+                b"MediaBox",
+                Object::Array(vec![
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(pw as f64),
+                    Object::Real(ph as f64),
+                ]),
+            );
+            pdict.set(b"Resources", Object::Dictionary(res));
+            pdict.set(b"Contents", Object::Reference(cid));
+            page_ids.push(out.add_object(Object::Dictionary(pdict)));
+        }
+        // Drop pdfium handles before atomic write for safe in-place overwrite.
     }
 
     let mut pages_dict = Dictionary::new();
@@ -1769,14 +2163,16 @@ pub fn repair_pdf(path: &str, output_path: &str) -> Result<String, String> {
     save_doc_atomic(&mut out, output_path)
 }
 
-pub fn compare_pdfs(path_a: &str, path_b: &str) -> Result<CompareResult, String> {
+pub fn compare_pdfs(path_a: impl AsRef<Path>, path_b: impl AsRef<Path>) -> PdfResult<CompareResult> {
+    let path_a = path_a.as_ref();
+    let path_b = path_b.as_ref();
     let pdfium = bind_pdfium()?;
     let doc_a = pdfium
         .load_pdf_from_file(path_a, None)
-        .map_err(|e| format!("Failed to open PDF A '{path_a}': {e}"))?;
+        .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF A '{}': {e}", path_a.display())))?;
     let doc_b = pdfium
         .load_pdf_from_file(path_b, None)
-        .map_err(|e| format!("Failed to open PDF B '{path_b}': {e}"))?;
+        .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF B '{}': {e}", path_b.display())))?;
 
     let pages_a = doc_a.pages().len() as u32;
     let pages_b = doc_b.pages().len() as u32;
@@ -1788,11 +2184,11 @@ pub fn compare_pdfs(path_a: &str, path_b: &str) -> Result<CompareResult, String>
         let pa = doc_a
             .pages()
             .get(i as i32)
-            .map_err(|e| format!("Error reading page {} of A: {e}", i + 1))?;
+            .map_err(|e| PdfError::Pdfium(format!("Error reading page {} of A: {e}", i + 1)))?;
         let pb = doc_b
             .pages()
             .get(i as i32)
-            .map_err(|e| format!("Error reading page {} of B: {e}", i + 1))?;
+            .map_err(|e| PdfError::Pdfium(format!("Error reading page {} of B: {e}", i + 1)))?;
 
         let ta = pa
             .text()
@@ -1814,12 +2210,12 @@ pub fn compare_pdfs(path_a: &str, path_b: &str) -> Result<CompareResult, String>
         let img_a = pa
             .render_with_config(&cfg_a)
             .and_then(|b| b.as_image())
-            .map_err(|e| format!("Render error on page {} of A: {e}", i + 1))?
+            .map_err(|e| PdfError::Pdfium(format!("Render error on page {} of A: {e}", i + 1)))?
             .to_rgb8();
         let img_b = pb
             .render_with_config(&cfg_b)
             .and_then(|b| b.as_image())
-            .map_err(|e| format!("Render error on page {} of B: {e}", i + 1))?
+            .map_err(|e| PdfError::Pdfium(format!("Render error on page {} of B: {e}", i + 1)))?
             .to_rgb8();
 
         if img_a.dimensions() != img_b.dimensions() {
@@ -1862,19 +2258,19 @@ pub fn compare_pdfs(path_a: &str, path_b: &str) -> Result<CompareResult, String>
     })
 }
 
-pub fn images_to_pdf(image_paths: &[String], output_path: &str) -> Result<String, String> {
-    if image_paths.is_empty() {
-        return Err("At least one image path is required".to_string());
+fn build_pdf_from_images(images: &[DynamicImage]) -> PdfResult<Document> {
+    if images.is_empty() {
+        return Err(PdfError::InvalidArgument(
+            "At least one image is required".to_string(),
+        ));
     }
 
     let mut doc = Document::with_version("1.5");
     let pages_id = doc.new_object_id();
-    let mut page_ids = Vec::with_capacity(image_paths.len());
+    let mut page_ids = Vec::with_capacity(images.len());
     let margin: f32 = 24.0;
 
-    for img_path in image_paths {
-        let img = image::open(img_path)
-            .map_err(|e| format!("Failed to load image '{img_path}': {e}"))?;
+    for img in images {
         let iw = img.width().max(1) as f32;
         let ih = img.height().max(1) as f32;
 
@@ -1892,7 +2288,7 @@ pub fn images_to_pdf(image_paths: &[String], output_path: &str) -> Result<String
         let draw_x = (pw - draw_w) * 0.5;
         let draw_y = (ph - draw_h) * 0.5;
 
-        let rgb = composite_rgba_on_white(&img);
+        let rgb = composite_rgba_on_white(img);
         let jpeg_bytes = encode_jpeg(&rgb, 92)?;
         let img_id = make_jpeg_xobject(&mut doc, rgb.width(), rgb.height(), jpeg_bytes);
 
@@ -1941,35 +2337,69 @@ pub fn images_to_pdf(image_paths: &[String], output_path: &str) -> Result<String
     let cat_id = doc.add_object(Object::Dictionary(catalog));
     doc.trailer.set(b"Root", Object::Reference(cat_id));
     doc.renumber_objects();
+    Ok(doc)
+}
 
-    save_doc_atomic(&mut doc, output_path)
+pub fn images_to_pdf<P: AsRef<Path>>(
+    image_paths: &[P],
+    output_path: impl AsRef<Path>,
+) -> PdfResult<PathBuf> {
+    if image_paths.is_empty() {
+        return Err(PdfError::InvalidArgument(
+            "At least one image path is required".to_string(),
+        ));
+    }
+    let mut loaded = Vec::with_capacity(image_paths.len());
+    for img_path in image_paths {
+        let p = img_path.as_ref();
+        let img = image::open(p)
+            .map_err(|e| PdfError::Image(format!("Failed to load image '{}': {e}", p.display())))?;
+        loaded.push(img);
+    }
+    let mut doc = build_pdf_from_images(&loaded)?;
+    save_doc_atomic(&mut doc, output_path.as_ref())
+}
+
+/// Convert in-memory encoded image byte slices (PNG/JPEG/WebP/etc.) into a PDF buffer.
+pub fn images_to_pdf_bytes(images: &[&[u8]]) -> PdfResult<Vec<u8>> {
+    if images.is_empty() {
+        return Err(PdfError::InvalidArgument(
+            "At least one image is required".to_string(),
+        ));
+    }
+    let mut loaded = Vec::with_capacity(images.len());
+    for (idx, raw) in images.iter().enumerate() {
+        let img = image::load_from_memory(raw)
+            .map_err(|e| PdfError::Image(format!("Failed to decode image #{idx}: {e}")))?;
+        loaded.push(img);
+    }
+    let mut doc = build_pdf_from_images(&loaded)?;
+    save_doc_to_bytes(&mut doc)
 }
 
 pub fn pdf_to_images(
-    path: &str,
-    output_dir: &str,
-    format: &str,
+    path: impl AsRef<Path>,
+    output_dir: impl AsRef<Path>,
+    format: ImageOutputFormat,
     dpi: u32,
-) -> Result<Vec<String>, String> {
+) -> PdfResult<Vec<PathBuf>> {
+    let path = path.as_ref();
+    let out_dir = output_dir.as_ref();
     let pdfium = bind_pdfium()?;
     let doc = pdfium
         .load_pdf_from_file(path, None)
-        .map_err(|e| format!("Failed to open PDF '{path}': {e}"))?;
+        .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF '{}': {e}", path.display())))?;
 
-    let out_dir = Path::new(output_dir);
-    fs::create_dir_all(out_dir)
-        .map_err(|e| format!("Failed to create output directory '{output_dir}': {e}"))?;
+    fs::create_dir_all(out_dir).map_err(|e| {
+        PdfError::Io(format!("Failed to create output directory '{}': {e}", out_dir.display()))
+    })?;
 
-    let stem = Path::new(path)
+    let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("page");
 
-    let ext = match format.trim().to_lowercase().as_str() {
-        "jpg" | "jpeg" => "jpg",
-        _ => "png",
-    };
-
+    let ext = format.as_ext();
     let count = doc.pages().len();
     let mut outputs = Vec::with_capacity(count as usize);
 
@@ -1977,32 +2407,32 @@ pub fn pdf_to_images(
         let p = doc
             .pages()
             .get(i)
-            .map_err(|e| format!("Failed to access page {}: {e}", i + 1))?;
+            .map_err(|e| PdfError::Pdfium(format!("Failed to access page {}: {e}", i + 1)))?;
         let rgb = render_page_to_rgb(&p, dpi)?;
         let out_path = out_dir.join(format!("{stem}_page_{:03}.{ext}", i + 1));
-        if ext == "jpg" {
+        if format == ImageOutputFormat::Jpeg {
             let bytes = encode_jpeg(&rgb, 90)?;
             fs::write(&out_path, bytes)
-                .map_err(|e| format!("Failed to write JPEG {}: {e}", out_path.display()))?;
+                .map_err(|e| PdfError::Io(format!("Failed to write JPEG {}: {e}", out_path.display())))?;
         } else {
             let mut cursor = Cursor::new(Vec::new());
             rgb.write_to(&mut cursor, ImageFormat::Png)
-                .map_err(|e| format!("Failed to encode PNG: {e}"))?;
+                .map_err(|e| PdfError::Image(format!("Failed to encode PNG: {e}")))?;
             fs::write(&out_path, cursor.into_inner())
-                .map_err(|e| format!("Failed to write PNG {}: {e}", out_path.display()))?;
+                .map_err(|e| PdfError::Io(format!("Failed to write PNG {}: {e}", out_path.display())))?;
         }
-        outputs.push(out_path.to_string_lossy().to_string());
+        outputs.push(out_path);
     }
 
     Ok(outputs)
 }
 
 pub fn build_searchable_pdf_from_page_texts(
-    pdf_path: &str,
-    output_path: &str,
+    pdf_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
     page_texts: &[String],
-) -> Result<String, String> {
-    let mut doc = load_doc(pdf_path)?;
+) -> PdfResult<PathBuf> {
+    let mut doc = load_doc(pdf_path.as_ref())?;
     let pages: Vec<(u32, ObjectId)> = doc.get_pages().into_iter().collect();
 
     for (idx, (_pnum, page_id)) in pages.into_iter().enumerate() {
@@ -2059,12 +2489,12 @@ pub fn build_searchable_pdf_from_page_texts(
 
         let content_bytes = Content { operations: ops }
             .encode()
-            .map_err(|e| format!("Failed to encode OCR text layer: {e}"))?;
+            .map_err(|e| PdfError::PdfParse(format!("Failed to encode OCR text layer: {e}")))?;
         append_isolated_overlay(&mut doc, page_id, content_bytes)?;
     }
 
     doc.compress();
-    save_doc_atomic(&mut doc, output_path)
+    save_doc_atomic(&mut doc, output_path.as_ref())
 }
 
 // ---------------------------------------------------------------------------
@@ -2172,43 +2602,22 @@ mod tests {
         create_sample_pdf(&b, &["Beta Page 1"]);
 
         let merged = d.join("merged.pdf");
-        merge_pdfs(
-            &[a.to_string_lossy().into(), b.to_string_lossy().into()],
-            &merged.to_string_lossy(),
-        )
-        .unwrap();
-        assert_eq!(pdf_info(&merged.to_string_lossy()).unwrap().page_count, 3);
+        merge_pdfs(&[&a, &b], &merged).unwrap();
+        assert_eq!(pdf_info(&merged).unwrap().page_count, 3);
 
         let split_all_dir = d.join("split_all");
-        let all_files = split_pdf(
-            &merged.to_string_lossy(),
-            &split_all_dir.to_string_lossy(),
-            "all",
-            None,
-        )
-        .unwrap();
+        let all_files = split_pdf(&merged, &split_all_dir, SplitMode::All).unwrap();
         assert_eq!(all_files.len(), 3);
 
         let split_range_dir = d.join("split_range");
-        let range_files = split_pdf(
-            &merged.to_string_lossy(),
-            &split_range_dir.to_string_lossy(),
-            "ranges",
-            Some("1-2, 3"),
-        )
-        .unwrap();
+        let range_files =
+            split_pdf(&merged, &split_range_dir, SplitMode::Ranges("1-2, 3")).unwrap();
         assert_eq!(range_files.len(), 2);
         assert_eq!(pdf_info(&range_files[0]).unwrap().page_count, 2);
         assert_eq!(pdf_info(&range_files[1]).unwrap().page_count, 1);
 
         let rotated = d.join("rotated.pdf");
-        rotate_pdf(
-            &merged.to_string_lossy(),
-            &rotated.to_string_lossy(),
-            90,
-            Some("2"),
-        )
-        .unwrap();
+        rotate_pdf(&merged, &rotated, 90, Some("2")).unwrap();
         let rdoc = Document::load(&rotated).unwrap();
         let rpages = rdoc.get_pages();
         assert_eq!(get_inherited_int(&rdoc, rpages[&1], b"Rotate"), 0);
@@ -2217,34 +2626,78 @@ mod tests {
         // Organize: reorder, duplicate page 1, delete page 2, rotate output slot 1
         let organized = d.join("organized.pdf");
         let mut rots = HashMap::new();
-        rots.insert("1".to_string(), 180);
-        organize_pdf(
-            &merged.to_string_lossy(),
-            &organized.to_string_lossy(),
-            &[3, 1, 1],
-            Some(&rots),
-        )
-        .unwrap();
-        assert_eq!(pdf_info(&organized.to_string_lossy()).unwrap().page_count, 3);
+        rots.insert(1usize, 180);
+        organize_pdf(&merged, &organized, &[3, 1, 1], Some(&rots)).unwrap();
+        assert_eq!(pdf_info(&organized).unwrap().page_count, 3);
         let odoc = Document::load(&organized).unwrap();
         assert_eq!(get_inherited_int(&odoc, odoc.get_pages()[&1], b"Rotate"), 180);
 
         let cropped = d.join("cropped.pdf");
-        crop_pdf(
-            &merged.to_string_lossy(),
-            &cropped.to_string_lossy(),
-            10.0,
-            5.0,
-            10.0,
-            5.0,
-            "pct",
-        )
-        .unwrap();
+        crop_pdf(&merged, &cropped, 10.0, 5.0, 10.0, 5.0, CropUnit::Percent).unwrap();
         let cdoc = Document::load(&cropped).unwrap();
         let cb = get_inherited_box(&cdoc, cdoc.get_pages()[&1], b"CropBox").unwrap();
         assert!(cb[0] > 50.0 && cb[2] < 550.0);
 
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_byte_apis_and_enum_parsing() {
+        let d = temp_dir();
+        let a = d.join("a.pdf");
+        let b = d.join("b.pdf");
+        create_sample_pdf(&a, &["Page 1", "Page 2"]);
+        create_sample_pdf(&b, &["Page 3"]);
+        let a_bytes = fs::read(&a).unwrap();
+        let b_bytes = fs::read(&b).unwrap();
+
+        let merged = merge_pdfs_bytes(&[&a_bytes, &b_bytes]).unwrap();
+        assert_eq!(pdf_info_bytes(&merged).unwrap().page_count, 3);
+
+        let parts = split_pdf_bytes(&merged, SplitMode::Ranges("1-2, 3")).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(pdf_info_bytes(&parts[0]).unwrap().page_count, 2);
+        assert_eq!(pdf_info_bytes(&parts[1]).unwrap().page_count, 1);
+
+        let rotated = rotate_pdf_bytes(&parts[1], 90, None).unwrap();
+        let rdoc = load_doc_mem(&rotated).unwrap();
+        assert_eq!(get_inherited_int(&rdoc, rdoc.get_pages()[&1], b"Rotate"), 90);
+
+        let compressed = compress_pdf_bytes(&merged, 60, 150).unwrap();
+        assert_eq!(pdf_info_bytes(&compressed).unwrap().page_count, 3);
+
+        let mut img_buf = Cursor::new(Vec::new());
+        RgbImage::from_pixel(64, 48, Rgb([20, 120, 220]))
+            .write_to(&mut img_buf, ImageFormat::Png)
+            .unwrap();
+        let img_pdf = images_to_pdf_bytes(&[img_buf.get_ref().as_slice()]).unwrap();
+        assert_eq!(pdf_info_bytes(&img_pdf).unwrap().page_count, 1);
+
+        assert!("bad".parse::<CropUnit>().is_err());
+        assert!("invalid".parse::<PageNumberPosition>().is_err());
+        assert!("bmp".parse::<ImageOutputFormat>().is_err());
+        assert_eq!("pct".parse::<CropUnit>().unwrap(), CropUnit::Percent);
+        assert_eq!(
+            "bottom-right".parse::<PageNumberPosition>().unwrap(),
+            PageNumberPosition::BottomRight
+        );
+        assert_eq!("jpeg".parse::<ImageOutputFormat>().unwrap(), ImageOutputFormat::Jpeg);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_compress_ignores_negative_image_dimensions() {
+        let mut doc = Document::with_version("1.5");
+        let mut dict = Dictionary::new();
+        dict.set(b"Type", Object::Name(b"XObject".to_vec()));
+        dict.set(b"Subtype", Object::Name(b"Image".to_vec()));
+        dict.set(b"Width", Object::Integer(-100));
+        dict.set(b"Height", Object::Integer(-200));
+        dict.set(b"BitsPerComponent", Object::Integer(8));
+        dict.set(b"ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+        doc.add_object(Stream::new(dict, vec![0u8; 16]));
+        compress_doc_images(&mut doc, 50, 100);
     }
 
     #[test]
@@ -2254,16 +2707,8 @@ mod tests {
         create_sample_pdf(&src, &["Hola Mundo", "Segunda Página"]);
 
         let wm = d.join("wm.pdf");
-        add_watermark(
-            &src.to_string_lossy(),
-            &wm.to_string_lossy(),
-            "CONFIDENCIAL",
-            45.0,
-            0.35,
-            42.0,
-        )
-        .unwrap();
-        assert_eq!(pdf_info(&wm.to_string_lossy()).unwrap().page_count, 2);
+        add_watermark(&src, &wm, "CONFIDENCIAL", 45.0, 0.35, 42.0).unwrap();
+        assert_eq!(pdf_info(&wm).unwrap().page_count, 2);
 
         // Signature PNG with alpha
         let sig_png = d.join("sig.png");
@@ -2277,23 +2722,14 @@ mod tests {
         }
         rgba.save(&sig_png).unwrap();
         let signed = d.join("signed.pdf");
-        add_signature(
-            &wm.to_string_lossy(),
-            &signed.to_string_lossy(),
-            &sig_png.to_string_lossy(),
-            1,
-            60.0,
-            80.0,
-            25.0,
-        )
-        .unwrap();
-        assert_eq!(pdf_info(&signed.to_string_lossy()).unwrap().page_count, 2);
+        add_signature(&wm, &signed, &sig_png, 1, 60.0, 80.0, 25.0).unwrap();
+        assert_eq!(pdf_info(&signed).unwrap().page_count, 2);
 
         let numbered = d.join("numbered.pdf");
         add_page_numbers(
-            &signed.to_string_lossy(),
-            &numbered.to_string_lossy(),
-            "bottom_center",
+            &signed,
+            &numbered,
+            PageNumberPosition::BottomCenter,
             "Página {n} de {total}",
             1,
         )
@@ -2301,8 +2737,8 @@ mod tests {
 
         let meta_out = d.join("meta.pdf");
         set_metadata(
-            &numbered.to_string_lossy(),
-            &meta_out.to_string_lossy(),
+            &numbered,
+            &meta_out,
             &MetadataInput {
                 title: Some("Mi Título".into()),
                 author: Some("RAlvah".into()),
@@ -2311,25 +2747,25 @@ mod tests {
             },
         )
         .unwrap();
-        let info = pdf_info(&meta_out.to_string_lossy()).unwrap();
+        let info = pdf_info(&meta_out).unwrap();
         assert_eq!(info.title, "Mi Título");
         assert_eq!(info.author, "RAlvah");
         assert_eq!(info.subject, "Pruebas");
         assert_eq!(info.keywords, "rust,pdf");
 
         let flat = d.join("flat.pdf");
-        flatten_pdf(&meta_out.to_string_lossy(), &flat.to_string_lossy()).unwrap();
-        assert_eq!(pdf_info(&flat.to_string_lossy()).unwrap().page_count, 2);
+        flatten_pdf(&meta_out, &flat).unwrap();
+        assert_eq!(pdf_info(&flat).unwrap().page_count, 2);
 
         let repaired = d.join("repaired.pdf");
-        repair_pdf(&flat.to_string_lossy(), &repaired.to_string_lossy()).unwrap();
-        assert_eq!(pdf_info(&repaired.to_string_lossy()).unwrap().page_count, 2);
+        repair_pdf(&flat, &repaired).unwrap();
+        assert_eq!(pdf_info(&repaired).unwrap().page_count, 2);
 
         // Searchable OCR overlay helper
         let ocr_out = d.join("ocr.pdf");
         build_searchable_pdf_from_page_texts(
-            &src.to_string_lossy(),
-            &ocr_out.to_string_lossy(),
+            &src,
+            &ocr_out,
             &["Texto invisible OCR".into(), "Página dos OCR".into()],
         )
         .unwrap();
@@ -2348,24 +2784,13 @@ mod tests {
         create_sample_pdf(&src, &["Secret Document"]);
 
         let locked = d.join("locked.pdf");
-        protect_pdf(
-            &src.to_string_lossy(),
-            &locked.to_string_lossy(),
-            "user123",
-            Some("owner456"),
-        )
-        .unwrap();
+        protect_pdf(&src, &locked, "user123", Some("owner456")).unwrap();
         let locked_doc = Document::load_with_password(&locked, "user123").unwrap();
         assert_eq!(locked_doc.get_pages().len(), 1);
 
         let unlocked = d.join("unlocked.pdf");
-        unlock_pdf(
-            &locked.to_string_lossy(),
-            &unlocked.to_string_lossy(),
-            "user123",
-        )
-        .unwrap();
-        let uinfo = pdf_info(&unlocked.to_string_lossy()).unwrap();
+        unlock_pdf(&locked, &unlocked, "user123").unwrap();
+        let uinfo = pdf_info(&unlocked).unwrap();
         assert!(!uinfo.encrypted);
         assert_eq!(uinfo.page_count, 1);
 
@@ -2389,28 +2814,16 @@ mod tests {
         img.save(&img_path).unwrap();
 
         let img_pdf = d.join("from_img.pdf");
-        images_to_pdf(&[img_path.to_string_lossy().into()], &img_pdf.to_string_lossy()).unwrap();
-        assert_eq!(pdf_info(&img_pdf.to_string_lossy()).unwrap().page_count, 1);
+        images_to_pdf(&[&img_path], &img_pdf).unwrap();
+        assert_eq!(pdf_info(&img_pdf).unwrap().page_count, 1);
 
         let imgs_dir = d.join("rendered");
-        let rendered = pdf_to_images(
-            &img_pdf.to_string_lossy(),
-            &imgs_dir.to_string_lossy(),
-            "png",
-            96,
-        )
-        .unwrap();
+        let rendered = pdf_to_images(&img_pdf, &imgs_dir, ImageOutputFormat::Png, 96).unwrap();
         assert_eq!(rendered.len(), 1);
-        assert!(Path::new(&rendered[0]).is_file());
+        assert!(rendered[0].is_file());
 
         let compressed = d.join("compressed.pdf");
-        let cres = compress_pdf(
-            &img_pdf.to_string_lossy(),
-            &compressed.to_string_lossy(),
-            50,
-            100,
-        )
-        .unwrap();
+        let cres = compress_pdf(&img_pdf, &compressed, 50, 100).unwrap();
         assert!(cres.compressed_bytes > 0);
         assert!(cres.compressed_bytes <= cres.original_bytes);
 
@@ -2419,9 +2832,9 @@ mod tests {
         let b = d.join("cmp_b.pdf");
         create_sample_pdf(&a, &["Same text", "Original line"]);
         create_sample_pdf(&b, &["Same text", "Modified line"]);
-        let same_res = compare_pdfs(&a.to_string_lossy(), &a.to_string_lossy()).unwrap();
+        let same_res = compare_pdfs(&a, &a).unwrap();
         assert!(same_res.changed_pages.is_empty());
-        let diff_res = compare_pdfs(&a.to_string_lossy(), &b.to_string_lossy()).unwrap();
+        let diff_res = compare_pdfs(&a, &b).unwrap();
         assert_eq!(diff_res.changed_pages, vec![2]);
 
         // Redact must permanently erase target text from extractable content!
@@ -2431,13 +2844,7 @@ mod tests {
             &["Public header\nTOPSECRETTOKEN\nPublic footer", "Untouched page two"],
         );
         let rout = d.join("redacted.pdf");
-        let rres = redact_pdf(
-            &rsrc.to_string_lossy(),
-            &rout.to_string_lossy(),
-            "TOPSECRETTOKEN",
-            None,
-        )
-        .unwrap();
+        let rres = redact_pdf(&rsrc, &rout, "TOPSECRETTOKEN", None).unwrap();
         assert!(rres.redactions >= 1);
 
         let pdfium = bind_pdfium().unwrap();
