@@ -15,7 +15,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -58,111 +57,6 @@ pub struct SlideData {
 }
 
 // ---------------------------------------------------------------------------
-// LibreOffice discovery & headless execution
-// ---------------------------------------------------------------------------
-
-use std::sync::{Mutex, OnceLock};
-
-static CUSTOM_LIBREOFFICE_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
-
-/// Override the path to the optional LibreOffice `soffice` executable.
-pub fn set_libreoffice_path<P: AsRef<Path>>(path: P) {
-    let slot = CUSTOM_LIBREOFFICE_PATH.get_or_init(|| Mutex::new(None));
-    if let Ok(mut g) = slot.lock() {
-        *g = Some(path.as_ref().to_path_buf());
-    }
-}
-
-pub fn find_libreoffice() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(slot) = CUSTOM_LIBREOFFICE_PATH.get() {
-        if let Ok(g) = slot.lock() {
-            if let Some(ref custom) = *g {
-                candidates.push(custom.clone());
-            }
-        }
-    }
-    if let Ok(env_path) = std::env::var("RALVAH_LIBREOFFICE_PATH") {
-        let trimmed = env_path.trim();
-        if !trimmed.is_empty() {
-            candidates.push(PathBuf::from(trimmed));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(r"LibreOfficePortable\App\libreoffice\program\soffice.exe"));
-            candidates.push(
-                dir.join(r"resources\LibreOfficePortable\App\libreoffice\program\soffice.exe"),
-            );
-        }
-    }
-    candidates.push(PathBuf::from(
-        r"C:\Program Files\LibreOffice\program\soffice.exe",
-    ));
-    candidates.push(PathBuf::from(
-        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-    ));
-    candidates.push(PathBuf::from(
-        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
-    ));
-    candidates.push(PathBuf::from("/usr/bin/soffice"));
-    candidates.push(PathBuf::from("/usr/local/bin/soffice"));
-
-    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-        return Some(found);
-    }
-
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            for bin in ["soffice.exe", "soffice"] {
-                let p = dir.join(bin);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn run_libreoffice(args: &[String]) -> Result<(), String> {
-    let soffice = find_libreoffice()
-        .ok_or_else(|| "LibreOffice was not found on this system".to_string())?;
-    let profile_dir = std::env::temp_dir().join(format!("ralvah_lo_{}", Uuid::new_v4()));
-    fs::create_dir_all(&profile_dir)
-        .map_err(|e| format!("Failed to create LibreOffice temp profile: {e}"))?;
-    let profile_url = format!(
-        "file:///{}",
-        profile_dir.to_string_lossy().replace('\\', "/").trim_start_matches('/')
-    );
-
-    let output = Command::new(&soffice)
-        .arg(format!("-env:UserInstallation={profile_url}"))
-        .arg("--headless")
-        .arg("--nologo")
-        .arg("--nodefault")
-        .arg("--nolockcheck")
-        .arg("--nofirststartwizard")
-        .args(args)
-        .output()
-        .map_err(|e| format!("Failed to execute LibreOffice ({}): {e}", soffice.display()))?;
-
-    let _ = fs::remove_dir_all(&profile_dir);
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(format!(
-            "LibreOffice conversion failed (exit {}): {} {}",
-            output.status,
-            stderr.trim(),
-            stdout.trim()
-        ));
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // Atomic file helpers & XML/HTML utilities
 // ---------------------------------------------------------------------------
 
@@ -177,7 +71,7 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_bytes_atomic(path: &str, bytes: &[u8]) -> Result<String, String> {
+pub(crate) fn write_bytes_atomic(path: &str, bytes: &[u8]) -> Result<String, String> {
     let target = Path::new(path);
     ensure_parent_dir(target)?;
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
@@ -197,7 +91,7 @@ fn write_bytes_atomic(path: &str, bytes: &[u8]) -> Result<String, String> {
     Ok(path.to_string())
 }
 
-fn file_ext_lower(path: &str) -> String {
+pub(crate) fn file_ext_lower(path: &str) -> String {
     Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
@@ -240,7 +134,7 @@ fn strip_html_tags(html: &str) -> String {
     multi_nl.replace_all(unescaped.trim(), "\n\n").to_string()
 }
 
-fn plain_text_to_html(text: &str) -> String {
+pub(crate) fn plain_text_to_html(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n");
     let mut sections = Vec::new();
     for page_chunk in normalized.split('\x0C') {
@@ -270,7 +164,7 @@ fn plain_text_to_html(text: &str) -> String {
     }
 }
 
-fn markdown_to_html(md: &str) -> String {
+pub(crate) fn markdown_to_html(md: &str) -> String {
     let bold_re = Regex::new(r"\*\*([^*]+)\*\*").unwrap();
     let italic_re = Regex::new(r"\*([^*]+)\*").unwrap();
     let inline = |s: &str| -> String {
@@ -375,14 +269,14 @@ fn html_to_markdown(html: &str) -> String {
     multi_nl.replace_all(plain.trim(), "\n\n").to_string()
 }
 
-fn local_name(raw: &[u8]) -> &[u8] {
+pub(crate) fn local_name(raw: &[u8]) -> &[u8] {
     match raw.iter().rposition(|&b| b == b':') {
         Some(pos) => &raw[pos + 1..],
         None => raw,
     }
 }
 
-fn attr_value_by_local(e: &quick_xml::events::BytesStart<'_>, target: &[u8]) -> Option<String> {
+pub(crate) fn attr_value_by_local(e: &quick_xml::events::BytesStart<'_>, target: &[u8]) -> Option<String> {
     for a in e.attributes().flatten() {
         if local_name(a.key.as_ref()) == target {
             if let Ok(v) = a.unescape_value() {
@@ -729,21 +623,21 @@ fn format_pt_num_clean(v: f32) -> String {
 }
 
 #[derive(Default, Clone, Debug)]
-struct DocxRun {
-    text: String,
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    strike: bool,
-    sup: bool,
-    sub: bool,
-    color: Option<String>,        // uppercase RRGGBB
-    bg_color: Option<String>,     // uppercase RRGGBB
-    font_size_pt: Option<f32>,    // points
-    font_family: Option<String>,
-    image_data_url: Option<String>,
-    image_w_pt: Option<f32>,
-    image_h_pt: Option<f32>,
+pub(crate) struct DocxRun {
+    pub(crate) text: String,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) underline: bool,
+    pub(crate) strike: bool,
+    pub(crate) sup: bool,
+    pub(crate) sub: bool,
+    pub(crate) color: Option<String>,        // uppercase RRGGBB
+    pub(crate) bg_color: Option<String>,     // uppercase RRGGBB
+    pub(crate) font_size_pt: Option<f32>,    // points
+    pub(crate) font_family: Option<String>,
+    pub(crate) image_data_url: Option<String>,
+    pub(crate) image_w_pt: Option<f32>,
+    pub(crate) image_h_pt: Option<f32>,
 }
 
 #[derive(Default, Clone)]
@@ -1049,7 +943,7 @@ fn parse_numbering_ordered_map(numbering_xml: &str) -> HashMap<String, bool> {
     out
 }
 
-fn parse_docx_bytes(path: &str) -> Result<(String, String, Option<PageLayoutMeta>), String> {
+pub(crate) fn parse_docx_bytes(path: &str) -> Result<(String, String, Option<PageLayoutMeta>), String> {
     let file = fs::File::open(path).map_err(|e| format!("Failed to open DOCX '{path}': {e}"))?;
     let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid DOCX archive '{path}': {e}"))?;
 
@@ -2037,25 +1931,25 @@ struct StyleFrame {
 }
 
 #[derive(Default, Clone)]
-struct DocxCell {
-    runs: Vec<DocxRun>,
-    inner_html: Option<String>,
-    bg_color: Option<String>,
-    colspan: usize,
-    rowspan: usize,
-    align: Option<String>,
-    is_header: bool,
+pub(crate) struct DocxCell {
+    pub(crate) runs: Vec<DocxRun>,
+    pub(crate) inner_html: Option<String>,
+    pub(crate) bg_color: Option<String>,
+    pub(crate) colspan: usize,
+    pub(crate) rowspan: usize,
+    pub(crate) align: Option<String>,
+    pub(crate) is_header: bool,
 }
 
 #[derive(Default, Clone)]
-struct DocxTableData {
-    rows: Vec<Vec<DocxCell>>,
-    col_widths_pct: Vec<f32>,
-    border_style: String, // "none" | "horizontal" | "grid"
-    border_color: String, // uppercase RRGGBB
+pub(crate) struct DocxTableData {
+    pub(crate) rows: Vec<Vec<DocxCell>>,
+    pub(crate) col_widths_pct: Vec<f32>,
+    pub(crate) border_style: String, // "none" | "horizontal" | "grid"
+    pub(crate) border_color: String, // uppercase RRGGBB
 }
 
-enum DocxBlock {
+pub(crate) enum DocxBlock {
     Paragraph {
         style: Option<&'static str>,
         ordered: Option<bool>,
@@ -2087,7 +1981,7 @@ struct EmbeddedImage {
     bytes: Vec<u8>,
 }
 
-fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
+pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
     let mut blocks: Vec<DocxBlock> = Vec::new();
     let mut cur_runs: Vec<DocxRun> = Vec::new();
     let mut cur_style: Option<&'static str> = None;
@@ -3626,7 +3520,7 @@ fn cell_to_string(cell: &Data) -> String {
     }
 }
 
-fn load_spreadsheet_calamine(path: &str, format: &str) -> Result<EditableDocument, String> {
+pub(crate) fn load_spreadsheet_calamine(path: &str, format: &str) -> Result<EditableDocument, String> {
     let mut wb = open_workbook_auto(path)
         .map_err(|e| format!("Failed to open spreadsheet '{path}': {e}"))?;
     let names = wb.sheet_names().to_vec();
@@ -3700,6 +3594,973 @@ fn sanitize_sheet_name(name: &str, fallback_idx: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Native Rust ODT, ODP & RTF readers and ODT writer
+// ---------------------------------------------------------------------------
+
+fn parse_odf_len_pt(raw: &str) -> Option<f32> {
+    let s = raw.trim().to_lowercase();
+    if let Some(v) = s.strip_suffix("pt") {
+        v.trim().parse::<f32>().ok()
+    } else if let Some(v) = s.strip_suffix("cm") {
+        v.trim().parse::<f32>().ok().map(|n| n * 28.346_457)
+    } else if let Some(v) = s.strip_suffix("mm") {
+        v.trim().parse::<f32>().ok().map(|n| n * 2.834_645_7)
+    } else if let Some(v) = s.strip_suffix("in") {
+        v.trim().parse::<f32>().ok().map(|n| n * 72.0)
+    } else {
+        s.parse::<f32>().ok()
+    }
+}
+
+#[derive(Default, Clone)]
+struct OdtStyleDef {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    color: Option<String>,
+    bg_color: Option<String>,
+    font_size_pt: Option<f32>,
+    align: Option<String>,
+    break_before: bool,
+    break_after: bool,
+}
+
+fn parse_odt_styles(xml: &str, out: &mut HashMap<String, OdtStyleDef>) {
+    let mut reader = XmlReader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut cur_name: Option<String> = None;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) if local_name(e.name().as_ref()) == b"style" => {
+                cur_name = attr_value_by_local(&e, b"name");
+                if let Some(ref n) = cur_name {
+                    out.entry(n.clone()).or_default();
+                }
+            }
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let ln = local_name(qname.as_ref());
+                if let Some(ref n) = cur_name {
+                    let st = out.entry(n.clone()).or_default();
+                    if ln == b"text-properties" {
+                        if let Some(w) = attr_value_by_local(&e, b"font-weight") {
+                            st.bold = w.eq_ignore_ascii_case("bold") || w == "700";
+                        }
+                        if let Some(s) = attr_value_by_local(&e, b"font-style") {
+                            st.italic = s.eq_ignore_ascii_case("italic");
+                        }
+                        if let Some(u) = attr_value_by_local(&e, b"text-underline-style") {
+                            st.underline = u != "none";
+                        }
+                        if let Some(l) = attr_value_by_local(&e, b"text-line-through-style") {
+                            st.strike = l != "none";
+                        }
+                        if let Some(c) = attr_value_by_local(&e, b"color") {
+                            st.color = Some(c.trim_start_matches('#').to_uppercase());
+                        }
+                        if let Some(bg) = attr_value_by_local(&e, b"background-color") {
+                            if !bg.eq_ignore_ascii_case("transparent") {
+                                st.bg_color = Some(bg.trim_start_matches('#').to_uppercase());
+                            }
+                        }
+                        if let Some(fsz) = attr_value_by_local(&e, b"font-size") {
+                            if let Some(pt) = parse_odf_len_pt(&fsz) {
+                                st.font_size_pt = Some(pt);
+                            }
+                        }
+                    } else if ln == b"paragraph-properties" {
+                        if let Some(a) = attr_value_by_local(&e, b"text-align") {
+                            st.align = match a.as_str() {
+                                "center" => Some("center".to_string()),
+                                "end" | "right" => Some("right".to_string()),
+                                "justify" => Some("justify".to_string()),
+                                _ => Some("left".to_string()),
+                            };
+                        }
+                        if let Some(bb) = attr_value_by_local(&e, b"break-before") {
+                            if bb == "page" {
+                                st.break_before = true;
+                            }
+                        }
+                        if let Some(ba) = attr_value_by_local(&e, b"break-after") {
+                            if ba == "page" {
+                                st.break_after = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) if local_name(e.name().as_ref()) == b"style" => {
+                cur_name = None;
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+fn parse_odt_page_meta(styles_xml: &str) -> Option<PageLayoutMeta> {
+    let mut reader = XmlReader::from_str(styles_xml);
+    let mut buf = Vec::new();
+    let mut meta = PageLayoutMeta::default();
+    let mut found = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if local_name(e.name().as_ref()) == b"page-layout-properties" => {
+                if let Some(w) = attr_value_by_local(&e, b"page-width").and_then(|v| parse_odf_len_pt(&v)) {
+                    meta.width_pt = w;
+                    found = true;
+                }
+                if let Some(h) = attr_value_by_local(&e, b"page-height").and_then(|v| parse_odf_len_pt(&v)) {
+                    meta.height_pt = h;
+                    found = true;
+                }
+                if let Some(m) = attr_value_by_local(&e, b"margin-top").and_then(|v| parse_odf_len_pt(&v)) {
+                    meta.margin_top_pt = m;
+                }
+                if let Some(m) = attr_value_by_local(&e, b"margin-bottom").and_then(|v| parse_odf_len_pt(&v)) {
+                    meta.margin_bottom_pt = m;
+                }
+                if let Some(m) = attr_value_by_local(&e, b"margin-left").and_then(|v| parse_odf_len_pt(&v)) {
+                    meta.margin_left_pt = m;
+                }
+                if let Some(m) = attr_value_by_local(&e, b"margin-right").and_then(|v| parse_odf_len_pt(&v)) {
+                    meta.margin_right_pt = m;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    if found { Some(meta) } else { None }
+}
+
+pub(crate) fn parse_odt_bytes(path: &str) -> Result<(String, String, Option<PageLayoutMeta>), String> {
+    let file = fs::File::open(path).map_err(|e| format!("Failed to open ODT '{path}': {e}"))?;
+    let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid ODT archive '{path}': {e}"))?;
+
+    let mut styles: HashMap<String, OdtStyleDef> = HashMap::new();
+    let mut page_meta = None;
+    if let Ok(mut entry) = zip.by_name("styles.xml") {
+        let mut sxml = String::new();
+        let _ = entry.read_to_string(&mut sxml);
+        parse_odt_styles(&sxml, &mut styles);
+        page_meta = parse_odt_page_meta(&sxml);
+    }
+
+    let mut content_xml = String::new();
+    zip.by_name("content.xml")
+        .map_err(|e| format!("Missing content.xml in ODT '{path}': {e}"))?
+        .read_to_string(&mut content_xml)
+        .map_err(|e| format!("Failed reading ODT content.xml: {e}"))?;
+    parse_odt_styles(&content_xml, &mut styles);
+
+    let mut reader = XmlReader::from_str(&content_xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut html = String::new();
+    let mut plain = String::new();
+
+    let mut in_body = false;
+    let mut in_table = false;
+    let mut in_row = false;
+    let mut in_cell = false;
+    let mut in_list = false;
+    let mut cur_tag = "p";
+    let mut cur_para_html = String::new();
+    let mut cur_para_plain = String::new();
+    let mut cur_para_style: Option<OdtStyleDef> = None;
+    let mut cur_span_stack: Vec<OdtStyleDef> = Vec::new();
+    let mut in_block_text = false;
+    let mut img_w_pt: Option<f32> = None;
+    let mut img_h_pt: Option<f32> = None;
+
+    let wrap_span = |text: &str, st: &OdtStyleDef| -> String {
+        let mut out = escape_html(text);
+        let mut css = Vec::new();
+        if let Some(ref c) = st.color {
+            css.push(format!("color:#{c}"));
+        }
+        if let Some(ref bg) = st.bg_color {
+            css.push(format!("background-color:#{bg}"));
+        }
+        if let Some(sz) = st.font_size_pt {
+            css.push(format!("font-size:{sz:.1}pt"));
+        }
+        if st.bold {
+            out = format!("<strong>{out}</strong>");
+        }
+        if st.italic {
+            out = format!("<em>{out}</em>");
+        }
+        if st.underline {
+            out = format!("<u>{out}</u>");
+        }
+        if st.strike {
+            out = format!("<s>{out}</s>");
+        }
+        if !css.is_empty() {
+            out = format!(r#"<span style="{}">{out}</span>"#, css.join(";"));
+        }
+        out
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let ln = local_name(qname.as_ref());
+                if ln == b"text" && !in_body {
+                    in_body = true;
+                } else if in_body {
+                    match ln {
+                        b"table" => {
+                            in_table = true;
+                            html.push_str(r#"<table data-border-style="grid">"#);
+                        }
+                        b"table-row" if in_table => {
+                            in_row = true;
+                            html.push_str("<tr>");
+                        }
+                        b"table-cell" if in_row => {
+                            in_cell = true;
+                            let cs = attr_value_by_local(&e, b"number-columns-spanned")
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(1);
+                            if cs > 1 {
+                                html.push_str(&format!(r#"<td colspan="{cs}">"#));
+                            } else {
+                                html.push_str("<td>");
+                            }
+                        }
+                        b"list" => {
+                            in_list = true;
+                            html.push_str("<ul>\n");
+                        }
+                        b"list-item" if in_list => {
+                            html.push_str("<li>");
+                        }
+                        b"h" | b"p" => {
+                            in_block_text = true;
+                            cur_para_html.clear();
+                            cur_para_plain.clear();
+                            let sn = attr_value_by_local(&e, b"style-name");
+                            cur_para_style = sn.as_ref().and_then(|n| styles.get(n)).cloned();
+                            if cur_para_style.as_ref().map(|s| s.break_before).unwrap_or(false) && !in_cell {
+                                html.push_str("<hr data-page-break=\"true\" />\n");
+                            }
+                            cur_tag = if ln == b"h" {
+                                match attr_value_by_local(&e, b"outline-level").as_deref() {
+                                    Some("1") => "h1",
+                                    Some("2") => "h2",
+                                    Some("3") => "h3",
+                                    _ => "h2",
+                                }
+                            } else {
+                                "p"
+                            };
+                        }
+                        b"span" if in_block_text => {
+                            let st = attr_value_by_local(&e, b"style-name")
+                                .and_then(|n| styles.get(&n))
+                                .cloned()
+                                .unwrap_or_default();
+                            cur_span_stack.push(st);
+                        }
+                        b"frame" => {
+                            img_w_pt = attr_value_by_local(&e, b"width").and_then(|v| parse_odf_len_pt(&v));
+                            img_h_pt = attr_value_by_local(&e, b"height").and_then(|v| parse_odf_len_pt(&v));
+                        }
+                        b"image" => {
+                            if let Some(href) = attr_value_by_local(&e, b"href") {
+                                if let Ok(mut entry) = zip.by_name(&href) {
+                                    let mut bytes = Vec::new();
+                                    if entry.read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
+                                        let mime = if href.to_lowercase().ends_with(".jpg") || href.to_lowercase().ends_with(".jpeg") {
+                                            "image/jpeg"
+                                        } else {
+                                            "image/png"
+                                        };
+                                        let data_url = format!("data:{mime};base64,{}", BASE64.encode(&bytes));
+                                        let mut style_parts = Vec::new();
+                                        if let Some(w) = img_w_pt {
+                                            style_parts.push(format!("width:{w:.1}pt"));
+                                        }
+                                        if let Some(h) = img_h_pt {
+                                            style_parts.push(format!("height:{h:.1}pt"));
+                                        }
+                                        let img_html = if style_parts.is_empty() {
+                                            format!(r#"<img src="{data_url}" />"#)
+                                        } else {
+                                            format!(r#"<img src="{data_url}" style="{}" />"#, style_parts.join(";"))
+                                        };
+                                        cur_para_html.push_str(&img_html);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) if in_body => match local_name(e.name().as_ref()) {
+                b"line-break" if in_block_text => {
+                    cur_para_html.push_str("<br/>");
+                    cur_para_plain.push('\n');
+                }
+                b"s" if in_block_text => {
+                    let c = attr_value_by_local(&e, b"c").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+                    let spaces = " ".repeat(c.min(16));
+                    cur_para_html.push_str(&spaces);
+                    cur_para_plain.push_str(&spaces);
+                }
+                b"tab" if in_block_text => {
+                    cur_para_html.push(' ');
+                    cur_para_plain.push('\t');
+                }
+                b"image" => {
+                    if let Some(href) = attr_value_by_local(&e, b"href") {
+                        if let Ok(mut entry) = zip.by_name(&href) {
+                            let mut bytes = Vec::new();
+                            if entry.read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
+                                let mime = if href.to_lowercase().ends_with(".jpg") || href.to_lowercase().ends_with(".jpeg") {
+                                    "image/jpeg"
+                                } else {
+                                    "image/png"
+                                };
+                                let data_url = format!("data:{mime};base64,{}", BASE64.encode(&bytes));
+                                cur_para_html.push_str(&format!(r#"<img src="{data_url}" />"#));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Text(e)) if in_block_text => {
+                if let Ok(t) = e.unescape() {
+                    let s = t.into_owned();
+                    cur_para_plain.push_str(&s);
+                    let active = cur_span_stack.last().or(cur_para_style.as_ref());
+                    if let Some(st) = active {
+                        cur_para_html.push_str(&wrap_span(&s, st));
+                    } else {
+                        cur_para_html.push_str(&escape_html(&s));
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let qname = e.name();
+                let ln = local_name(qname.as_ref());
+                match ln {
+                    b"text" => in_body = false,
+                    b"span" if in_block_text => {
+                        cur_span_stack.pop();
+                    }
+                    b"h" | b"p" if in_block_text => {
+                        let style_attr = cur_para_style
+                            .as_ref()
+                            .and_then(|s| s.align.as_deref())
+                            .map(|a| format!(r#" style="text-align:{a}""#))
+                            .unwrap_or_default();
+                        if !cur_para_html.is_empty() || cur_tag == "p" {
+                            html.push_str(&format!("<{cur_tag}{style_attr}>{cur_para_html}</{cur_tag}>\n"));
+                        }
+                        if !cur_para_plain.trim().is_empty() {
+                            plain.push_str(cur_para_plain.trim());
+                            plain.push('\n');
+                        }
+                        if cur_para_style.as_ref().map(|s| s.break_after).unwrap_or(false) && !in_cell {
+                            html.push_str("<hr data-page-break=\"true\" />\n");
+                        }
+                        in_block_text = false;
+                        cur_para_style = None;
+                        cur_span_stack.clear();
+                    }
+                    b"list-item" if in_list => {
+                        html.push_str("</li>\n");
+                    }
+                    b"list" if in_list => {
+                        in_list = false;
+                        html.push_str("</ul>\n");
+                    }
+                    b"table-cell" if in_cell => {
+                        in_cell = false;
+                        html.push_str("</td>");
+                    }
+                    b"table-row" if in_row => {
+                        in_row = false;
+                        html.push_str("</tr>\n");
+                    }
+                    b"table" if in_table => {
+                        in_table = false;
+                        html.push_str("</table>\n");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Ok((html, plain.trim().to_string(), page_meta))
+}
+
+fn build_odt_bytes(html: &str, page_meta: Option<&PageLayoutMeta>) -> Result<Vec<u8>, String> {
+    let default_meta = PageLayoutMeta::default();
+    let meta = page_meta.unwrap_or(&default_meta);
+    let blocks = parse_html_to_docx_blocks(html);
+
+    let mut auto_styles = String::new();
+    let mut style_idx = 0usize;
+    let mut pictures: Vec<(String, &'static str, Vec<u8>)> = Vec::new();
+    let mut body_xml = String::new();
+
+    let push_runs = |runs: &[DocxRun], out: &mut String, auto_styles: &mut String, style_idx: &mut usize, pictures: &mut Vec<(String, &'static str, Vec<u8>)>| {
+        for run in runs {
+            if let Some(ref url) = run.image_data_url {
+                if let Some(comma) = url.find(',') {
+                    let header = &url[..comma];
+                    if header.contains("base64") {
+                        if let Ok(bytes) = BASE64.decode(url[comma + 1..].trim()) {
+                            let (ext, mime) = if header.contains("jpeg") || header.contains("jpg") {
+                                ("jpg", "image/jpeg")
+                            } else {
+                                ("png", "image/png")
+                            };
+                            let pic_name = format!("Pictures/img_{}.{ext}", pictures.len() + 1);
+                            let w_pt = run.image_w_pt.unwrap_or(180.0);
+                            let h_pt = run.image_h_pt.unwrap_or(120.0);
+                            out.push_str(&format!(
+                                r#"<draw:frame svg:width="{w_pt:.1}pt" svg:height="{h_pt:.1}pt"><draw:image xlink:href="{pic_name}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>"#
+                            ));
+                            pictures.push((pic_name, mime, bytes));
+                        }
+                    }
+                }
+                continue;
+            }
+            if run.text.is_empty() {
+                continue;
+            }
+            let has_style = run.bold || run.italic || run.underline || run.strike || run.color.is_some() || run.bg_color.is_some() || run.font_size_pt.is_some();
+            if has_style {
+                *style_idx += 1;
+                let sname = format!("T{style_idx}");
+                let mut props = Vec::new();
+                if run.bold { props.push(r#"fo:font-weight="bold""#.to_string()); }
+                if run.italic { props.push(r#"fo:font-style="italic""#.to_string()); }
+                if run.underline { props.push(r#"style:text-underline-style="solid""#.to_string()); }
+                if run.strike { props.push(r#"style:text-line-through-style="solid""#.to_string()); }
+                if let Some(ref c) = run.color { props.push(format!(r##"fo:color="#{}""##, c.trim_start_matches('#'))); }
+                if let Some(ref bg) = run.bg_color { props.push(format!(r##"fo:background-color="#{}""##, bg.trim_start_matches('#'))); }
+                if let Some(sz) = run.font_size_pt { props.push(format!(r#"fo:font-size="{sz:.1}pt""#)); }
+                auto_styles.push_str(&format!(
+                    r#"<style:style style:name="{sname}" style:family="text"><style:text-properties {}/></style:style>"#,
+                    props.join(" ")
+                ));
+                out.push_str(&format!(r#"<text:span text:style-name="{sname}">{}</text:span>"#, escape_xml(&run.text)));
+            } else {
+                out.push_str(&escape_xml(&run.text));
+            }
+        }
+    };
+
+    for block in blocks {
+        match block {
+            DocxBlock::PageBreak => {
+                style_idx += 1;
+                let pname = format!("PB{style_idx}");
+                auto_styles.push_str(&format!(
+                    r#"<style:style style:name="{pname}" style:family="paragraph"><style:paragraph-properties fo:break-before="page"/></style:style>"#
+                ));
+                body_xml.push_str(&format!(r#"<text:p text:style-name="{pname}"/>"#));
+            }
+            DocxBlock::Paragraph { style, ordered, align, runs, .. } => {
+                let mut p_inner = String::new();
+                push_runs(&runs, &mut p_inner, &mut auto_styles, &mut style_idx, &mut pictures);
+                let align_style = align.as_deref().map(|a| {
+                    style_idx += 1;
+                    let pname = format!("P{style_idx}");
+                    let odf_a = if a == "right" { "end" } else { a };
+                    auto_styles.push_str(&format!(
+                        r#"<style:style style:name="{pname}" style:family="paragraph"><style:paragraph-properties fo:text-align="{odf_a}"/></style:style>"#
+                    ));
+                    format!(r#" text:style-name="{pname}""#)
+                }).unwrap_or_default();
+
+                if let Some(lvl) = match style {
+                    Some("Heading1") => Some(1),
+                    Some("Heading2") => Some(2),
+                    Some("Heading3") => Some(3),
+                    _ => None,
+                } {
+                    body_xml.push_str(&format!(r#"<text:h text:outline-level="{lvl}"{align_style}>{p_inner}</text:h>"#));
+                } else if ordered.is_some() {
+                    body_xml.push_str(&format!(r#"<text:list><text:list-item><text:p{align_style}>{p_inner}</text:p></text:list-item></text:list>"#));
+                } else {
+                    body_xml.push_str(&format!(r#"<text:p{align_style}>{p_inner}</text:p>"#));
+                }
+            }
+            DocxBlock::Callout { inner_html, .. } => {
+                let inner_blocks = parse_html_to_docx_blocks(&inner_html);
+                for ib in inner_blocks {
+                    if let DocxBlock::Paragraph { runs, .. } = ib {
+                        let mut p_inner = String::new();
+                        push_runs(&runs, &mut p_inner, &mut auto_styles, &mut style_idx, &mut pictures);
+                        body_xml.push_str(&format!("<text:p>{p_inner}</text:p>"));
+                    }
+                }
+            }
+            DocxBlock::Table(tbl) => {
+                body_xml.push_str("<table:table>");
+                let max_cols = tbl.rows.iter().map(|r| r.iter().map(|c| c.colspan.max(1)).sum::<usize>()).max().unwrap_or(1);
+                body_xml.push_str(&format!(r#"<table:table-column table:number-columns-repeated="{max_cols}"/>"#));
+                for row in &tbl.rows {
+                    body_xml.push_str("<table:table-row>");
+                    for cell in row {
+                        let mut c_inner = String::new();
+                        push_runs(&cell.runs, &mut c_inner, &mut auto_styles, &mut style_idx, &mut pictures);
+                        let cs_attr = if cell.colspan > 1 {
+                            format!(r#" table:number-columns-spanned="{}""#, cell.colspan)
+                        } else {
+                            String::new()
+                        };
+                        body_xml.push_str(&format!(r#"<table:table-cell{cs_attr}><text:p>{c_inner}</text:p></table:table-cell>"#));
+                    }
+                    body_xml.push_str("</table:table-row>");
+                }
+                body_xml.push_str("</table:table>");
+            }
+        }
+    }
+
+    let styles_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" office:version="1.2">
+  <office:automatic-styles>
+    <style:page-layout style:name="pm1">
+      <style:page-layout-properties fo:page-width="{:.1}pt" fo:page-height="{:.1}pt" fo:margin-top="{:.1}pt" fo:margin-bottom="{:.1}pt" fo:margin-left="{:.1}pt" fo:margin-right="{:.1}pt"/>
+    </style:page-layout>
+  </office:automatic-styles>
+  <office:master-styles>
+    <style:master-page style:name="Standard" style:page-layout-name="pm1"/>
+  </office:master-styles>
+</office:document-styles>"#,
+        meta.width_pt, meta.height_pt, meta.margin_top_pt, meta.margin_bottom_pt, meta.margin_left_pt, meta.margin_right_pt
+    );
+
+    let content_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" office:version="1.2">
+  <office:automatic-styles>{auto_styles}</office:automatic-styles>
+  <office:body><office:text>{body_xml}</office:text></office:body>
+</office:document-content>"#
+    );
+
+    let mut manifest_entries = String::new();
+    for (name, mime, _) in &pictures {
+        manifest_entries.push_str(&format!(
+            r#"  <manifest:file-entry manifest:media-type="{mime}" manifest:full-path="{name}"/>
+"#
+        ));
+    }
+    let manifest_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">
+  <manifest:file-entry manifest:media-type="application/vnd.oasis.opendocument.text" manifest:full-path="/"/>
+  <manifest:file-entry manifest:media-type="text/xml" manifest:full-path="content.xml"/>
+  <manifest:file-entry manifest:media-type="text/xml" manifest:full-path="styles.xml"/>
+{manifest_entries}</manifest:manifest>"#
+    );
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        // ODF requires mimetype to be stored uncompressed first
+        let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file("mimetype", stored).map_err(|e| format!("ODT zip error: {e}"))?;
+        zip.write_all(b"application/vnd.oasis.opendocument.text").map_err(|e| format!("ODT write error: {e}"))?;
+
+        let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, data) in [
+            ("content.xml", content_xml.as_bytes()),
+            ("styles.xml", styles_xml.as_bytes()),
+            ("META-INF/manifest.xml", manifest_xml.as_bytes()),
+        ] {
+            zip.start_file(name, deflated).map_err(|e| format!("ODT zip error {name}: {e}"))?;
+            zip.write_all(data).map_err(|e| format!("ODT write error {name}: {e}"))?;
+        }
+        for (name, _, bytes) in &pictures {
+            zip.start_file(name, deflated).map_err(|e| format!("ODT zip error {name}: {e}"))?;
+            zip.write_all(bytes).map_err(|e| format!("ODT write error {name}: {e}"))?;
+        }
+        zip.finish().map_err(|e| format!("ODT finalize error: {e}"))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+fn parse_odp_slides(path: &str) -> Result<Vec<SlideData>, String> {
+    let file = fs::File::open(path).map_err(|e| format!("Failed to open ODP '{path}': {e}"))?;
+    let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid ODP archive '{path}': {e}"))?;
+    let mut xml = String::new();
+    zip.by_name("content.xml")
+        .map_err(|e| format!("Missing content.xml in ODP '{path}': {e}"))?
+        .read_to_string(&mut xml)
+        .map_err(|e| format!("Failed reading ODP content.xml: {e}"))?;
+
+    let mut reader = XmlReader::from_str(&xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut slides = Vec::new();
+    let mut in_page = false;
+    let mut in_p = false;
+    let mut cur_p = String::new();
+    let mut cur_lines: Vec<String> = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
+                b"page" => {
+                    in_page = true;
+                    cur_lines.clear();
+                }
+                b"p" if in_page => {
+                    in_p = true;
+                    cur_p.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Text(e)) if in_p => {
+                if let Ok(t) = e.unescape() {
+                    cur_p.push_str(&t);
+                }
+            }
+            Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
+                b"p" if in_p => {
+                    let tr = cur_p.trim();
+                    if !tr.is_empty() {
+                        cur_lines.push(tr.to_string());
+                    }
+                    in_p = false;
+                }
+                b"page" if in_page => {
+                    let title = cur_lines.first().cloned().unwrap_or_default();
+                    let body = if cur_lines.len() > 1 {
+                        cur_lines[1..].join("\n")
+                    } else {
+                        String::new()
+                    };
+                    slides.push(SlideData {
+                        index: slides.len() + 1,
+                        title,
+                        body,
+                    });
+                    in_page = false;
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(slides)
+}
+
+#[derive(Default, Clone)]
+struct RtfState {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    font_size_pt: Option<f32>,
+    color: Option<String>,
+    skip: bool,
+}
+
+fn decode_win1252_byte(b: u8) -> char {
+    match b {
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x84 => '\u{201E}',
+        0x85 => '\u{2026}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        other => other as char,
+    }
+}
+
+pub(crate) fn parse_rtf_bytes(path: &str) -> Result<(String, String, Option<PageLayoutMeta>), String> {
+    let raw = fs::read(path).map_err(|e| format!("Failed to read RTF '{path}': {e}"))?;
+    let bytes = &raw;
+
+    // Pre-scan \colortbl for \cfN color references
+    let raw_str = String::from_utf8_lossy(bytes);
+    let mut color_table: Vec<Option<String>> = vec![None];
+    if let Some(ct_start) = raw_str.find("{\\colortbl") {
+        let mut depth = 0i32;
+        let mut end = ct_start;
+        for (i, ch) in raw_str[ct_start..].char_indices() {
+            if ch == '{' { depth += 1; }
+            else if ch == '}' {
+                depth -= 1;
+                if depth == 0 { end = ct_start + i; break; }
+            }
+        }
+        let inner = &raw_str[ct_start + 10..end];
+        let rgb_re = Regex::new(r"\\red(\d+)\\green(\d+)\\blue(\d+)").unwrap();
+        color_table.clear();
+        for entry in inner.split(';') {
+            if let Some(cap) = rgb_re.captures(entry) {
+                let r = cap[1].parse::<u8>().unwrap_or(0);
+                let g = cap[2].parse::<u8>().unwrap_or(0);
+                let b = cap[3].parse::<u8>().unwrap_or(0);
+                color_table.push(Some(format!("{r:02X}{g:02X}{b:02X}")));
+            } else {
+                color_table.push(None);
+            }
+        }
+    }
+
+    let mut stack: Vec<RtfState> = vec![RtfState::default()];
+    let mut html = String::new();
+    let mut plain = String::new();
+    let mut cur_para_html = String::new();
+    let mut cur_run_text = String::new();
+    let mut cur_run_style = RtfState::default();
+    let mut skip_chars_after_unicode = 0usize;
+
+    let flush_run = |text: &mut String, st: &RtfState, para: &mut String| {
+        if text.is_empty() {
+            return;
+        }
+        let mut s = escape_html(text);
+        let mut css = Vec::new();
+        if let Some(ref c) = st.color { css.push(format!("color:#{c}")); }
+        if let Some(sz) = st.font_size_pt { css.push(format!("font-size:{sz:.1}pt")); }
+        if st.bold { s = format!("<strong>{s}</strong>"); }
+        if st.italic { s = format!("<em>{s}</em>"); }
+        if st.underline { s = format!("<u>{s}</u>"); }
+        if st.strike { s = format!("<s>{s}</s>"); }
+        if !css.is_empty() {
+            s = format!(r#"<span style="{}">{s}</span>"#, css.join(";"));
+        }
+        para.push_str(&s);
+        text.clear();
+    };
+
+    let flush_para = |text: &mut String, st: &RtfState, para: &mut String, html: &mut String, plain: &mut String| {
+        flush_run(text, st, para);
+        html.push_str("<p>");
+        html.push_str(para);
+        html.push_str("</p>\n");
+        plain.push('\n');
+        para.clear();
+    };
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'{' {
+            let cur = stack.last().cloned().unwrap_or_default();
+            stack.push(cur);
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            if stack.len() > 1 {
+                let prev = stack.pop().unwrap_or_default();
+                if !prev.skip {
+                    flush_run(&mut cur_run_text, &cur_run_style, &mut cur_para_html);
+                    cur_run_style = stack.last().cloned().unwrap_or_default();
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\r' || b == b'\n' {
+            i += 1;
+            continue;
+        }
+        let is_skip = stack.last().map(|s| s.skip).unwrap_or(false);
+        if b == b'\\' {
+            i += 1;
+            if i >= bytes.len() { break; }
+            let next = bytes[i];
+            match next {
+                b'\\' | b'{' | b'}' => {
+                    if !is_skip {
+                        if skip_chars_after_unicode > 0 { skip_chars_after_unicode -= 1; }
+                        else {
+                            cur_run_text.push(next as char);
+                            plain.push(next as char);
+                        }
+                    }
+                    i += 1;
+                }
+                b'*' => {
+                    if let Some(top) = stack.last_mut() { top.skip = true; }
+                    i += 1;
+                }
+                b'\'' => {
+                    if i + 2 < bytes.len() {
+                        if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                            if let Ok(val) = u8::from_str_radix(hex, 16) {
+                                if !is_skip {
+                                    if skip_chars_after_unicode > 0 {
+                                        skip_chars_after_unicode -= 1;
+                                    } else {
+                                        let ch = decode_win1252_byte(val);
+                                        cur_run_text.push(ch);
+                                        plain.push(ch);
+                                    }
+                                }
+                            }
+                        }
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'~' => {
+                    if !is_skip {
+                        cur_run_text.push(' ');
+                        plain.push(' ');
+                    }
+                    i += 1;
+                }
+                _ if next.is_ascii_alphabetic() => {
+                    let w_start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() { i += 1; }
+                    let word = std::str::from_utf8(&bytes[w_start..i]).unwrap_or("");
+                    let mut sign = 1i32;
+                    if i < bytes.len() && bytes[i] == b'-' { sign = -1; i += 1; }
+                    let n_start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+                    let param: Option<i32> = if i > n_start {
+                        std::str::from_utf8(&bytes[n_start..i]).ok().and_then(|s| s.parse::<i32>().ok()).map(|n| n * sign)
+                    } else {
+                        None
+                    };
+                    if i < bytes.len() && bytes[i] == b' ' { i += 1; }
+
+                    match word {
+                        "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict" | "object" | "header" | "footer" | "listtable" | "listoverridetable" => {
+                            if let Some(top) = stack.last_mut() { top.skip = true; }
+                        }
+                        "par" if !is_skip => {
+                            flush_para(&mut cur_run_text, &cur_run_style, &mut cur_para_html, &mut html, &mut plain);
+                        }
+                        "line" if !is_skip => {
+                            flush_run(&mut cur_run_text, &cur_run_style, &mut cur_para_html);
+                            cur_para_html.push_str("<br/>");
+                            plain.push('\n');
+                        }
+                        "page" if !is_skip => {
+                            flush_para(&mut cur_run_text, &cur_run_style, &mut cur_para_html, &mut html, &mut plain);
+                            html.push_str("<hr data-page-break=\"true\" />\n");
+                        }
+                        "tab" if !is_skip => {
+                            cur_run_text.push(' ');
+                            plain.push('\t');
+                        }
+                        "b" if !is_skip => {
+                            flush_run(&mut cur_run_text, &cur_run_style, &mut cur_para_html);
+                            let on = param.unwrap_or(1) != 0;
+                            if let Some(top) = stack.last_mut() { top.bold = on; cur_run_style = top.clone(); }
+                        }
+                        "i" if !is_skip => {
+                            flush_run(&mut cur_run_text, &cur_run_style, &mut cur_para_html);
+                            let on = param.unwrap_or(1) != 0;
+                            if let Some(top) = stack.last_mut() { top.italic = on; cur_run_style = top.clone(); }
+                        }
+                        "ul" if !is_skip => {
+                            flush_run(&mut cur_run_text, &cur_run_style, &mut cur_para_html);
+                            if let Some(top) = stack.last_mut() { top.underline = true; cur_run_style = top.clone(); }
+                        }
+                        "ulnone" if !is_skip => {
+                            flush_run(&mut cur_run_text, &cur_run_style, &mut cur_para_html);
+                            if let Some(top) = stack.last_mut() { top.underline = false; cur_run_style = top.clone(); }
+                        }
+                        "strike" if !is_skip => {
+                            flush_run(&mut cur_run_text, &cur_run_style, &mut cur_para_html);
+                            let on = param.unwrap_or(1) != 0;
+                            if let Some(top) = stack.last_mut() { top.strike = on; cur_run_style = top.clone(); }
+                        }
+                        "fs" if !is_skip => {
+                            if let Some(hp) = param {
+                                flush_run(&mut cur_run_text, &cur_run_style, &mut cur_para_html);
+                                if let Some(top) = stack.last_mut() {
+                                    top.font_size_pt = Some((hp as f32 / 2.0).max(6.0));
+                                    cur_run_style = top.clone();
+                                }
+                            }
+                        }
+                        "cf" if !is_skip => {
+                            if let Some(idx) = param {
+                                flush_run(&mut cur_run_text, &cur_run_style, &mut cur_para_html);
+                                let col = if idx >= 0 { color_table.get(idx as usize).and_then(|c| c.clone()) } else { None };
+                                if let Some(top) = stack.last_mut() { top.color = col; cur_run_style = top.clone(); }
+                            }
+                        }
+                        "u" if !is_skip => {
+                            if let Some(code) = param {
+                                let cp = if code < 0 { (code + 65536) as u32 } else { code as u32 };
+                                if let Some(ch) = char::from_u32(cp) {
+                                    cur_run_text.push(ch);
+                                    plain.push(ch);
+                                    skip_chars_after_unicode = 1;
+                                }
+                            }
+                        }
+                        "plain" if !is_skip => {
+                            flush_run(&mut cur_run_text, &cur_run_style, &mut cur_para_html);
+                            if let Some(top) = stack.last_mut() {
+                                top.bold = false;
+                                top.italic = false;
+                                top.underline = false;
+                                top.strike = false;
+                                top.font_size_pt = None;
+                                top.color = None;
+                                cur_run_style = top.clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => { i += 1; }
+            }
+            continue;
+        }
+        if !is_skip {
+            if skip_chars_after_unicode > 0 {
+                skip_chars_after_unicode -= 1;
+            } else {
+                let ch = decode_win1252_byte(b);
+                cur_run_text.push(ch);
+                plain.push(ch);
+            }
+        }
+        i += 1;
+    }
+    if !cur_run_text.is_empty() || !cur_para_html.is_empty() {
+        flush_para(&mut cur_run_text, &cur_run_style, &mut cur_para_html, &mut html, &mut plain);
+    }
+
+    Ok((html, plain.trim().to_string(), None))
+}
+
+// ---------------------------------------------------------------------------
 // Public Document Loading / Saving
 // ---------------------------------------------------------------------------
 
@@ -3764,32 +4625,28 @@ pub fn load_editable_document(path: &str) -> Result<EditableDocument, String> {
                 page_meta,
             })
         }
-        "doc" | "odt" | "rtf" => {
-            let tmp_dir = std::env::temp_dir().join(format!("ralvah_doc_{}", Uuid::new_v4()));
-            fs::create_dir_all(&tmp_dir)
-                .map_err(|e| format!("Failed to create temp dir: {e}"))?;
-            run_libreoffice(&[
-                "--convert-to".to_string(),
-                "docx".to_string(),
-                "--outdir".to_string(),
-                tmp_dir.to_string_lossy().to_string(),
-                path.to_string(),
-            ])?;
-            let stem = Path::new(path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("doc");
-            let tmp_docx = tmp_dir.join(format!("{stem}.docx"));
-            let res = parse_docx_bytes(&tmp_docx.to_string_lossy());
-            let _ = fs::remove_dir_all(&tmp_dir);
-            let (html, plain_text, page_meta) = res?;
+        "odt" => {
+            let (html, plain_text, page_meta) = parse_odt_bytes(path)?;
             Ok(EditableDocument::RichText {
-                format: ext,
+                format: "odt".to_string(),
                 html,
                 plain_text,
                 page_meta,
             })
         }
+        "rtf" => {
+            let (html, plain_text, page_meta) = parse_rtf_bytes(path)?;
+            Ok(EditableDocument::RichText {
+                format: "rtf".to_string(),
+                html,
+                plain_text,
+                page_meta,
+            })
+        }
+        "doc" => Err(
+            "Legacy binary '.doc' format is not supported by pure-Rust ralvah-office; please save it as '.docx' first."
+                .to_string(),
+        ),
         "xlsx" | "xls" | "ods" => load_spreadsheet_calamine(path, &ext),
         "csv" => {
             let mut rdr = csv::ReaderBuilder::new()
@@ -3819,30 +4676,17 @@ pub fn load_editable_document(path: &str) -> Result<EditableDocument, String> {
                 slides,
             })
         }
-        "ppt" | "odp" => {
-            let tmp_dir = std::env::temp_dir().join(format!("ralvah_ppt_{}", Uuid::new_v4()));
-            fs::create_dir_all(&tmp_dir)
-                .map_err(|e| format!("Failed to create temp dir: {e}"))?;
-            run_libreoffice(&[
-                "--convert-to".to_string(),
-                "pptx".to_string(),
-                "--outdir".to_string(),
-                tmp_dir.to_string_lossy().to_string(),
-                path.to_string(),
-            ])?;
-            let stem = Path::new(path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("pres");
-            let tmp_pptx = tmp_dir.join(format!("{stem}.pptx"));
-            let res = parse_pptx_slides(&tmp_pptx.to_string_lossy());
-            let _ = fs::remove_dir_all(&tmp_dir);
-            let slides = res?;
+        "odp" => {
+            let slides = parse_odp_slides(path)?;
             Ok(EditableDocument::Presentation {
-                format: ext,
+                format: "odp".to_string(),
                 slides,
             })
         }
+        "ppt" => Err(
+            "Legacy binary '.ppt' format is not supported by pure-Rust ralvah-office; please save it as '.pptx' first."
+                .to_string(),
+        ),
         other => Err(format!("Unsupported editable document format '.{other}'")),
     }
 }
@@ -3878,6 +4722,10 @@ pub fn save_editable_document(path: &str, doc: &EditableDocument) -> Result<Stri
                 let bytes = build_docx_bytes(html, page_meta.as_ref())?;
                 write_bytes_atomic(path, &bytes)
             }
+            "odt" => {
+                let bytes = build_odt_bytes(html, page_meta.as_ref())?;
+                write_bytes_atomic(path, &bytes)
+            }
             other => Err(format!("Cannot save RichText document as '.{other}'")),
         },
         EditableDocument::Spreadsheet { sheets, .. } => match ext.as_str() {
@@ -3911,105 +4759,19 @@ pub fn save_editable_document(path: &str, doc: &EditableDocument) -> Result<Stri
 }
 
 // ---------------------------------------------------------------------------
-// Conversions
+// Conversions (100% pure Rust via pdf_render)
 // ---------------------------------------------------------------------------
 
-fn convert_via_libreoffice(
-    input_path: &str,
-    filter: &str,
-    target_ext: &str,
-    output_path: &str,
-) -> Result<String, String> {
-    let tmp_dir = std::env::temp_dir().join(format!("ralvah_conv_{}", Uuid::new_v4()));
-    fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("Failed to create temp conversion dir: {e}"))?;
-
-    let args = vec![
-        "--convert-to".to_string(),
-        filter.to_string(),
-        "--outdir".to_string(),
-        tmp_dir.to_string_lossy().to_string(),
-        input_path.to_string(),
-    ];
-    let run_res = run_libreoffice(&args);
-    if let Err(e) = run_res {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        return Err(e);
-    }
-
-    let stem = Path::new(input_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
-    let expected = tmp_dir.join(format!("{stem}.{target_ext}"));
-    let produced = if expected.is_file() {
-        expected
-    } else {
-        fs::read_dir(&tmp_dir)
-            .ok()
-            .and_then(|it| {
-                it.filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .find(|p| p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case(target_ext)).unwrap_or(false))
-            })
-            .ok_or_else(|| {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                format!("LibreOffice did not produce a .{target_ext} output file")
-            })?
-    };
-
-    let bytes = fs::read(&produced).map_err(|e| {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        format!("Failed to read converted output: {e}")
-    })?;
-    let _ = fs::remove_dir_all(&tmp_dir);
-    write_bytes_atomic(output_path, &bytes)
-}
-
 pub fn office_to_pdf(input_path: &str, output_path: Option<&str>) -> Result<String, String> {
-    let default_out = Path::new(input_path).with_extension("pdf");
-    let out = output_path
-        .map(PathBuf::from)
-        .unwrap_or(default_out)
-        .to_string_lossy()
-        .to_string();
-    convert_via_libreoffice(input_path, "pdf", "pdf", &out)
+    crate::pdf_render::office_to_pdf_native(input_path, output_path)
 }
 
 pub fn html_to_pdf(input_path: &str, output_path: &str) -> Result<String, String> {
-    convert_via_libreoffice(input_path, "pdf", "pdf", output_path)
+    crate::pdf_render::html_to_pdf_native(input_path, output_path)
 }
 
 pub fn pdf_to_pdfa(input_path: &str, output_path: &str) -> Result<String, String> {
-    let ext = file_ext_lower(input_path);
-    let pdfa2b_json = r#"{"SelectPdfVersion":{"type":"long","value":"2"}}"#;
-    let primary_filter = match ext.as_str() {
-        "xls" | "xlsx" | "ods" | "csv" | "tsv" => format!("pdf:calc_pdf_Export:{pdfa2b_json}"),
-        "ppt" | "pptx" | "odp" => format!("pdf:impress_pdf_Export:{pdfa2b_json}"),
-        "pdf" => format!("pdf:draw_pdf_Export:{pdfa2b_json}"),
-        _ => format!("pdf:writer_pdf_Export:{pdfa2b_json}"),
-    };
-
-    if let Ok(saved) = convert_via_libreoffice(input_path, &primary_filter, "pdf", output_path) {
-        return Ok(saved);
-    }
-
-    // Fallback for slimmed LibreOffice without pdfimport: reconstruct visual DOCX, then export PDF/A-2b via Writer
-    if ext == "pdf" {
-        let vis = extract_pdf_visual_document(input_path)?;
-        let docx_bytes = build_docx_bytes(&vis.html, Some(&vis.page_meta))?;
-        let tmp_docx = std::env::temp_dir().join(format!("ralvah_pdfa_stage_{}.docx", Uuid::new_v4()));
-        fs::write(&tmp_docx, &docx_bytes)
-            .map_err(|e| format!("Failed to stage temp DOCX for PDF/A: {e}"))?;
-        let tmp_docx_str = tmp_docx.to_string_lossy().to_string();
-        let writer_pdfa = format!("pdf:writer_pdf_Export:{pdfa2b_json}");
-        let res = convert_via_libreoffice(&tmp_docx_str, &writer_pdfa, "pdf", output_path)
-            .or_else(|_| convert_via_libreoffice(&tmp_docx_str, "pdf", "pdf", output_path));
-        let _ = fs::remove_file(&tmp_docx);
-        return res;
-    }
-
-    convert_via_libreoffice(input_path, "pdf", "pdf", output_path)
+    crate::pdf_render::pdf_to_pdfa_native(input_path, output_path)
 }
 
 fn extract_pdf_page_texts(pdf_path: &str) -> Result<Vec<String>, String> {
@@ -4458,13 +5220,8 @@ pub fn convert_pdf_for_edit(
         }
         "odt" => {
             let vis = extract_pdf_visual_document(pdf_path)?;
-            let docx_bytes = build_docx_bytes(&vis.html, Some(&vis.page_meta))?;
-            let tmp_docx = std::env::temp_dir().join(format!("ralvah_odt_stage_{}.docx", Uuid::new_v4()));
-            fs::write(&tmp_docx, &docx_bytes)
-                .map_err(|e| format!("Failed to stage temp DOCX for ODT: {e}"))?;
-            let res = convert_via_libreoffice(&tmp_docx.to_string_lossy(), "odt", "odt", &out);
-            let _ = fs::remove_file(&tmp_docx);
-            res.map_err(|e| format!("PDF to ODT conversion failed: {e}"))
+            let bytes = build_odt_bytes(&vis.html, Some(&vis.page_meta))?;
+            write_bytes_atomic(&out, &bytes)
         }
         "xlsx" => {
             let bytes = build_visual_xlsx_bytes(pdf_path)?;
@@ -5096,5 +5853,350 @@ mod tests {
         assert!(m.width_pt > m.height_pt, "Expected landscape width > height, got {m:?}");
         assert!((m.width_pt - 841.9).abs() < 1.0);
         assert!((m.height_pt - 595.3).abs() < 1.0);
+    }
+
+    fn make_sample_png_data_url(w: u32, h: u32, rgb: [u8; 3]) -> String {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            if x < 6 || y < 6 || x >= w - 6 || y >= h - 6 {
+                image::Rgb([15, 23, 42])
+            } else {
+                image::Rgb(rgb)
+            }
+        });
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        format!("data:image/png;base64,{}", BASE64.encode(buf.into_inner()))
+    }
+
+    #[test]
+    fn test_docx_to_pdf_full_fidelity() {
+        let d = temp_dir();
+        let img_url = make_sample_png_data_url(120, 60, [59, 130, 246]);
+        let html = format!(
+            r#"<h1>Informe Ejecutivo — España 2026</h1>
+<h2>Resumen General</h2>
+<p>Prueba con <strong>negrita</strong>, <em>cursiva</em>, <u>subrayado</u>, <s>tachado</s> y <span style="color:#DC2626">texto rojo</span>. ¿Quién? Camión.</p>
+<div data-callout="true" style="background-color:#DBEAFE; border:1.5pt solid #2563EB; padding:8pt 12pt;"><p><strong>Nota:</strong> Caja destacada con borde y relleno.</p></div>
+<table data-border-style="grid">
+  <tr><th>Concepto</th><th>Cantidad</th><th>Total</th></tr>
+  <tr><td>Licencia Pro</td><td>2</td><td>$400.00</td></tr>
+  <tr><td colspan="2">Subtotal</td><td>$400.00</td></tr>
+</table>
+<p><img src="{img_url}" style="width:120pt;height:60pt;" /></p>
+<hr data-page-break="true" />
+<h2>Segunda Página</h2>
+<p>Contenido exclusivo de la página dos.</p>
+<ul><li>Elemento primero</li><li>Elemento segundo</li></ul>"#
+        );
+
+        let docx_path = d.join("rich.docx");
+        let meta = PageLayoutMeta::default();
+        let docx_bytes = build_docx_bytes(&html, Some(&meta)).unwrap();
+        fs::write(&docx_path, &docx_bytes).unwrap();
+
+        let pdf_path = d.join("rich.pdf");
+        office_to_pdf(&docx_path.to_string_lossy(), Some(&pdf_path.to_string_lossy())).unwrap();
+
+        let pdfium = bind_pdfium().unwrap();
+        let doc = pdfium.load_pdf_from_file(&pdf_path, None).unwrap();
+        assert_eq!(doc.pages().len(), 2, "Expected 2 pages from explicit page break");
+
+        let p1 = doc.pages().get(0).unwrap();
+        assert!((p1.width().value - 595.28).abs() < 2.0, "Expected A4 width, got {}", p1.width().value);
+        assert!((p1.height().value - 841.89).abs() < 2.0, "Expected A4 height, got {}", p1.height().value);
+        let t1 = p1.text().unwrap().all();
+        assert!(t1.contains("España"), "Missing 'España' in page 1: {t1}");
+        assert!(t1.contains("¿Quién?"), "Missing '¿Quién?' in page 1: {t1}");
+        assert!(t1.contains("Camión"), "Missing 'Camión' in page 1: {t1}");
+        assert!(t1.contains("Licencia Pro"), "Missing table text in page 1: {t1}");
+        assert!(t1.contains("Caja destacada"), "Missing callout text in page 1: {t1}");
+
+        let p2 = doc.pages().get(1).unwrap();
+        let t2 = p2.text().unwrap().all();
+        assert!(t2.contains("Segunda Página"), "Missing page 2 heading: {t2}");
+        assert!(t2.contains("Elemento segundo"), "Missing list item on page 2: {t2}");
+
+        // Rasterize page 1 and confirm non-white colored pixels (callout/image/red text)
+        let img_dir = d.join("imgs");
+        let rendered = ralvah_pdf::pdf_to_images(&pdf_path.to_string_lossy(), &img_dir.to_string_lossy(), "png", 96).unwrap();
+        let rgb = image::open(&rendered[0]).unwrap().to_rgb8();
+        let colored_px = rgb.pixels().filter(|p| {
+            let maxc = p[0].max(p[1]).max(p[2]);
+            let minc = p[0].min(p[1]).min(p[2]);
+            maxc.saturating_sub(minc) > 25
+        }).count();
+        assert!(colored_px > 500, "Expected rich colored pixels on rendered page 1, got {colored_px}");
+
+        // Also test Landscape DOCX -> PDF
+        let land_meta = PageLayoutMeta { width_pt: 841.89, height_pt: 595.28, ..Default::default() };
+        let land_docx = d.join("land.docx");
+        fs::write(&land_docx, build_docx_bytes("<p>Hoja horizontal</p>", Some(&land_meta)).unwrap()).unwrap();
+        let land_pdf = d.join("land.pdf");
+        office_to_pdf(&land_docx.to_string_lossy(), Some(&land_pdf.to_string_lossy())).unwrap();
+        let ldoc = pdfium.load_pdf_from_file(&land_pdf, None).unwrap();
+        let lp1 = ldoc.pages().get(0).unwrap();
+        assert!(lp1.width().value > lp1.height().value, "Expected landscape PDF page");
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_pdf_to_docx_to_pdf_roundtrip_fidelity() {
+        let d = temp_dir();
+        let src_html = d.join("src.html");
+        fs::write(
+            &src_html,
+            r#"<!DOCTYPE html><html><body>
+<h1>Contrato de Servicios 2026</h1>
+<p>Cliente: <strong>Corporación Alba</strong> — Revisión técnica completa.</p>
+<div data-callout="true" style="background-color:#EFF6FF; border:1pt solid #3B82F6; padding:8pt;"><p>Importante: Entrega en 15 días hábiles.</p></div>
+<table data-border-style="grid">
+<tr><th>Módulo</th><th>Estado</th></tr>
+<tr><td>OCR</td><td>Activo</td></tr>
+<tr><td>PDF</td><td>Activo</td></tr>
+</table>
+<hr data-page-break="true" />
+<h2>Anexo Técnico</h2>
+<p>Detalles adicionales del sistema.</p>
+</body></html>"#,
+        ).unwrap();
+
+        let pdf1 = d.join("step1.pdf");
+        html_to_pdf(&src_html.to_string_lossy(), &pdf1.to_string_lossy()).unwrap();
+
+        let docx = d.join("step2.docx");
+        convert_pdf_for_edit(&pdf1.to_string_lossy(), "docx", Some(&docx.to_string_lossy())).unwrap();
+
+        let pdf2 = d.join("step3.pdf");
+        office_to_pdf(&docx.to_string_lossy(), Some(&pdf2.to_string_lossy())).unwrap();
+
+        let pdfium = bind_pdfium().unwrap();
+        let d1 = pdfium.load_pdf_from_file(&pdf1, None).unwrap();
+        let d2 = pdfium.load_pdf_from_file(&pdf2, None).unwrap();
+        assert_eq!(d1.pages().len(), d2.pages().len(), "Roundtrip page count must match");
+
+        let mut t1 = String::new();
+        let mut t2 = String::new();
+        for i in 0..d1.pages().len() {
+            t1.push(' ');
+            t1.push_str(&d1.pages().get(i).unwrap().text().unwrap().all());
+            t2.push(' ');
+            t2.push_str(&d2.pages().get(i).unwrap().text().unwrap().all());
+        }
+        let toks1: HashSet<String> = t1.split_whitespace().map(|s| s.to_lowercase()).filter(|s| s.len() > 2).collect();
+        let toks2: HashSet<String> = t2.split_whitespace().map(|s| s.to_lowercase()).filter(|s| s.len() > 2).collect();
+        let kept = toks1.iter().filter(|tok| toks2.contains(*tok)).count();
+        let ratio = kept as f32 / toks1.len().max(1) as f32;
+        assert!(ratio >= 0.90, "Expected >=90% token preservation in PDF->DOCX->PDF roundtrip, got {:.1}% ({kept}/{})", ratio * 100.0, toks1.len());
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_html_md_txt_to_pdf() {
+        let d = temp_dir();
+        let pdfium = bind_pdfium().unwrap();
+
+        let html = d.join("doc.html");
+        fs::write(&html, "<html><body><h1>Hola Mundo</h1><p>HTML nativo.</p></body></html>").unwrap();
+        let html_pdf = d.join("doc_html.pdf");
+        html_to_pdf(&html.to_string_lossy(), &html_pdf.to_string_lossy()).unwrap();
+        let hdoc = pdfium.load_pdf_from_file(&html_pdf, None).unwrap();
+        assert_eq!(hdoc.pages().len(), 1);
+        assert!(hdoc.pages().get(0).unwrap().text().unwrap().all().contains("Hola Mundo"));
+
+        let md = d.join("doc.md");
+        fs::write(&md, "# Título Markdown\n\nTexto con **énfasis** y lista:\n\n- Uno\n- Dos\n").unwrap();
+        let md_pdf = d.join("doc_md.pdf");
+        office_to_pdf(&md.to_string_lossy(), Some(&md_pdf.to_string_lossy())).unwrap();
+        let mdoc = pdfium.load_pdf_from_file(&md_pdf, None).unwrap();
+        assert_eq!(mdoc.pages().len(), 1);
+        assert!(mdoc.pages().get(0).unwrap().text().unwrap().all().contains("Título Markdown"));
+
+        let txt = d.join("doc.txt");
+        fs::write(&txt, "Primera página TXT\x0CSegunda página TXT").unwrap();
+        let txt_pdf = d.join("doc_txt.pdf");
+        office_to_pdf(&txt.to_string_lossy(), Some(&txt_pdf.to_string_lossy())).unwrap();
+        let tdoc = pdfium.load_pdf_from_file(&txt_pdf, None).unwrap();
+        assert_eq!(tdoc.pages().len(), 2);
+        assert!(tdoc.pages().get(1).unwrap().text().unwrap().all().contains("Segunda página TXT"));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_xlsx_and_csv_to_pdf() {
+        let d = temp_dir();
+        let pdfium = bind_pdfium().unwrap();
+
+        let xlsx = d.join("book.xlsx");
+        let doc = EditableDocument::Spreadsheet {
+            format: "xlsx".to_string(),
+            sheets: vec![
+                SheetData {
+                    name: "Ventas".to_string(),
+                    rows: vec![
+                        vec!["Producto".into(), "Cantidad".into(), "Precio".into()],
+                        vec!["Laptop".into(), "3".into(), "1200.50".into()],
+                    ],
+                },
+                SheetData {
+                    name: "Resumen".to_string(),
+                    rows: vec![
+                        vec!["Total".into(), "3601.50".into()],
+                    ],
+                },
+            ],
+        };
+        save_editable_document(&xlsx.to_string_lossy(), &doc).unwrap();
+        let xlsx_pdf = d.join("book.pdf");
+        office_to_pdf(&xlsx.to_string_lossy(), Some(&xlsx_pdf.to_string_lossy())).unwrap();
+        let xdoc = pdfium.load_pdf_from_file(&xlsx_pdf, None).unwrap();
+        assert_eq!(xdoc.pages().len(), 2, "Expected 1 page per sheet");
+        assert!(xdoc.pages().get(0).unwrap().text().unwrap().all().contains("Laptop"));
+        assert!(xdoc.pages().get(1).unwrap().text().unwrap().all().contains("3601.5"));
+
+        let csv_p = d.join("data.csv");
+        fs::write(&csv_p, "Nombre,Edad\nAna,28\nLuis,34\n").unwrap();
+        let csv_pdf = d.join("data.pdf");
+        office_to_pdf(&csv_p.to_string_lossy(), Some(&csv_pdf.to_string_lossy())).unwrap();
+        let cdoc = pdfium.load_pdf_from_file(&csv_pdf, None).unwrap();
+        assert_eq!(cdoc.pages().len(), 1);
+        assert!(cdoc.pages().get(0).unwrap().text().unwrap().all().contains("Ana"));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_pptx_visual_to_pdf() {
+        let d = temp_dir();
+        let src_pdf = d.join("b2.pdf");
+        ralvah_pdf::layout::test_helpers::build_benchmark2_invoice_pdf(&src_pdf);
+        let pptx = d.join("vis.pptx");
+        convert_pdf_for_edit(&src_pdf.to_string_lossy(), "pptx", Some(&pptx.to_string_lossy())).unwrap();
+        let out_pdf = d.join("vis_out.pdf");
+        office_to_pdf(&pptx.to_string_lossy(), Some(&out_pdf.to_string_lossy())).unwrap();
+
+        let pdfium = bind_pdfium().unwrap();
+        let pdoc = pdfium.load_pdf_from_file(&out_pdf, None).unwrap();
+        assert_eq!(pdoc.pages().len(), 1);
+        let t = pdoc.pages().get(0).unwrap().text().unwrap().all();
+        let t_norm = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(t_norm.contains("INVOICE #2026-0042"), "Expected title from visual PPTX in PDF: {t}");
+
+        // Also test editable Presentation -> PPTX -> PDF
+        let simple_pptx = d.join("simple.pptx");
+        let pres = EditableDocument::Presentation {
+            format: "pptx".to_string(),
+            slides: vec![
+                SlideData { index: 1, title: "Diapositiva Uno".into(), body: "Primer contenido".into() },
+                SlideData { index: 2, title: "Diapositiva Dos".into(), body: "Segundo contenido".into() },
+            ],
+        };
+        save_editable_document(&simple_pptx.to_string_lossy(), &pres).unwrap();
+        let simple_pdf = d.join("simple.pdf");
+        office_to_pdf(&simple_pptx.to_string_lossy(), Some(&simple_pdf.to_string_lossy())).unwrap();
+        let sdoc = pdfium.load_pdf_from_file(&simple_pdf, None).unwrap();
+        assert_eq!(sdoc.pages().len(), 2);
+        assert!(sdoc.pages().get(0).unwrap().text().unwrap().all().contains("Diapositiva Uno"));
+        assert!(sdoc.pages().get(1).unwrap().text().unwrap().all().contains("Diapositiva Dos"));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_odt_and_rtf_native_roundtrip_and_pdf() {
+        let d = temp_dir();
+        let pdfium = bind_pdfium().unwrap();
+
+        // Native ODT roundtrip & PDF
+        let src_pdf = d.join("src.pdf");
+        create_sample_pdf(&src_pdf, &["Hola desde ODT nativo"]);
+        let odt = d.join("native.odt");
+        convert_pdf_for_edit(&src_pdf.to_string_lossy(), "odt", Some(&odt.to_string_lossy())).unwrap();
+        let loaded_odt = load_editable_document(&odt.to_string_lossy()).unwrap();
+        match &loaded_odt {
+            EditableDocument::RichText { format, plain_text, .. } => {
+                assert_eq!(format, "odt");
+                assert!(plain_text.contains("Hola desde ODT nativo"), "got: {plain_text}");
+            }
+            _ => panic!("Expected RichText for ODT"),
+        }
+        let odt_pdf = d.join("native_odt.pdf");
+        office_to_pdf(&odt.to_string_lossy(), Some(&odt_pdf.to_string_lossy())).unwrap();
+        let odoc = pdfium.load_pdf_from_file(&odt_pdf, None).unwrap();
+        assert!(odoc.pages().get(0).unwrap().text().unwrap().all().contains("Hola desde ODT nativo"));
+
+        // Native RTF with Spanish escapes, Unicode, bold, \par, \page
+        let rtf = d.join("sample.rtf");
+        fs::write(
+            &rtf,
+            r"{\rtf1\ansi{\colortbl;\red220\green38\blue38;}{\b Espa\'f1a} y \u225?rbol\par Segunda l\'ednea\page P\'e1gina dos}",
+        ).unwrap();
+        let loaded_rtf = load_editable_document(&rtf.to_string_lossy()).unwrap();
+        match &loaded_rtf {
+            EditableDocument::RichText { format, html, plain_text, .. } => {
+                assert_eq!(format, "rtf");
+                assert!(html.contains("<strong>España</strong>"), "got html: {html}");
+                assert!(plain_text.contains("árbol"), "got plain: {plain_text}");
+            }
+            _ => panic!("Expected RichText for RTF"),
+        }
+        let rtf_pdf = d.join("sample_rtf.pdf");
+        office_to_pdf(&rtf.to_string_lossy(), Some(&rtf_pdf.to_string_lossy())).unwrap();
+        let rdoc = pdfium.load_pdf_from_file(&rtf_pdf, None).unwrap();
+        assert_eq!(rdoc.pages().len(), 2, "Expected 2 pages from RTF \\page");
+        assert!(rdoc.pages().get(0).unwrap().text().unwrap().all().contains("España"));
+        assert!(rdoc.pages().get(1).unwrap().text().unwrap().all().contains("Página dos"));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_pdf_to_pdfa_pure_rust() {
+        let d = temp_dir();
+        let pdfium = bind_pdfium().unwrap();
+
+        // DOCX -> PDF/A-2b
+        let docx = d.join("archive.docx");
+        fs::write(&docx, build_docx_bytes("<h1>Archivo Legal 2026</h1><p>Documento PDF/A-2b puro.</p>", None).unwrap()).unwrap();
+        let pdfa_from_docx = d.join("archive_docx_pdfa.pdf");
+        pdf_to_pdfa(&docx.to_string_lossy(), &pdfa_from_docx.to_string_lossy()).unwrap();
+        let raw1 = String::from_utf8_lossy(&fs::read(&pdfa_from_docx).unwrap()).into_owned();
+        assert!(raw1.contains("pdfaid:part>2<") || raw1.contains("pdfaid:part=\"2\""), "Missing pdfaid:part=2 in DOCX PDF/A");
+        assert!(raw1.contains("pdfaid:conformance>B<") || raw1.contains("pdfaid:conformance=\"B\""), "Missing pdfaid:conformance=B in DOCX PDF/A");
+        assert_eq!(pdfium.load_pdf_from_file(&pdfa_from_docx, None).unwrap().pages().len(), 1);
+
+        // PDF -> PDF/A-2b
+        let src_pdf = d.join("src.pdf");
+        create_sample_pdf(&src_pdf, &["Archival test page 1", "Archival test page 2"]);
+        let pdfa_from_pdf = d.join("archive_pdf_pdfa.pdf");
+        pdf_to_pdfa(&src_pdf.to_string_lossy(), &pdfa_from_pdf.to_string_lossy()).unwrap();
+        let raw2 = String::from_utf8_lossy(&fs::read(&pdfa_from_pdf).unwrap()).into_owned();
+        assert!(raw2.contains("pdfaid:part>2<") || raw2.contains("pdfaid:part=\"2\""), "Missing pdfaid:part=2 in PDF PDF/A");
+        assert!(raw2.contains("pdfaid:conformance>B<") || raw2.contains("pdfaid:conformance=\"B\""), "Missing pdfaid:conformance=B in PDF PDF/A");
+        assert_eq!(pdfium.load_pdf_from_file(&pdfa_from_pdf, None).unwrap().pages().len(), 2);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_legacy_doc_ppt_clear_error() {
+        let d = temp_dir();
+        let doc_f = d.join("old.doc");
+        let ppt_f = d.join("old.ppt");
+        fs::write(&doc_f, b"fake legacy doc").unwrap();
+        fs::write(&ppt_f, b"fake legacy ppt").unwrap();
+
+        let e1 = load_editable_document(&doc_f.to_string_lossy()).unwrap_err();
+        assert!(e1.contains(".docx"), "Expected clear .docx guidance: {e1}");
+        let e2 = load_editable_document(&ppt_f.to_string_lossy()).unwrap_err();
+        assert!(e2.contains(".pptx"), "Expected clear .pptx guidance: {e2}");
+        let e3 = office_to_pdf(&doc_f.to_string_lossy(), None).unwrap_err();
+        assert!(e3.contains(".docx"), "Expected clear .docx guidance from office_to_pdf: {e3}");
+
+        let _ = fs::remove_dir_all(&d);
     }
 }

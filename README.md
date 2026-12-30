@@ -1,12 +1,12 @@
 # ralvah-lib
 
-Native Rust PDF, multilingual OCR (**PP-OCRv5** + DirectML), and Office document engines extracted from **RAlvah** as three independent MIT-licensed crates.
+Native Rust PDF, multilingual OCR (**PP-OCRv5** + DirectML), and 100% pure-Rust Office document engines extracted from **RAlvah** as three independent MIT-licensed crates.
 
 | Crate | Purpose |
 |---|---|
 | [`ralvah-pdf`](crates/ralvah-pdf) | 20+ PDF operations (merge, split, organize, rotate, crop, watermark, sign, page numbers, protect/unlock, compress, redact, flatten, repair, compare, images ↔ PDF) + 4-stage geometric layout reconstructor |
 | [`ralvah-ocr`](crates/ralvah-ocr) | Multilingual **PP-OCRv5** engine (`latin`, `multi`, `cyrillic`, `auto`), optional DirectML GPU acceleration, shadow removal, auto-deskew, oriented text crops, multi-image PDF separation, 2D XY-Cut reading order, smart post-processing, and searchable PDF output |
-| [`ralvah-office`](crates/ralvah-office) | Read/write/convert **DOCX, XLSX, PPTX, ODT, HTML, Markdown, and TXT** with exact page size/orientation, styles, tables, images, and high-fidelity PDF → Office reconstruction |
+| [`ralvah-office`](crates/ralvah-office) | 100% pure-Rust **DOCX, XLSX, PPTX, ODT, ODP, RTF, HTML, Markdown, and TXT** engine with **PDF → Office** reconstruction and **Office/HTML → PDF & PDF/A-2b** rendering (no external office suite required) |
 
 ## License & Third-Party Assets
 
@@ -15,7 +15,7 @@ External runtime libraries and optional ONNX models keep their own open-source l
 
 ## Runtime Setup
 
-1. **PDFium** (required for rendering, layout reconstruction, and PDF OCR):
+1. **PDFium** (required for rendering, layout reconstruction, PDF OCR, and PDF → PDF/A-2b):
    Set `RALVAH_PDFIUM_PATH` (or call `ralvah_pdf::set_pdfium_path(...)`).
 2. **PP-OCRv5 ONNX models** (required for `ralvah-ocr`):
    ```powershell
@@ -26,8 +26,8 @@ External runtime libraries and optional ONNX models keep their own open-source l
    ./scripts/download_models.sh
    export RALVAH_MODELS_DIR="$(pwd)/resources/models"
    ```
-3. **LibreOffice** (optional, only for `office_to_pdf` / `pdf_to_pdfa`):
-   Set `RALVAH_LIBREOFFICE_PATH` (or call `ralvah_office::set_libreoffice_path(...)`) or install LibreOffice on `PATH`.
+3. **Custom Fonts** (optional for `ralvah-office` Office → PDF in minimal containers):
+   System TrueType/OpenType fonts are loaded automatically; optionally set `RALVAH_FONTS_DIR` or call `ralvah_office::add_font_dir(...)`.
 
 ## Running Tests
 

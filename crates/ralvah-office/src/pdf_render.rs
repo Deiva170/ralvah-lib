@@ -1,0 +1,2945 @@
+//! Pure-Rust document-to-PDF and PDF/A-2b rendering engine built on `krilla`,
+//! `fontdb`, and `ttf-parser`.
+//!
+//! Renders DOCX, ODT, RTF, HTML, Markdown, TXT, XLSX, XLS, ODS, CSV, PPTX, ODP,
+//! and archival PDF/A-2b outputs without any external office suite dependency.
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use fontdb::{Database, Family, Query, Style, Weight, ID as FontId};
+use krilla::color::rgb;
+use krilla::configure::{Archival, ConfigurationBuilder};
+use krilla::document::Document;
+use krilla::geom::{PathBuilder, Point, Rect, Size, Transform};
+use krilla::image::Image;
+use krilla::metadata::{DateTime, Metadata};
+use krilla::num::NormalizedF32;
+use krilla::page::PageSettings;
+use krilla::paint::{Fill, FillRule, Stroke};
+use krilla::surface::Surface;
+use krilla::text::{Font, TextDirection};
+use krilla::{Data, SerializeSettings};
+use quick_xml::events::Event;
+use quick_xml::Reader as XmlReader;
+use ralvah_pdf::bind_pdfium;
+use ralvah_pdf::layout::PageLayoutMeta;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use ttf_parser::Face;
+use uuid::Uuid;
+use zip::ZipArchive;
+
+use crate::office::{
+    attr_value_by_local, file_ext_lower, load_spreadsheet_calamine, local_name, markdown_to_html,
+    parse_docx_bytes, parse_html_to_docx_blocks, parse_odt_bytes, parse_rtf_bytes,
+    plain_text_to_html, write_bytes_atomic, DocxBlock, DocxCell, DocxRun, DocxTableData,
+    EditableDocument, SheetData,
+};
+
+const EMU_PER_PT: f32 = 12_700.0;
+const A4_W_PT: f32 = 595.28;
+const A4_H_PT: f32 = 841.89;
+
+// ---------------------------------------------------------------------------
+// Font Registry (system fonts + RALVAH_FONTS_DIR + add_font_dir)
+// ---------------------------------------------------------------------------
+
+struct CachedFont {
+    bytes: Arc<Vec<u8>>,
+    face_index: u32,
+    krilla_font: Font,
+}
+
+struct FontRegistry {
+    db: Database,
+    cache: HashMap<FontId, Arc<CachedFont>>,
+    loaded_dirs: Vec<PathBuf>,
+}
+
+static FONT_REGISTRY: OnceLock<Mutex<FontRegistry>> = OnceLock::new();
+
+fn registry() -> &'static Mutex<FontRegistry> {
+    FONT_REGISTRY.get_or_init(|| {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        let mut loaded_dirs = Vec::new();
+        if let Ok(env_dirs) = std::env::var("RALVAH_FONTS_DIR") {
+            for part in env_dirs.split([';', ',']) {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    let p = PathBuf::from(trimmed);
+                    if p.is_dir() {
+                        db.load_fonts_dir(&p);
+                        loaded_dirs.push(p);
+                    }
+                }
+            }
+        }
+        Mutex::new(FontRegistry {
+            db,
+            cache: HashMap::new(),
+            loaded_dirs,
+        })
+    })
+}
+
+/// Register an additional directory of `.ttf` / `.otf` fonts for PDF rendering.
+///
+/// Useful in headless or minimal container environments that lack system fonts.
+/// You can also pass comma- or semicolon-separated paths via `RALVAH_FONTS_DIR`.
+pub fn add_font_dir<P: AsRef<Path>>(path: P) {
+    let p = path.as_ref().to_path_buf();
+    if !p.is_dir() {
+        return;
+    }
+    if let Ok(mut reg) = registry().lock() {
+        if !reg.loaded_dirs.contains(&p) {
+            reg.db.load_fonts_dir(&p);
+            reg.loaded_dirs.push(p);
+        }
+    }
+}
+
+impl FontRegistry {
+    fn load_id(&mut self, id: FontId) -> Option<Arc<CachedFont>> {
+        if let Some(c) = self.cache.get(&id) {
+            return Some(Arc::clone(c));
+        }
+        let (bytes_vec, face_index) = self.db.with_face_data(id, |data, idx| (data.to_vec(), idx))?;
+        let bytes = Arc::new(bytes_vec);
+        let krilla_font = Font::new(Data::from(Arc::clone(&bytes)), face_index)?;
+        let cached = Arc::new(CachedFont {
+            bytes,
+            face_index,
+            krilla_font,
+        });
+        self.cache.insert(id, Arc::clone(&cached));
+        Some(cached)
+    }
+
+    fn resolve(&mut self, family: Option<&str>, bold: bool, italic: bool) -> Option<Arc<CachedFont>> {
+        let weight = if bold { Weight::BOLD } else { Weight::NORMAL };
+        let style = if italic { Style::Italic } else { Style::Normal };
+
+        let mut families_owned: Vec<String> = Vec::new();
+        let mut generic = Family::SansSerif;
+
+        if let Some(raw) = family {
+            for part in raw.split(',') {
+                let clean = part.trim().trim_matches('"').trim_matches('\'').trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                let lower = clean.to_lowercase();
+                match lower.as_str() {
+                    "serif" => generic = Family::Serif,
+                    "monospace" | "mono" => generic = Family::Monospace,
+                    "sans-serif" | "sans" => generic = Family::SansSerif,
+                    "cursive" => generic = Family::Cursive,
+                    "fantasy" => generic = Family::Fantasy,
+                    _ => {
+                        if lower.contains("times")
+                            || lower.contains("georgia")
+                            || lower.contains("cambria")
+                            || lower.contains("palatino")
+                            || lower.contains("garamond")
+                            || lower.contains("serif")
+                        {
+                            generic = Family::Serif;
+                        } else if lower.contains("mono")
+                            || lower.contains("consolas")
+                            || lower.contains("courier")
+                            || lower.contains("menlo")
+                            || lower.contains("cascadia")
+                        {
+                            generic = Family::Monospace;
+                        }
+                        families_owned.push(clean.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut chain: Vec<Family<'_>> = families_owned
+            .iter()
+            .map(|s| Family::Name(s.as_str()))
+            .collect();
+
+        match generic {
+            Family::Serif => {
+                for n in [
+                    "Times New Roman",
+                    "Georgia",
+                    "Cambria",
+                    "Liberation Serif",
+                    "DejaVu Serif",
+                    "Noto Serif",
+                ] {
+                    chain.push(Family::Name(n));
+                }
+                chain.push(Family::Serif);
+            }
+            Family::Monospace => {
+                for n in [
+                    "Consolas",
+                    "Courier New",
+                    "Cascadia Mono",
+                    "Liberation Mono",
+                    "DejaVu Sans Mono",
+                    "Noto Sans Mono",
+                ] {
+                    chain.push(Family::Name(n));
+                }
+                chain.push(Family::Monospace);
+            }
+            _ => {
+                for n in [
+                    "Arial",
+                    "Calibri",
+                    "Segoe UI",
+                    "Helvetica",
+                    "Liberation Sans",
+                    "DejaVu Sans",
+                    "Noto Sans",
+                ] {
+                    chain.push(Family::Name(n));
+                }
+                chain.push(Family::SansSerif);
+            }
+        }
+
+        // Exact match with desired weight/style first
+        if let Some(id) = self.db.query(&Query {
+            families: &chain,
+            weight,
+            style,
+            ..Default::default()
+        }) {
+            if let Some(loaded) = self.load_id(id) {
+                return Some(loaded);
+            }
+        }
+
+        // Fallback to any face in the database
+        let first_id = self.db.faces().next().map(|f| f.id)?;
+        self.load_id(first_id)
+    }
+
+    fn find_fallback_for_char(&mut self, ch: char, bold: bool, italic: bool) -> Option<Arc<CachedFont>> {
+        let want_bold = if bold { 700u16 } else { 400u16 };
+        let want_italic = if italic { Style::Italic } else { Style::Normal };
+        let mut best: Option<(i32, FontId)> = None;
+
+        let ids: Vec<(FontId, u16, Style, String)> = self
+            .db
+            .faces()
+            .map(|f| {
+                let name = f
+                    .families
+                    .first()
+                    .map(|(n, _)| n.to_lowercase())
+                    .unwrap_or_default();
+                (f.id, f.weight.0, f.style, name)
+            })
+            .collect();
+
+        for (id, w, st, name) in ids {
+            if name.contains("emoji") && !('\u{1F000}'..='\u{1FAFF}').contains(&ch) {
+                continue;
+            }
+            if let Some(cached) = self.load_id(id) {
+                if let Ok(face) = Face::parse(&cached.bytes, cached.face_index) {
+                    if face.glyph_index(ch).is_some() {
+                        let mut score = 0i32;
+                        if name.contains("segoe ui") || name.contains("arial") || name.contains("noto") || name.contains("dejavu") || name.contains("symbol") {
+                            score += 50;
+                        }
+                        if st == want_italic {
+                            score += 20;
+                        }
+                        let w_diff = (w as i32 - want_bold as i32).abs();
+                        score -= w_diff / 100;
+                        if best.map(|(bs, _)| score > bs).unwrap_or(true) {
+                            best = Some((score, id));
+                        }
+                        if score >= 65 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let (_, chosen) = best?;
+        self.load_id(chosen)
+    }
+}
+
+fn resolve_font(family: Option<&str>, bold: bool, italic: bool) -> Result<Arc<CachedFont>, String> {
+    let mut reg = registry()
+        .lock()
+        .map_err(|_| "Font registry lock poisoned".to_string())?;
+    reg.resolve(family, bold, italic).ok_or_else(|| {
+        "No usable TrueType/OpenType font found. Install system fonts or configure RALVAH_FONTS_DIR / ralvah_office::add_font_dir()."
+            .to_string()
+    })
+}
+
+fn font_has_char(font: &CachedFont, ch: char) -> bool {
+    if ch.is_control() || ch == '\u{00A0}' {
+        return true;
+    }
+    if let Ok(face) = Face::parse(&font.bytes, font.face_index) {
+        face.glyph_index(ch).is_some()
+    } else {
+        true
+    }
+}
+
+fn split_by_glyph_support(
+    text: &str,
+    primary: &Arc<CachedFont>,
+    bold: bool,
+    italic: bool,
+) -> Vec<(Arc<CachedFont>, String)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(Arc<CachedFont>, String)> = Vec::new();
+    let mut cur_font = Arc::clone(primary);
+    let mut cur_text = String::new();
+
+    for ch in text.chars() {
+        let target_font = if font_has_char(primary, ch) {
+            Arc::clone(primary)
+        } else {
+            let mut found = None;
+            if let Ok(mut reg) = registry().lock() {
+                found = reg.find_fallback_for_char(ch, bold, italic);
+            }
+            found.unwrap_or_else(|| Arc::clone(primary))
+        };
+
+        if !cur_text.is_empty() && !Arc::ptr_eq(&cur_font, &target_font) {
+            out.push((cur_font, std::mem::take(&mut cur_text)));
+        }
+        cur_font = target_font;
+        cur_text.push(ch);
+    }
+
+    if !cur_text.is_empty() {
+        out.push((cur_font, cur_text));
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct FontMetricsPt {
+    ascent: f32,
+    descent: f32, // positive magnitude
+    underline_pos: f32,
+    underline_thickness: f32,
+    strike_pos: f32,
+}
+
+fn font_metrics_pt(font: &CachedFont, font_size_pt: f32) -> FontMetricsPt {
+    if let Ok(face) = Face::parse(&font.bytes, font.face_index) {
+        let upem = face.units_per_em().max(1) as f32;
+        let scale = font_size_pt / upem;
+        let ascent = (face.ascender() as f32 * scale).max(font_size_pt * 0.65);
+        let descent = (-face.descender() as f32 * scale).max(font_size_pt * 0.15);
+        let (ul_pos, ul_thick) = match face.underline_metrics() {
+            Some(m) => (
+                -m.position as f32 * scale,
+                (m.thickness as f32 * scale).max(0.45),
+            ),
+            None => (font_size_pt * 0.12, (font_size_pt * 0.055).max(0.45)),
+        };
+        let strike_pos = match face.strikeout_metrics() {
+            Some(m) => (m.position as f32 * scale).max(font_size_pt * 0.18),
+            None => font_size_pt * 0.28,
+        };
+        FontMetricsPt {
+            ascent,
+            descent,
+            underline_pos: ul_pos,
+            underline_thickness: ul_thick,
+            strike_pos,
+        }
+    } else {
+        FontMetricsPt {
+            ascent: font_size_pt * 0.8,
+            descent: font_size_pt * 0.2,
+            underline_pos: font_size_pt * 0.12,
+            underline_thickness: (font_size_pt * 0.055).max(0.45),
+            strike_pos: font_size_pt * 0.28,
+        }
+    }
+}
+
+fn measure_text_single_font(font: &CachedFont, text: &str, font_size_pt: f32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let Ok(face) = Face::parse(&font.bytes, font.face_index) else {
+        return text.chars().count() as f32 * font_size_pt * 0.52;
+    };
+    let upem = face.units_per_em().max(1) as f32;
+    let scale = font_size_pt / upem;
+    let kern_tables = face.tables().kern;
+
+    let mut total = 0.0f32;
+    let mut prev_gid: Option<ttf_parser::GlyphId> = None;
+
+    for ch in text.chars() {
+        let ch_eff = if ch == '\u{00A0}' { ' ' } else { ch };
+        if let Some(gid) = face.glyph_index(ch_eff) {
+            if let (Some(prev), Some(kern)) = (prev_gid, kern_tables) {
+                for sub in kern.subtables {
+                    if sub.horizontal && !sub.variable {
+                        if let Some(k) = sub.glyphs_kerning(prev, gid) {
+                            total += k as f32 * scale;
+                            break;
+                        }
+                    }
+                }
+            }
+            let adv = face.glyph_hor_advance(gid).unwrap_or((upem * 0.5) as u16) as f32;
+            total += adv * scale;
+            prev_gid = Some(gid);
+        } else {
+            total += font_size_pt * 0.5;
+            prev_gid = None;
+        }
+    }
+    total
+}
+
+fn measure_text_with_fallback(
+    text: &str,
+    primary: &Arc<CachedFont>,
+    font_size_pt: f32,
+    bold: bool,
+    italic: bool,
+) -> f32 {
+    let segs = split_by_glyph_support(text, primary, bold, italic);
+    segs.iter()
+        .map(|(f, s)| measure_text_single_font(f, s, font_size_pt))
+        .sum()
+}
+
+// ---------------------------------------------------------------------------
+// Drawing primitives & Document creation
+// ---------------------------------------------------------------------------
+
+fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() == 6 {
+        let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&clean[4..6], 16).ok()?;
+        Some((r, g, b))
+    } else if clean.len() == 3 {
+        let r = u8::from_str_radix(&clean[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&clean[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&clean[2..3], 16).ok()? * 17;
+        Some((r, g, b))
+    } else {
+        None
+    }
+}
+
+fn make_fill(rgb_col: (u8, u8, u8), opacity: f32) -> Fill {
+    Fill {
+        paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2).into(),
+        opacity: NormalizedF32::new(opacity.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE),
+        rule: FillRule::NonZero,
+    }
+}
+
+fn make_stroke(rgb_col: (u8, u8, u8), width: f32) -> Stroke {
+    Stroke {
+        paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2).into(),
+        width: width.max(0.1),
+        ..Default::default()
+    }
+}
+
+fn rect_path(x: f32, y: f32, w: f32, h: f32) -> Option<krilla::geom::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let rect = Rect::from_xywh(x, y, w, h)?;
+    let mut pb = PathBuilder::new();
+    pb.push_rect(rect);
+    pb.finish()
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<krilla::geom::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = radius.clamp(0.0, (w.min(h) * 0.5).max(0.0));
+    if r <= 0.1 {
+        return rect_path(x, y, w, h);
+    }
+    let k = 0.552_284_8 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn fill_rect(surface: &mut Surface<'_>, x: f32, y: f32, w: f32, h: f32, rgb_col: (u8, u8, u8), opacity: f32) {
+    if let Some(path) = rect_path(x, y, w, h) {
+        surface.set_fill(Some(make_fill(rgb_col, opacity)));
+        surface.set_stroke(None);
+        surface.draw_path(&path);
+    }
+}
+
+fn stroke_rect(surface: &mut Surface<'_>, x: f32, y: f32, w: f32, h: f32, rgb_col: (u8, u8, u8), width: f32) {
+    if let Some(path) = rect_path(x, y, w, h) {
+        surface.set_fill(None);
+        surface.set_stroke(Some(make_stroke(rgb_col, width)));
+        surface.draw_path(&path);
+    }
+}
+
+fn fill_rounded_rect(
+    surface: &mut Surface<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    fill_rgb: Option<(u8, u8, u8)>,
+    border_rgb: Option<(u8, u8, u8)>,
+    border_w: f32,
+) {
+    let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
+        return;
+    };
+    if let Some(frgb) = fill_rgb {
+        surface.set_fill(Some(make_fill(frgb, 1.0)));
+        surface.set_stroke(None);
+        surface.draw_path(&path);
+    }
+    if let Some(brgb) = border_rgb {
+        if border_w > 0.05 {
+            surface.set_fill(None);
+            surface.set_stroke(Some(make_stroke(brgb, border_w)));
+            surface.draw_path(&path);
+        }
+    }
+}
+
+fn draw_line(surface: &mut Surface<'_>, x1: f32, y1: f32, x2: f32, y2: f32, rgb_col: (u8, u8, u8), width: f32) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x1, y1);
+    pb.line_to(x2, y2);
+    if let Some(path) = pb.finish() {
+        surface.set_fill(None);
+        surface.set_stroke(Some(make_stroke(rgb_col, width)));
+        surface.draw_path(&path);
+    }
+}
+
+fn draw_text_line(
+    surface: &mut Surface<'_>,
+    x: f32,
+    baseline_y: f32,
+    font: &Arc<CachedFont>,
+    font_size_pt: f32,
+    text: &str,
+    rgb_col: (u8, u8, u8),
+    bold: bool,
+    italic: bool,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    surface.set_fill(Some(make_fill(rgb_col, 1.0)));
+    surface.set_stroke(None);
+    let mut cur_x = x;
+    for (seg_font, seg_text) in split_by_glyph_support(text, font, bold, italic) {
+        surface.draw_text(
+            Point::from_xy(cur_x, baseline_y),
+            seg_font.krilla_font.clone(),
+            font_size_pt,
+            &seg_text,
+            false,
+            TextDirection::Auto,
+        );
+        cur_x += measure_text_single_font(&seg_font, &seg_text, font_size_pt);
+    }
+    cur_x - x
+}
+
+fn decode_data_url(url: &str) -> Option<Vec<u8>> {
+    let comma = url.find(',')?;
+    let header = &url[..comma];
+    if !header.contains("base64") {
+        return None;
+    }
+    BASE64.decode(url[comma + 1..].trim()).ok()
+}
+
+fn decode_krilla_image(bytes: &[u8]) -> Result<(Image, u32, u32), String> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        if let Ok(img) = Image::from_png(Data::from(bytes.to_vec()), false) {
+            let (w, h) = img.size();
+            return Ok((img, w, h));
+        }
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        if let Ok(img) = Image::from_jpeg(Data::from(bytes.to_vec()), false) {
+            let (w, h) = img.size();
+            return Ok((img, w, h));
+        }
+    }
+    let dyn_img = image::load_from_memory(bytes)
+        .map_err(|e| format!("Failed to decode embedded image: {e}"))?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut png_buf = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut png_buf, image::ImageFormat::Png)
+        .map_err(|e| format!("Failed to re-encode image to PNG: {e}"))?;
+    let img = Image::from_png(Data::from(png_buf.into_inner()), false)?;
+    Ok((img, w, h))
+}
+
+fn draw_image_at(surface: &mut Surface<'_>, img: Image, x: f32, y: f32, w: f32, h: f32) {
+    let Some(size) = Size::from_wh(w.max(0.5), h.max(0.5)) else {
+        return;
+    };
+    surface.push_transform(&Transform::from_translate(x, y));
+    surface.draw_image(img, size);
+    surface.pop();
+}
+
+fn make_document(pdfa_2b: bool, title: Option<&str>) -> Result<Document, String> {
+    let mut doc = if pdfa_2b {
+        let cfg = ConfigurationBuilder::new()
+            .with_archival_validator(Archival::A2_B)
+            .finish()
+            .map_err(|e| format!("PDF/A-2b configuration error: {e:?}"))?;
+        let settings = SerializeSettings {
+            configuration: cfg,
+            no_device_cs: true,
+            xmp_metadata: true,
+            ..Default::default()
+        };
+        Document::new_with(settings)
+    } else {
+        Document::new()
+    };
+
+    let mut meta = Metadata::new()
+        .creator("ralvah-office".to_string())
+        .producer("ralvah-office".to_string())
+        .creation_date(
+            DateTime::new(2026)
+                .month(1)
+                .day(1)
+                .hour(0)
+                .minute(0)
+                .second(0),
+        );
+    if let Some(t) = title {
+        if !t.trim().is_empty() {
+            meta = meta.title(t.trim().to_string());
+        }
+    }
+    if pdfa_2b {
+        meta = meta.document_id(Uuid::new_v4().to_string());
+    }
+    doc.set_metadata(meta);
+    Ok(doc)
+}
+
+fn finish_document(doc: Document) -> Result<Vec<u8>, String> {
+    doc.finish()
+        .map_err(|e| format!("Failed to finalize PDF document: {e:?}"))
+}
+
+// ---------------------------------------------------------------------------
+// RichText Layout & Renderer (DOCX / ODT / RTF / HTML / MD / TXT)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum LineItem {
+    Text {
+        text: String,
+        font: Arc<CachedFont>,
+        font_size_pt: f32,
+        width_pt: f32,
+        baseline_offset_pt: f32,
+        color: (u8, u8, u8),
+        bg_color: Option<(u8, u8, u8)>,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        strike: bool,
+        is_space: bool,
+    },
+    InlineImage {
+        image: Image,
+        w_pt: f32,
+        h_pt: f32,
+    },
+}
+
+#[derive(Clone)]
+struct LayoutLine {
+    items: Vec<LineItem>,
+    width_pt: f32,
+    ascent_pt: f32,
+    height_pt: f32,
+    is_last_in_para: bool,
+}
+
+fn heading_defaults(style: Option<&str>) -> (f32, bool, f32, f32) {
+    // (font_size_pt, bold, margin_top_pt, margin_bottom_pt)
+    match style {
+        Some("Heading1") => (18.0, true, 10.0, 4.5),
+        Some("Heading2") => (14.5, true, 8.5, 3.5),
+        Some("Heading3") => (12.0, true, 6.5, 2.5),
+        Some("Heading4") => (11.0, true, 5.0, 2.0),
+        _ => (10.5, false, 0.0, 5.0),
+    }
+}
+
+fn tokenize_run_text(text: &str) -> Vec<(String, bool)> {
+    // Returns (token, is_whitespace)
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut cur_ws: Option<bool> = None;
+
+    for ch in text.chars() {
+        let is_ws = ch == ' ' || ch == '\t' || ch == '\r';
+        if ch == '\t' {
+            if let Some(false) = cur_ws {
+                out.push((std::mem::take(&mut buf), false));
+            }
+            out.push(("    ".to_string(), true));
+            cur_ws = None;
+            continue;
+        }
+        if ch == '\r' {
+            continue;
+        }
+        match cur_ws {
+            Some(prev) if prev == is_ws => buf.push(ch),
+            Some(prev) => {
+                out.push((std::mem::take(&mut buf), prev));
+                buf.push(ch);
+                cur_ws = Some(is_ws);
+            }
+            None => {
+                buf.push(ch);
+                cur_ws = Some(is_ws);
+            }
+        }
+    }
+    if !buf.is_empty() {
+        out.push((buf, cur_ws.unwrap_or(false)));
+    }
+    out
+}
+
+fn layout_runs(
+    runs: &[DocxRun],
+    avail_w: f32,
+    default_size: f32,
+    default_bold: bool,
+    line_height_mult: f32,
+) -> Result<Vec<LayoutLine>, String> {
+    let max_w = avail_w.max(20.0);
+    let mut lines: Vec<LayoutLine> = Vec::new();
+    let mut cur_items: Vec<LineItem> = Vec::new();
+    let mut cur_w = 0.0f32;
+    let mut cur_ascent = default_size * 0.8;
+    let mut cur_descent = default_size * 0.25;
+
+    let finalize_line = |lines: &mut Vec<LayoutLine>,
+                         items: &mut Vec<LineItem>,
+                         cur_w: &mut f32,
+                         cur_ascent: &mut f32,
+                         cur_descent: &mut f32,
+                         is_last: bool| {
+        // Trim trailing whitespace on wrapped lines
+        if !is_last {
+            while let Some(LineItem::Text { is_space: true, width_pt, .. }) = items.last() {
+                *cur_w = (*cur_w - *width_pt).max(0.0);
+                items.pop();
+            }
+        }
+        let raw_h = *cur_ascent + *cur_descent;
+        let line_h = raw_h.max(default_size * 1.1) * line_height_mult.clamp(0.95, 2.5) / 1.15;
+        lines.push(LayoutLine {
+            items: std::mem::take(items),
+            width_pt: *cur_w,
+            ascent_pt: *cur_ascent,
+            height_pt: line_h.max(raw_h),
+            is_last_in_para: is_last,
+        });
+        *cur_w = 0.0;
+        *cur_ascent = default_size * 0.8;
+        *cur_descent = default_size * 0.25;
+    };
+
+    for run in runs {
+        if let Some(ref url) = run.image_data_url {
+            if let Some(bytes) = decode_data_url(url) {
+                if let Ok((img, px_w, px_h)) = decode_krilla_image(&bytes) {
+                    let nat_w = (px_w as f32 * 0.75).max(1.0);
+                    let nat_h = (px_h as f32 * 0.75).max(1.0);
+                    let mut w_pt = run.image_w_pt.unwrap_or(nat_w).max(1.0);
+                    let mut h_pt = run.image_h_pt.unwrap_or_else(|| w_pt * (nat_h / nat_w)).max(1.0);
+                    if w_pt > max_w {
+                        let s = max_w / w_pt;
+                        w_pt *= s;
+                        h_pt *= s;
+                    }
+                    if !cur_items.is_empty() && cur_w + w_pt > max_w {
+                        finalize_line(&mut lines, &mut cur_items, &mut cur_w, &mut cur_ascent, &mut cur_descent, false);
+                    }
+                    cur_ascent = cur_ascent.max(h_pt);
+                    cur_w += w_pt;
+                    cur_items.push(LineItem::InlineImage { image: img, w_pt, h_pt });
+                    continue;
+                }
+            }
+        }
+
+        if run.text.is_empty() {
+            continue;
+        }
+
+        let bold = run.bold || default_bold;
+        let italic = run.italic;
+        let base_size = run.font_size_pt.unwrap_or(default_size).max(4.0);
+        let (eff_size, baseline_off) = if run.sup {
+            (base_size * 0.68, -base_size * 0.34)
+        } else if run.sub {
+            (base_size * 0.68, base_size * 0.2)
+        } else {
+            (base_size, 0.0)
+        };
+        let font = resolve_font(run.font_family.as_deref(), bold, italic)?;
+        let fm = font_metrics_pt(&font, eff_size);
+        let color = run
+            .color
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .unwrap_or((17, 24, 39));
+        let bg_color = run.bg_color.as_deref().and_then(parse_hex_rgb);
+
+        for (seg_idx, hard_seg) in run.text.split('\n').enumerate() {
+            if seg_idx > 0 {
+                finalize_line(&mut lines, &mut cur_items, &mut cur_w, &mut cur_ascent, &mut cur_descent, true);
+            }
+            for (tok, is_ws) in tokenize_run_text(hard_seg) {
+                let tw = measure_text_with_fallback(&tok, &font, eff_size, bold, italic);
+                if is_ws {
+                    if cur_items.is_empty() {
+                        continue;
+                    }
+                    if cur_w + tw > max_w {
+                        finalize_line(&mut lines, &mut cur_items, &mut cur_w, &mut cur_ascent, &mut cur_descent, false);
+                        continue;
+                    }
+                    cur_ascent = cur_ascent.max(fm.ascent - baseline_off.min(0.0));
+                    cur_descent = cur_descent.max(fm.descent + baseline_off.max(0.0));
+                    cur_w += tw;
+                    cur_items.push(LineItem::Text {
+                        text: tok,
+                        font: Arc::clone(&font),
+                        font_size_pt: eff_size,
+                        width_pt: tw,
+                        baseline_offset_pt: baseline_off,
+                        color,
+                        bg_color,
+                        bold,
+                        italic,
+                        underline: run.underline,
+                        strike: run.strike,
+                        is_space: true,
+                    });
+                    continue;
+                }
+
+                if !cur_items.is_empty() && cur_w + tw > max_w {
+                    finalize_line(&mut lines, &mut cur_items, &mut cur_w, &mut cur_ascent, &mut cur_descent, false);
+                }
+
+                // Character-break overly long single words
+                if tw > max_w {
+                    let mut chunk = String::new();
+                    let mut chunk_w = 0.0f32;
+                    for ch in tok.chars() {
+                        let cs = ch.to_string();
+                        let cw = measure_text_with_fallback(&cs, &font, eff_size, bold, italic);
+                        if !chunk.is_empty() && cur_w + chunk_w + cw > max_w {
+                            cur_ascent = cur_ascent.max(fm.ascent - baseline_off.min(0.0));
+                            cur_descent = cur_descent.max(fm.descent + baseline_off.max(0.0));
+                            cur_w += chunk_w;
+                            cur_items.push(LineItem::Text {
+                                text: std::mem::take(&mut chunk),
+                                font: Arc::clone(&font),
+                                font_size_pt: eff_size,
+                                width_pt: chunk_w,
+                                baseline_offset_pt: baseline_off,
+                                color,
+                                bg_color,
+                                bold,
+                                italic,
+                                underline: run.underline,
+                                strike: run.strike,
+                                is_space: false,
+                            });
+                            chunk_w = 0.0;
+                            finalize_line(&mut lines, &mut cur_items, &mut cur_w, &mut cur_ascent, &mut cur_descent, false);
+                        }
+                        chunk.push(ch);
+                        chunk_w += cw;
+                    }
+                    if !chunk.is_empty() {
+                        cur_ascent = cur_ascent.max(fm.ascent - baseline_off.min(0.0));
+                        cur_descent = cur_descent.max(fm.descent + baseline_off.max(0.0));
+                        cur_w += chunk_w;
+                        cur_items.push(LineItem::Text {
+                            text: chunk,
+                            font: Arc::clone(&font),
+                            font_size_pt: eff_size,
+                            width_pt: chunk_w,
+                            baseline_offset_pt: baseline_off,
+                            color,
+                            bg_color,
+                            bold,
+                            italic,
+                            underline: run.underline,
+                            strike: run.strike,
+                            is_space: false,
+                        });
+                    }
+                } else {
+                    cur_ascent = cur_ascent.max(fm.ascent - baseline_off.min(0.0));
+                    cur_descent = cur_descent.max(fm.descent + baseline_off.max(0.0));
+                    cur_w += tw;
+                    cur_items.push(LineItem::Text {
+                        text: tok,
+                        font: Arc::clone(&font),
+                        font_size_pt: eff_size,
+                        width_pt: tw,
+                        baseline_offset_pt: baseline_off,
+                        color,
+                        bg_color,
+                        bold,
+                        italic,
+                        underline: run.underline,
+                        strike: run.strike,
+                        is_space: false,
+                    });
+                }
+            }
+        }
+    }
+
+    if !cur_items.is_empty() {
+        finalize_line(&mut lines, &mut cur_items, &mut cur_w, &mut cur_ascent, &mut cur_descent, true);
+    }
+    Ok(lines)
+}
+
+fn draw_layout_line(
+    surface: &mut Surface<'_>,
+    line: &LayoutLine,
+    x_start: f32,
+    avail_w: f32,
+    top_y: f32,
+    align: Option<&str>,
+) {
+    let al = align.unwrap_or("left").to_lowercase();
+    let extra = (avail_w - line.width_pt).max(0.0);
+    let mut x = match al.as_str() {
+        "center" => x_start + extra * 0.5,
+        "right" => x_start + extra,
+        _ => x_start,
+    };
+
+    let space_count = if al == "justify" && !line.is_last_in_para {
+        line.items
+            .iter()
+            .filter(|it| matches!(it, LineItem::Text { is_space: true, .. }))
+            .count()
+    } else {
+        0
+    };
+    let justify_add = if space_count > 0 && extra > 0.5 && extra < avail_w * 0.45 {
+        extra / space_count as f32
+    } else {
+        0.0
+    };
+
+    let baseline_y = top_y + line.ascent_pt;
+
+    for item in &line.items {
+        match item {
+            LineItem::InlineImage { image, w_pt, h_pt } => {
+                draw_image_at(surface, image.clone(), x, baseline_y - *h_pt, *w_pt, *h_pt);
+                x += *w_pt;
+            }
+            LineItem::Text {
+                text,
+                font,
+                font_size_pt,
+                width_pt,
+                baseline_offset_pt,
+                color,
+                bg_color,
+                bold,
+                italic,
+                underline,
+                strike,
+                is_space,
+            } => {
+                let eff_w = *width_pt + if *is_space { justify_add } else { 0.0 };
+                let item_base = baseline_y + *baseline_offset_pt;
+                let fm = font_metrics_pt(font, *font_size_pt);
+                if let Some(bg) = *bg_color {
+                    fill_rect(
+                        surface,
+                        x,
+                        item_base - fm.ascent,
+                        eff_w,
+                        fm.ascent + fm.descent,
+                        bg,
+                        1.0,
+                    );
+                }
+                if !is_space || *underline || *strike {
+                    draw_text_line(surface, x, item_base, font, *font_size_pt, text, *color, *bold, *italic);
+                }
+                if *underline {
+                    draw_line(
+                        surface,
+                        x,
+                        item_base + fm.underline_pos,
+                        x + eff_w,
+                        item_base + fm.underline_pos,
+                        *color,
+                        fm.underline_thickness,
+                    );
+                }
+                if *strike {
+                    draw_line(
+                        surface,
+                        x,
+                        item_base - fm.strike_pos,
+                        x + eff_w,
+                        item_base - fm.strike_pos,
+                        *color,
+                        (fm.underline_thickness * 0.95).max(0.5),
+                    );
+                }
+                x += eff_w;
+            }
+        }
+    }
+}
+
+fn measure_blocks_height(blocks: &[DocxBlock], avail_w: f32) -> Result<f32, String> {
+    let mut total = 0.0f32;
+    for block in blocks {
+        match block {
+            DocxBlock::PageBreak => {}
+            DocxBlock::Paragraph {
+                style,
+                ordered,
+                margin_left_pt,
+                margin_top_pt,
+                margin_bottom_pt,
+                line_height,
+                is_divider,
+                runs,
+                ..
+            } => {
+                if *is_divider {
+                    total += 8.0 + margin_top_pt.unwrap_or(2.0) + margin_bottom_pt.unwrap_or(2.0);
+                    continue;
+                }
+                let (def_sz, def_b, def_mt, def_mb) = heading_defaults(*style);
+                let indent = margin_left_pt.unwrap_or(0.0) + if ordered.is_some() { 16.0 } else { 0.0 };
+                let lines = layout_runs(runs, (avail_w - indent).max(20.0), def_sz, def_b, line_height.unwrap_or(1.22))?;
+                let h = if lines.is_empty() {
+                    def_sz * 0.85
+                } else {
+                    lines.iter().map(|l| l.height_pt).sum()
+                };
+                total += margin_top_pt.unwrap_or(def_mt) + h + margin_bottom_pt.unwrap_or(def_mb);
+            }
+            DocxBlock::Callout { inner_html, .. } => {
+                let inner_blocks = parse_html_to_docx_blocks(inner_html);
+                let inner_h = measure_blocks_height(&inner_blocks, (avail_w - 20.0).max(20.0))?;
+                total += inner_h + 10.0 + 6.0;
+            }
+            DocxBlock::Table(tbl) => {
+                let col_widths = compute_table_col_widths(tbl, avail_w);
+                let grid = build_table_grid(tbl, col_widths.len());
+                let row_heights = compute_table_row_heights(&grid, &col_widths)?;
+                total += row_heights.iter().sum::<f32>() + 10.0;
+            }
+        }
+    }
+    Ok(total)
+}
+
+#[derive(Clone)]
+struct PlacedCell {
+    cell: DocxCell,
+    row: usize,
+    col: usize,
+    colspan: usize,
+    rowspan: usize,
+}
+
+fn build_table_grid(tbl: &DocxTableData, num_cols: usize) -> Vec<Vec<Option<PlacedCell>>> {
+    let nrows = tbl.rows.len();
+    let mut grid: Vec<Vec<Option<PlacedCell>>> = vec![vec![None; num_cols]; nrows];
+    let mut occupied: Vec<Vec<bool>> = vec![vec![false; num_cols]; nrows];
+
+    for (ri, row) in tbl.rows.iter().enumerate() {
+        let mut ci = 0usize;
+        for cell in row {
+            while ci < num_cols && occupied[ri][ci] {
+                ci += 1;
+            }
+            if ci >= num_cols {
+                break;
+            }
+            let cspan = cell.colspan.max(1).min(num_cols - ci);
+            let rspan = cell.rowspan.max(1).min(nrows - ri);
+            for rr in ri..(ri + rspan) {
+                for cc in ci..(ci + cspan) {
+                    occupied[rr][cc] = true;
+                }
+            }
+            grid[ri][ci] = Some(PlacedCell {
+                cell: cell.clone(),
+                row: ri,
+                col: ci,
+                colspan: cspan,
+                rowspan: rspan,
+            });
+            ci += cspan;
+        }
+    }
+    grid
+}
+
+fn compute_table_col_widths(tbl: &DocxTableData, avail_w: f32) -> Vec<f32> {
+    let max_cols = tbl
+        .rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.colspan.max(1)).sum::<usize>())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    if tbl.col_widths_pct.len() == max_cols {
+        let sum: f32 = tbl.col_widths_pct.iter().map(|p| p.max(1.0)).sum();
+        if sum > 0.0 {
+            return tbl
+                .col_widths_pct
+                .iter()
+                .map(|p| (p.max(1.0) / sum) * avail_w)
+                .collect();
+        }
+    }
+    vec![avail_w / max_cols as f32; max_cols]
+}
+
+fn measure_cell_height(cell: &DocxCell, cell_w: f32) -> Result<f32, String> {
+    let pad_x = 6.0;
+    let pad_y = 4.0;
+    let inner_w = (cell_w - pad_x * 2.0).max(16.0);
+    let content_h = if let Some(ref html) = cell.inner_html {
+        let blocks = parse_html_to_docx_blocks(html);
+        measure_blocks_height(&blocks, inner_w)?
+    } else {
+        let lines = layout_runs(&cell.runs, inner_w, 9.5, cell.is_header, 1.18)?;
+        if lines.is_empty() {
+            11.0
+        } else {
+            lines.iter().map(|l| l.height_pt).sum()
+        }
+    };
+    Ok((content_h + pad_y * 2.0).max(18.0))
+}
+
+fn compute_table_row_heights(
+    grid: &[Vec<Option<PlacedCell>>],
+    col_widths: &[f32],
+) -> Result<Vec<f32>, String> {
+    let nrows = grid.len();
+    let mut row_heights = vec![18.0f32; nrows];
+
+    // Single-row cells first
+    for ri in 0..nrows {
+        for pc in grid[ri].iter().flatten() {
+            if pc.rowspan == 1 {
+                let cw: f32 = col_widths[pc.col..(pc.col + pc.colspan)].iter().sum();
+                let ch = measure_cell_height(&pc.cell, cw)?;
+                if ch > row_heights[ri] {
+                    row_heights[ri] = ch;
+                }
+            }
+        }
+    }
+
+    // Multi-row cells
+    for ri in 0..nrows {
+        for pc in grid[ri].iter().flatten() {
+            if pc.rowspan > 1 {
+                let cw: f32 = col_widths[pc.col..(pc.col + pc.colspan)].iter().sum();
+                let ch = measure_cell_height(&pc.cell, cw)?;
+                let existing: f32 = row_heights[ri..(ri + pc.rowspan)].iter().sum();
+                if ch > existing {
+                    let add = (ch - existing) / pc.rowspan as f32;
+                    for rh in &mut row_heights[ri..(ri + pc.rowspan)] {
+                        *rh += add;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(row_heights)
+}
+
+fn draw_header_footer(
+    surface: &mut Surface<'_>,
+    page_w: f32,
+    page_h: f32,
+    margin_l: f32,
+    margin_r: f32,
+    header_text: Option<&str>,
+    footer_text: Option<&str>,
+) {
+    let Ok(font) = resolve_font(Some("Arial"), false, false) else {
+        return;
+    };
+    let gray = (100, 116, 139);
+    let avail_w = (page_w - margin_l - margin_r).max(60.0);
+
+    if let Some(ht) = header_text {
+        let trimmed = ht.trim();
+        if !trimmed.is_empty() {
+            draw_text_line(surface, margin_l, 24.0, &font, 8.5, trimmed, gray, false, false);
+            draw_line(surface, margin_l, 29.0, margin_l + avail_w, 29.0, (226, 232, 240), 0.5);
+        }
+    }
+    if let Some(ft) = footer_text {
+        let trimmed = ft.trim();
+        if !trimmed.is_empty() {
+            let y = page_h - 18.0;
+            draw_line(surface, margin_l, y - 9.0, margin_l + avail_w, y - 9.0, (226, 232, 240), 0.5);
+            draw_text_line(surface, margin_l, y, &font, 8.5, trimmed, gray, false, false);
+        }
+    }
+}
+
+struct RichTextRenderer {
+    doc: Document,
+    page_w: f32,
+    page_h: f32,
+    margin_l: f32,
+    margin_r: f32,
+    margin_t: f32,
+    margin_b: f32,
+    header_text: Option<String>,
+    footer_text: Option<String>,
+    ordered_counter: usize,
+}
+
+impl RichTextRenderer {
+    fn new(
+        page_meta: Option<&PageLayoutMeta>,
+        header_text: Option<String>,
+        footer_text: Option<String>,
+        pdfa_2b: bool,
+        title: Option<&str>,
+    ) -> Result<Self, String> {
+        let default_meta = PageLayoutMeta::default();
+        let meta = page_meta.unwrap_or(&default_meta);
+        let page_w = if meta.width_pt > 100.0 { meta.width_pt } else { A4_W_PT };
+        let page_h = if meta.height_pt > 100.0 { meta.height_pt } else { A4_H_PT };
+        let margin_l = meta.margin_left_pt.clamp(14.0, page_w * 0.35);
+        let margin_r = meta.margin_right_pt.clamp(14.0, page_w * 0.35);
+        let margin_t = meta.margin_top_pt.clamp(14.0, page_h * 0.3);
+        let margin_b = meta.margin_bottom_pt.clamp(14.0, page_h * 0.3);
+        let doc = make_document(pdfa_2b, title)?;
+        Ok(Self {
+            doc,
+            page_w,
+            page_h,
+            margin_l,
+            margin_r,
+            margin_t,
+            margin_b,
+            header_text,
+            footer_text,
+            ordered_counter: 0,
+        })
+    }
+
+    fn content_w(&self) -> f32 {
+        (self.page_w - self.margin_l - self.margin_r).max(60.0)
+    }
+
+    fn bottom_limit(&self) -> f32 {
+        self.page_h - self.margin_b
+    }
+
+    fn render_blocks(&mut self, blocks: &[DocxBlock]) -> Result<Vec<u8>, String> {
+        let content_w = self.content_w();
+        let bottom_limit = self.bottom_limit();
+        let content_x = self.margin_l;
+        let settings = PageSettings::from_wh(self.page_w, self.page_h)
+            .ok_or_else(|| "Invalid page dimensions".to_string())?;
+
+        // Build per-page drawing commands by tracking cursor & flushing pages explicitly
+        let mut page = self.doc.start_page_with(settings.clone());
+        let mut surface = page.surface();
+        draw_header_footer(
+            &mut surface,
+            self.page_w,
+            self.page_h,
+            self.margin_l,
+            self.margin_r,
+            self.header_text.as_deref(),
+            self.footer_text.as_deref(),
+        );
+        let mut cursor_y = self.margin_t;
+
+        // Macro-like closure to advance page cleanly
+        macro_rules! new_page {
+            () => {{
+                surface.finish();
+                page.finish();
+                page = self.doc.start_page_with(settings.clone());
+                surface = page.surface();
+                draw_header_footer(
+                    &mut surface,
+                    self.page_w,
+                    self.page_h,
+                    self.margin_l,
+                    self.margin_r,
+                    self.header_text.as_deref(),
+                    self.footer_text.as_deref(),
+                );
+                cursor_y = self.margin_t;
+            }};
+        }
+
+        for block in blocks {
+            match block {
+                DocxBlock::PageBreak => {
+                    self.ordered_counter = 0;
+                    new_page!();
+                }
+                DocxBlock::Paragraph {
+                    style,
+                    ordered,
+                    align,
+                    bg_color,
+                    margin_left_pt,
+                    margin_top_pt,
+                    margin_bottom_pt,
+                    line_height,
+                    is_divider,
+                    runs,
+                } => {
+                    if *ordered == Some(true) {
+                        self.ordered_counter += 1;
+                    } else {
+                        self.ordered_counter = 0;
+                    }
+
+                    if *is_divider {
+                        let mt = margin_top_pt.unwrap_or(4.0);
+                        let mb = margin_bottom_pt.unwrap_or(4.0);
+                        if cursor_y + mt + 4.0 + mb > bottom_limit && cursor_y > self.margin_t + 1.0 {
+                            new_page!();
+                        }
+                        cursor_y += mt + 2.0;
+                        draw_line(&mut surface, content_x, cursor_y, content_x + content_w, cursor_y, (203, 213, 225), 0.8);
+                        cursor_y += 2.0 + mb;
+                        continue;
+                    }
+
+                    let (def_sz, def_b, def_mt, def_mb) = heading_defaults(*style);
+                    let mt = margin_top_pt.unwrap_or(def_mt);
+                    let mb = margin_bottom_pt.unwrap_or(def_mb);
+                    let extra_ml = margin_left_pt.unwrap_or(0.0);
+                    let list_indent = if ordered.is_some() { 16.0 } else { 0.0 };
+                    let p_x = content_x + extra_ml + list_indent;
+                    let p_w = (content_w - extra_ml - list_indent).max(30.0);
+                    let lines = layout_runs(runs, p_w, def_sz, def_b, line_height.unwrap_or(1.22))?;
+
+                    cursor_y += mt;
+                    if lines.is_empty() {
+                        let empty_h = def_sz * 0.8;
+                        if cursor_y + empty_h > bottom_limit && cursor_y > self.margin_t + 1.0 {
+                            new_page!();
+                        }
+                        cursor_y += empty_h + mb;
+                        continue;
+                    }
+
+                    let bg_rgb = bg_color.as_deref().and_then(parse_hex_rgb);
+                    for (li, line) in lines.iter().enumerate() {
+                        if cursor_y + line.height_pt > bottom_limit && cursor_y > self.margin_t + 1.0 {
+                            new_page!();
+                        }
+                        if let Some(bg) = bg_rgb {
+                            fill_rect(&mut surface, content_x + extra_ml, cursor_y, content_w - extra_ml, line.height_pt, bg, 1.0);
+                        }
+                        if li == 0 {
+                            if let Some(is_ord) = *ordered {
+                                if let Ok(bf) = resolve_font(Some("Arial"), false, false) {
+                                    let marker = if is_ord {
+                                        format!("{}.", self.ordered_counter)
+                                    } else {
+                                        "•".to_string()
+                                    };
+                                    draw_text_line(
+                                        &mut surface,
+                                        content_x + extra_ml + 2.0,
+                                        cursor_y + line.ascent_pt,
+                                        &bf,
+                                        def_sz,
+                                        &marker,
+                                        (51, 65, 85),
+                                        false,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                        draw_layout_line(&mut surface, line, p_x, p_w, cursor_y, align.as_deref());
+                        cursor_y += line.height_pt;
+                    }
+                    cursor_y += mb;
+                }
+                DocxBlock::Callout {
+                    bg_color,
+                    border_color,
+                    border_width_pt,
+                    inner_html,
+                } => {
+                    self.ordered_counter = 0;
+                    let inner_blocks = parse_html_to_docx_blocks(inner_html);
+                    let pad_x = 10.0;
+                    let pad_y = 6.0;
+                    let inner_w = (content_w - pad_x * 2.0).max(30.0);
+                    let inner_h = (measure_blocks_height(&inner_blocks, inner_w)? - 2.0).max(12.0);
+                    let box_h = inner_h + pad_y * 2.0;
+
+                    if cursor_y + box_h > bottom_limit && cursor_y > self.margin_t + 1.0 && box_h < (bottom_limit - self.margin_t) {
+                        new_page!();
+                    }
+
+                    let fill_rgb = bg_color.as_deref().and_then(parse_hex_rgb);
+                    let stroke_rgb = border_color.as_deref().and_then(parse_hex_rgb);
+                    fill_rounded_rect(
+                        &mut surface,
+                        content_x,
+                        cursor_y,
+                        content_w,
+                        box_h,
+                        4.0,
+                        fill_rgb,
+                        stroke_rgb,
+                        *border_width_pt,
+                    );
+                    render_blocks_in_box(
+                        &mut surface,
+                        &inner_blocks,
+                        content_x + pad_x,
+                        cursor_y + pad_y,
+                        inner_w,
+                    )?;
+                    cursor_y += box_h + 6.0;
+                }
+                DocxBlock::Table(tbl) => {
+                    self.ordered_counter = 0;
+                    if tbl.rows.is_empty() {
+                        continue;
+                    }
+                    let col_widths = compute_table_col_widths(tbl, content_w);
+                    let grid = build_table_grid(tbl, col_widths.len());
+                    let row_heights = compute_table_row_heights(&grid, &col_widths)?;
+                    let border_rgb = parse_hex_rgb(&tbl.border_color).unwrap_or((203, 213, 225));
+                    let bstyle = tbl.border_style.as_str();
+
+                    // Identify leading header rows to repeat on pagination
+                    let header_row_count = tbl
+                        .rows
+                        .iter()
+                        .take_while(|r| !r.is_empty() && r.iter().all(|c| c.is_header))
+                        .count();
+
+                    cursor_y += 3.0;
+                    for ri in 0..grid.len() {
+                        let rh = row_heights[ri];
+                        if cursor_y + rh > bottom_limit && cursor_y > self.margin_t + 1.0 {
+                            new_page!();
+                            // Repeat header rows on new page if we're past them
+                            if ri >= header_row_count {
+                                for hri in 0..header_row_count {
+                                    let hrh = row_heights[hri];
+                                    draw_table_row(
+                                        &mut surface,
+                                        &grid[hri],
+                                        &col_widths,
+                                        &row_heights,
+                                        hri,
+                                        content_x,
+                                        cursor_y,
+                                        bstyle,
+                                        border_rgb,
+                                    )?;
+                                    cursor_y += hrh;
+                                }
+                            }
+                        }
+
+                        draw_table_row(
+                            &mut surface,
+                            &grid[ri],
+                            &col_widths,
+                            &row_heights,
+                            ri,
+                            content_x,
+                            cursor_y,
+                            bstyle,
+                            border_rgb,
+                        )?;
+                        cursor_y += rh;
+                    }
+                    if bstyle == "horizontal" {
+                        draw_line(&mut surface, content_x, cursor_y, content_x + content_w, cursor_y, border_rgb, 0.7);
+                    }
+                    cursor_y += 6.0;
+                }
+            }
+        }
+
+        surface.finish();
+        page.finish();
+        finish_document(std::mem::replace(&mut self.doc, Document::new()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_table_row(
+    surface: &mut Surface<'_>,
+    row_cells: &[Option<PlacedCell>],
+    col_widths: &[f32],
+    row_heights: &[f32],
+    ri: usize,
+    table_x: f32,
+    row_y: f32,
+    border_style: &str,
+    border_rgb: (u8, u8, u8),
+) -> Result<(), String> {
+    let mut x = table_x;
+    for (ci, col_w) in col_widths.iter().enumerate() {
+        if let Some(Some(pc)) = row_cells.get(ci) {
+            let cw: f32 = col_widths[pc.col..(pc.col + pc.colspan)].iter().sum();
+            let ch: f32 = row_heights[pc.row..(pc.row + pc.rowspan)].iter().sum();
+
+            let fill_rgb = pc
+                .cell
+                .bg_color
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .or_else(|| if pc.cell.is_header { Some((241, 245, 249)) } else { None });
+            if let Some(bg) = fill_rgb {
+                fill_rect(surface, x, row_y, cw, ch, bg, 1.0);
+            }
+
+            let pad_x = 6.0;
+            let pad_y = 4.0;
+            let inner_w = (cw - pad_x * 2.0).max(16.0);
+            if let Some(ref html) = pc.cell.inner_html {
+                let inner_blocks = parse_html_to_docx_blocks(html);
+                render_blocks_in_box(surface, &inner_blocks, x + pad_x, row_y + pad_y, inner_w)?;
+            } else {
+                let lines = layout_runs(&pc.cell.runs, inner_w, 9.5, pc.cell.is_header, 1.18)?;
+                let mut cy = row_y + pad_y;
+                for line in &lines {
+                    draw_layout_line(surface, line, x + pad_x, inner_w, cy, pc.cell.align.as_deref());
+                    cy += line.height_pt;
+                }
+            }
+
+            match border_style {
+                "grid" => stroke_rect(surface, x, row_y, cw, ch, border_rgb, 0.55),
+                "horizontal" => {
+                    if ri == 0 {
+                        draw_line(surface, x, row_y, x + cw, row_y, border_rgb, 0.7);
+                    }
+                    draw_line(surface, x, row_y + ch, x + cw, row_y + ch, border_rgb, 0.55);
+                }
+                _ => {}
+            }
+        }
+        x += *col_w;
+    }
+    Ok(())
+}
+
+fn render_blocks_in_box(
+    surface: &mut Surface<'_>,
+    blocks: &[DocxBlock],
+    x: f32,
+    start_y: f32,
+    avail_w: f32,
+) -> Result<f32, String> {
+    let mut y = start_y;
+    let mut ord_counter = 0usize;
+
+    for block in blocks {
+        match block {
+            DocxBlock::PageBreak => {}
+            DocxBlock::Paragraph {
+                style,
+                ordered,
+                align,
+                bg_color,
+                margin_left_pt,
+                margin_top_pt,
+                margin_bottom_pt,
+                line_height,
+                is_divider,
+                runs,
+            } => {
+                if *ordered == Some(true) {
+                    ord_counter += 1;
+                } else {
+                    ord_counter = 0;
+                }
+                if *is_divider {
+                    y += 3.0;
+                    draw_line(surface, x, y, x + avail_w, y, (203, 213, 225), 0.7);
+                    y += 3.0;
+                    continue;
+                }
+                let (def_sz, def_b, def_mt, def_mb) = heading_defaults(*style);
+                let ml = margin_left_pt.unwrap_or(0.0);
+                let li_ind = if ordered.is_some() { 14.0 } else { 0.0 };
+                let lines = layout_runs(runs, (avail_w - ml - li_ind).max(16.0), def_sz, def_b, line_height.unwrap_or(1.18))?;
+                y += margin_top_pt.unwrap_or(def_mt * 0.6);
+                let bg_rgb = bg_color.as_deref().and_then(parse_hex_rgb);
+                for (li, line) in lines.iter().enumerate() {
+                    if let Some(bg) = bg_rgb {
+                        fill_rect(surface, x + ml, y, avail_w - ml, line.height_pt, bg, 1.0);
+                    }
+                    if li == 0 {
+                        if let Some(is_ord) = *ordered {
+                            if let Ok(bf) = resolve_font(Some("Arial"), false, false) {
+                                let marker = if is_ord { format!("{ord_counter}.") } else { "•".to_string() };
+                                draw_text_line(surface, x + ml, y + line.ascent_pt, &bf, def_sz, &marker, (51, 65, 85), false, false);
+                            }
+                        }
+                    }
+                    draw_layout_line(surface, line, x + ml + li_ind, (avail_w - ml - li_ind).max(16.0), y, align.as_deref());
+                    y += line.height_pt;
+                }
+                if lines.is_empty() {
+                    y += def_sz * 0.65;
+                }
+                y += margin_bottom_pt.unwrap_or(def_mb * 0.6);
+            }
+            DocxBlock::Callout { bg_color, border_color, border_width_pt, inner_html } => {
+                let inner_blocks = parse_html_to_docx_blocks(inner_html);
+                let inner_w = (avail_w - 14.0).max(16.0);
+                let ih = measure_blocks_height(&inner_blocks, inner_w)?;
+                fill_rounded_rect(
+                    surface,
+                    x,
+                    y,
+                    avail_w,
+                    ih + 10.0,
+                    3.0,
+                    bg_color.as_deref().and_then(parse_hex_rgb),
+                    border_color.as_deref().and_then(parse_hex_rgb),
+                    *border_width_pt,
+                );
+                render_blocks_in_box(surface, &inner_blocks, x + 7.0, y + 5.0, inner_w)?;
+                y += ih + 14.0;
+            }
+            DocxBlock::Table(tbl) => {
+                if !tbl.rows.is_empty() {
+                    let cw = compute_table_col_widths(tbl, avail_w);
+                    let grid = build_table_grid(tbl, cw.len());
+                    let rhs = compute_table_row_heights(&grid, &cw)?;
+                    let brgb = parse_hex_rgb(&tbl.border_color).unwrap_or((203, 213, 225));
+                    for ri in 0..grid.len() {
+                        draw_table_row(surface, &grid[ri], &cw, &rhs, ri, x, y, &tbl.border_style, brgb)?;
+                        y += rhs[ri];
+                    }
+                    y += 4.0;
+                }
+            }
+        }
+    }
+    Ok(y)
+}
+
+fn extract_docx_header_footer(docx_path: &str) -> (Option<String>, Option<String>) {
+    let Ok(file) = fs::File::open(docx_path) else {
+        return (None, None);
+    };
+    let Ok(mut zip) = ZipArchive::new(file) else {
+        return (None, None);
+    };
+    let read_plain = |zip: &mut ZipArchive<fs::File>, name: &str| -> Option<String> {
+        let mut xml = String::new();
+        zip.by_name(name).ok()?.read_to_string(&mut xml).ok()?;
+        let mut reader = XmlReader::from_str(&xml);
+        let mut buf = Vec::new();
+        let mut out = String::new();
+        let mut in_t = false;
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) if local_name(e.name().as_ref()) == b"t" => in_t = true,
+                Ok(Event::End(e)) if local_name(e.name().as_ref()) == b"t" => in_t = false,
+                Ok(Event::End(e)) if local_name(e.name().as_ref()) == b"p" => {
+                    if !out.ends_with(' ') && !out.is_empty() {
+                        out.push(' ');
+                    }
+                }
+                Ok(Event::Text(e)) if in_t => {
+                    if let Ok(t) = e.unescape() {
+                        out.push_str(&t);
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        let trimmed = out.trim().to_string();
+        if trimmed.is_empty() { None } else { Some(trimmed) }
+    };
+    let hdr = read_plain(&mut zip, "word/header1.xml");
+    let ftr = read_plain(&mut zip, "word/footer1.xml");
+    (hdr, ftr)
+}
+
+// ---------------------------------------------------------------------------
+// Spreadsheet Renderer (XLSX / XLS / ODS / CSV)
+// ---------------------------------------------------------------------------
+
+fn render_spreadsheet_to_pdf(sheets: &[SheetData], pdfa_2b: bool, title: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut doc = make_document(pdfa_2b, title)?;
+    let font_reg = resolve_font(Some("Arial"), false, false)?;
+    let font_bold = resolve_font(Some("Arial"), true, false)?;
+
+    let effective: Vec<SheetData> = if sheets.is_empty() {
+        vec![SheetData {
+            name: "Sheet1".to_string(),
+            rows: vec![vec!["(empty)".to_string()]],
+        }]
+    } else {
+        sheets.to_vec()
+    };
+
+    for sheet in &effective {
+        let max_cols = sheet.rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+        let (page_w, page_h) = if max_cols > 6 {
+            (A4_H_PT, A4_W_PT) // landscape
+        } else {
+            (A4_W_PT, A4_H_PT)
+        };
+        let margin = 36.0;
+        let content_w = page_w - margin * 2.0;
+        let bottom_limit = page_h - margin - 14.0;
+        let settings = PageSettings::from_wh(page_w, page_h)
+            .ok_or_else(|| "Invalid spreadsheet page dimensions".to_string())?;
+
+        // Smart column widths from content
+        let mut raw_widths = vec![42.0f32; max_cols];
+        for row in sheet.rows.iter().take(200) {
+            for (ci, val) in row.iter().enumerate() {
+                let w = (measure_text_with_fallback(val, &font_reg, 8.5, false, false) + 12.0).clamp(32.0, 220.0);
+                if w > raw_widths[ci] {
+                    raw_widths[ci] = w;
+                }
+            }
+        }
+        let raw_sum: f32 = raw_widths.iter().sum();
+        let col_widths: Vec<f32> = if raw_sum > 0.0 {
+            raw_widths.iter().map(|w| (w / raw_sum) * content_w).collect()
+        } else {
+            vec![content_w / max_cols as f32; max_cols]
+        };
+
+        let mut sheet_page = 1usize;
+        let mut page = doc.start_page_with(settings.clone());
+        let mut surface = page.surface();
+
+        let draw_sheet_chrome = |surface: &mut Surface<'_>, s_name: &str, p_num: usize| {
+            draw_text_line(surface, margin, margin + 12.0, &font_bold, 12.0, s_name, (15, 23, 42), true, false);
+            draw_line(surface, margin, margin + 18.0, margin + content_w, margin + 18.0, (59, 130, 246), 1.2);
+            let footer = format!("{s_name} — Page {p_num}");
+            draw_text_line(surface, margin, page_h - 16.0, &font_reg, 8.0, &footer, (100, 116, 139), false, false);
+        };
+
+        draw_sheet_chrome(&mut surface, &sheet.name, sheet_page);
+        let mut cursor_y = margin + 26.0;
+
+        let draw_row = |surface: &mut Surface<'_>, row: &[String], ri: usize, y: f32| -> Result<f32, String> {
+            let is_header = ri == 0;
+            let f_size = 8.5;
+            let mut cell_lines: Vec<Vec<LayoutLine>> = Vec::with_capacity(max_cols);
+            let mut max_h = 16.0f32;
+            for ci in 0..max_cols {
+                let text = row.get(ci).map(|s| s.as_str()).unwrap_or("");
+                let run = DocxRun {
+                    text: text.to_string(),
+                    bold: is_header,
+                    font_size_pt: Some(f_size),
+                    color: Some(if is_header { "0F172A".to_string() } else { "1E293B".to_string() }),
+                    ..Default::default()
+                };
+                let lines = layout_runs(&[run], (col_widths[ci] - 8.0).max(12.0), f_size, is_header, 1.15)?;
+                let h = lines.iter().map(|l| l.height_pt).sum::<f32>() + 6.0;
+                if h > max_h {
+                    max_h = h;
+                }
+                cell_lines.push(lines);
+            }
+
+            let mut x = margin;
+            for ci in 0..max_cols {
+                let cw = col_widths[ci];
+                if is_header {
+                    fill_rect(surface, x, y, cw, max_h, (239, 246, 255), 1.0);
+                } else if ri % 2 == 0 {
+                    fill_rect(surface, x, y, cw, max_h, (248, 250, 252), 1.0);
+                }
+                stroke_rect(surface, x, y, cw, max_h, (203, 213, 225), 0.45);
+                let text = row.get(ci).map(|s| s.trim()).unwrap_or("");
+                let is_num = !is_header && !text.is_empty() && text.replace([',', '$', '%', ' '], "").parse::<f64>().is_ok();
+                let align = if is_num { Some("right") } else { Some("left") };
+                let mut cy = y + 3.0;
+                for line in &cell_lines[ci] {
+                    draw_layout_line(surface, line, x + 4.0, (cw - 8.0).max(12.0), cy, align);
+                    cy += line.height_pt;
+                }
+                x += cw;
+            }
+            Ok(max_h)
+        };
+
+        for (ri, row) in sheet.rows.iter().enumerate() {
+            // Estimate height first
+            let mut est_h = 16.0f32;
+            for ci in 0..max_cols {
+                let text = row.get(ci).map(|s| s.as_str()).unwrap_or("");
+                let w = measure_text_with_fallback(text, &font_reg, 8.5, ri == 0, false);
+                let lines = (w / (col_widths[ci] - 8.0).max(12.0)).ceil().max(1.0);
+                est_h = est_h.max(lines * 10.5 + 6.0);
+            }
+            if cursor_y + est_h > bottom_limit && ri > 0 {
+                surface.finish();
+                page.finish();
+                sheet_page += 1;
+                page = doc.start_page_with(settings.clone());
+                surface = page.surface();
+                draw_sheet_chrome(&mut surface, &sheet.name, sheet_page);
+                cursor_y = margin + 26.0;
+                if let Some(hdr) = sheet.rows.first() {
+                    let hh = draw_row(&mut surface, hdr, 0, cursor_y)?;
+                    cursor_y += hh;
+                }
+            }
+            let rh = draw_row(&mut surface, row, ri, cursor_y)?;
+            cursor_y += rh;
+        }
+
+        surface.finish();
+        page.finish();
+    }
+
+    finish_document(doc)
+}
+
+// ---------------------------------------------------------------------------
+// Visual PPTX & ODP Parser + Renderer
+// ---------------------------------------------------------------------------
+
+struct SlideRun {
+    text: String,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    font_size_pt: f32,
+    font_family: Option<String>,
+    color: (u8, u8, u8),
+}
+
+struct SlidePara {
+    align: String,
+    bullet: Option<String>,
+    runs: Vec<SlideRun>,
+}
+
+enum SlideVisualEl {
+    Shape {
+        x_pt: f32,
+        y_pt: f32,
+        w_pt: f32,
+        h_pt: f32,
+        fill_rgb: Option<(u8, u8, u8)>,
+        stroke_rgb: Option<(u8, u8, u8)>,
+        stroke_w: f32,
+        inset_l: f32,
+        inset_t: f32,
+        inset_r: f32,
+        paras: Vec<SlidePara>,
+    },
+    Picture {
+        x_pt: f32,
+        y_pt: f32,
+        w_pt: f32,
+        h_pt: f32,
+        bytes: Vec<u8>,
+    },
+}
+
+struct VisualSlide {
+    bg_rgb: Option<(u8, u8, u8)>,
+    elements: Vec<SlideVisualEl>,
+}
+
+struct VisualPresentation {
+    width_pt: f32,
+    height_pt: f32,
+    slides: Vec<VisualSlide>,
+}
+
+fn parse_theme_colors(xml: &str) -> HashMap<String, (u8, u8, u8)> {
+    let mut map = HashMap::new();
+    let mut reader = XmlReader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut cur_slot: Option<String> = None;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let ln = String::from_utf8_lossy(local_name(e.name().as_ref())).to_string();
+                match ln.as_str() {
+                    "dk1" | "lt1" | "dk2" | "lt2" | "accent1" | "accent2" | "accent3"
+                    | "accent4" | "accent5" | "accent6" | "hlink" | "folHlink" => {
+                        cur_slot = Some(ln);
+                    }
+                    "srgbClr" => {
+                        if let (Some(slot), Some(val)) = (&cur_slot, attr_value_by_local(&e, b"val")) {
+                            if let Some(rgb) = parse_hex_rgb(&val) {
+                                map.insert(slot.clone(), rgb);
+                            }
+                        }
+                    }
+                    "sysClr" => {
+                        if let (Some(slot), Some(val)) = (&cur_slot, attr_value_by_local(&e, b"lastClr")) {
+                            if let Some(rgb) = parse_hex_rgb(&val) {
+                                map.insert(slot.clone(), rgb);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let ln = String::from_utf8_lossy(local_name(e.name().as_ref())).to_string();
+                if ln == "srgbClr" {
+                    if let (Some(slot), Some(val)) = (&cur_slot, attr_value_by_local(&e, b"val")) {
+                        if let Some(rgb) = parse_hex_rgb(&val) {
+                            map.insert(slot.clone(), rgb);
+                        }
+                    }
+                } else if ln == "sysClr" {
+                    if let (Some(slot), Some(val)) = (&cur_slot, attr_value_by_local(&e, b"lastClr")) {
+                        if let Some(rgb) = parse_hex_rgb(&val) {
+                            map.insert(slot.clone(), rgb);
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let ln = String::from_utf8_lossy(local_name(e.name().as_ref())).to_string();
+                if cur_slot.as_deref() == Some(ln.as_str()) {
+                    cur_slot = None;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    map
+}
+
+fn resolve_scheme_color(name: &str, theme: &HashMap<String, (u8, u8, u8)>) -> Option<(u8, u8, u8)> {
+    let key = match name {
+        "tx1" => "dk1",
+        "bg1" => "lt1",
+        "tx2" => "dk2",
+        "bg2" => "lt2",
+        other => other,
+    };
+    theme.get(key).copied()
+}
+
+fn parse_pptx_rels_map(xml: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut reader = XmlReader::from_str(xml);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if local_name(e.name().as_ref()) == b"Relationship" => {
+                if let (Some(id), Some(target)) = (
+                    attr_value_by_local(&e, b"Id"),
+                    attr_value_by_local(&e, b"Target"),
+                ) {
+                    map.insert(id, target);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    map
+}
+
+fn parse_pptx_visual_slides(path: &str) -> Result<VisualPresentation, String> {
+    let file = fs::File::open(path).map_err(|e| format!("Failed to open PPTX '{path}': {e}"))?;
+    let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid PPTX archive '{path}': {e}"))?;
+
+    // Slide dimensions from ppt/presentation.xml
+    let (mut width_pt, mut height_pt) = (960.0f32, 540.0f32);
+    if let Ok(mut entry) = zip.by_name("ppt/presentation.xml") {
+        let mut xml = String::new();
+        let _ = entry.read_to_string(&mut xml);
+        let mut r = XmlReader::from_str(&xml);
+        let mut buf = Vec::new();
+        loop {
+            match r.read_event_into(&mut buf) {
+                Ok(Event::Empty(e)) | Ok(Event::Start(e)) if local_name(e.name().as_ref()) == b"sldSz" => {
+                    if let (Some(cx), Some(cy)) = (attr_value_by_local(&e, b"cx"), attr_value_by_local(&e, b"cy")) {
+                        if let (Ok(cxn), Ok(cyn)) = (cx.parse::<f32>(), cy.parse::<f32>()) {
+                            if cxn > 10_000.0 && cyn > 10_000.0 {
+                                width_pt = cxn / EMU_PER_PT;
+                                height_pt = cyn / EMU_PER_PT;
+                            }
+                        }
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    // Theme colors
+    let theme = if let Ok(mut entry) = zip.by_name("ppt/theme/theme1.xml") {
+        let mut xml = String::new();
+        let _ = entry.read_to_string(&mut xml);
+        parse_theme_colors(&xml)
+    } else {
+        HashMap::new()
+    };
+
+    // Ordered slides
+    let mut slide_entries: BTreeMap<usize, String> = BTreeMap::new();
+    for i in 0..zip.len() {
+        if let Ok(entry) = zip.by_index(i) {
+            let name = entry.name().to_string();
+            if let Some(rest) = name.strip_prefix("ppt/slides/slide").and_then(|s| s.strip_suffix(".xml")) {
+                if let Ok(n) = rest.parse::<usize>() {
+                    slide_entries.insert(n, name);
+                }
+            }
+        }
+    }
+
+    let mut slides = Vec::new();
+    for (num, slide_path) in slide_entries {
+        let rels_path = format!("ppt/slides/_rels/slide{num}.xml.rels");
+        let rels = if let Ok(mut entry) = zip.by_name(&rels_path) {
+            let mut s = String::new();
+            let _ = entry.read_to_string(&mut s);
+            parse_pptx_rels_map(&s)
+        } else {
+            HashMap::new()
+        };
+
+        let mut xml = String::new();
+        zip.by_name(&slide_path)
+            .map_err(|e| format!("Failed reading {slide_path}: {e}"))?
+            .read_to_string(&mut xml)
+            .map_err(|e| format!("Failed decoding {slide_path}: {e}"))?;
+
+        let mut reader = XmlReader::from_str(&xml);
+        reader.config_mut().trim_text(false);
+        let mut buf = Vec::new();
+
+        let mut bg_rgb: Option<(u8, u8, u8)> = None;
+        let mut elements: Vec<SlideVisualEl> = Vec::new();
+
+        let mut in_bg = false;
+        let mut in_sp = false;
+        let mut in_pic = false;
+        let mut in_sppr = false;
+        let mut in_ln = false;
+        let mut in_txbody = false;
+        let mut in_p = false;
+        let mut in_r = false;
+        let mut in_t = false;
+        let mut in_solid_fill = false;
+        let mut fill_target = 0u8; // 1=bg, 2=shape fill, 3=shape stroke, 4=run text color
+
+        let mut ph_type: Option<String> = None;
+        let mut box_xy = (0.0f32, 0.0f32);
+        let mut box_wh = (0.0f32, 0.0f32);
+        let mut has_xfrm = false;
+        let mut sh_fill: Option<(u8, u8, u8)> = None;
+        let mut sh_stroke: Option<(u8, u8, u8)> = None;
+        let mut sh_stroke_w = 0.75f32;
+        let mut sh_insets: Option<(f32, f32, f32, f32)> = None;
+        let mut pic_rid: Option<String> = None;
+        let mut paras: Vec<SlidePara> = Vec::new();
+        let mut cur_para = SlidePara {
+            align: "left".to_string(),
+            bullet: None,
+            runs: Vec::new(),
+        };
+        let mut cur_run = SlideRun {
+            text: String::new(),
+            bold: false,
+            italic: false,
+            underline: false,
+            font_size_pt: 14.0,
+            font_family: None,
+            color: (17, 24, 39),
+        };
+
+        let parse_color_attr = |e: &quick_xml::events::BytesStart<'_>, is_scheme: bool| -> Option<(u8, u8, u8)> {
+            let val = attr_value_by_local(e, b"val")?;
+            if is_scheme {
+                resolve_scheme_color(&val, &theme)
+            } else {
+                parse_hex_rgb(&val)
+            }
+        };
+
+        let assign_color = |target: u8,
+                            rgb: (u8, u8, u8),
+                            bg_rgb: &mut Option<(u8, u8, u8)>,
+                            sh_fill: &mut Option<(u8, u8, u8)>,
+                            sh_stroke: &mut Option<(u8, u8, u8)>,
+                            cur_run: &mut SlideRun| {
+            match target {
+                1 => *bg_rgb = Some(rgb),
+                2 => *sh_fill = Some(rgb),
+                3 => *sh_stroke = Some(rgb),
+                4 => cur_run.color = rgb,
+                _ => {}
+            }
+        };
+
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
+                    b"bg" => in_bg = true,
+                    b"sp" => {
+                        in_sp = true;
+                        ph_type = None;
+                        has_xfrm = false;
+                        box_xy = (0.0, 0.0);
+                        box_wh = (0.0, 0.0);
+                        sh_fill = None;
+                        sh_stroke = None;
+                        sh_stroke_w = 0.75;
+                        sh_insets = None;
+                        paras.clear();
+                    }
+                    b"pic" => {
+                        in_pic = true;
+                        has_xfrm = false;
+                        box_xy = (0.0, 0.0);
+                        box_wh = (0.0, 0.0);
+                        pic_rid = None;
+                    }
+                    b"ph" if in_sp => {
+                        ph_type = attr_value_by_local(&e, b"type");
+                    }
+                    b"spPr" if in_sp || in_pic => in_sppr = true,
+                    b"ln" if in_sppr => {
+                        in_ln = true;
+                        if let Some(w) = attr_value_by_local(&e, b"w") {
+                            if let Ok(wn) = w.parse::<f32>() {
+                                sh_stroke_w = (wn / EMU_PER_PT).max(0.25);
+                            }
+                        }
+                    }
+                    b"solidFill" => {
+                        in_solid_fill = true;
+                        fill_target = if in_r {
+                            4
+                        } else if in_ln {
+                            3
+                        } else if in_sppr && in_sp {
+                            2
+                        } else if in_bg {
+                            1
+                        } else {
+                            0
+                        };
+                    }
+                    b"srgbClr" if in_solid_fill => {
+                        if let Some(rgb) = parse_color_attr(&e, false) {
+                            assign_color(fill_target, rgb, &mut bg_rgb, &mut sh_fill, &mut sh_stroke, &mut cur_run);
+                        }
+                    }
+                    b"schemeClr" if in_solid_fill => {
+                        if let Some(rgb) = parse_color_attr(&e, true) {
+                            assign_color(fill_target, rgb, &mut bg_rgb, &mut sh_fill, &mut sh_stroke, &mut cur_run);
+                        }
+                    }
+                    b"txBody" if in_sp => in_txbody = true,
+                    b"p" if in_txbody => {
+                        in_p = true;
+                        cur_para = SlidePara {
+                            align: "left".to_string(),
+                            bullet: None,
+                            runs: Vec::new(),
+                        };
+                    }
+                    b"bodyPr" if in_txbody => {
+                        let l = attr_value_by_local(&e, b"lIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                        let t = attr_value_by_local(&e, b"tIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                        let r = attr_value_by_local(&e, b"rIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                        let b = attr_value_by_local(&e, b"bIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                        if l.is_some() || t.is_some() || r.is_some() || b.is_some() {
+                            sh_insets = Some((l.unwrap_or(0.0), t.unwrap_or(0.0), r.unwrap_or(0.0), b.unwrap_or(0.0)));
+                        }
+                    }
+                    b"pPr" if in_p => {
+                        if let Some(a) = attr_value_by_local(&e, b"algn") {
+                            cur_para.align = match a.as_str() {
+                                "ctr" => "center".to_string(),
+                                "r" => "right".to_string(),
+                                "just" => "justify".to_string(),
+                                _ => "left".to_string(),
+                            };
+                        }
+                    }
+                    b"r" if in_p => {
+                        in_r = true;
+                        let is_title = matches!(ph_type.as_deref(), Some("title") | Some("ctrTitle"));
+                        cur_run = SlideRun {
+                            text: String::new(),
+                            bold: is_title,
+                            italic: false,
+                            underline: false,
+                            font_size_pt: if is_title { 28.0 } else { 16.0 },
+                            font_family: None,
+                            color: (17, 24, 39),
+                        };
+                    }
+                    b"rPr" if in_r => {
+                        if let Some(b) = attr_value_by_local(&e, b"b") {
+                            cur_run.bold = b == "1" || b.eq_ignore_ascii_case("true");
+                        }
+                        if let Some(it) = attr_value_by_local(&e, b"i") {
+                            cur_run.italic = it == "1" || it.eq_ignore_ascii_case("true");
+                        }
+                        if let Some(u) = attr_value_by_local(&e, b"u") {
+                            cur_run.underline = u != "none" && u != "0";
+                        }
+                        if let Some(sz) = attr_value_by_local(&e, b"sz") {
+                            if let Ok(szn) = sz.parse::<f32>() {
+                                if szn > 100.0 {
+                                    cur_run.font_size_pt = szn / 100.0;
+                                }
+                            }
+                        }
+                    }
+                    b"t" if in_r => in_t = true,
+                    _ => {}
+                },
+                Ok(Event::Empty(e)) => match local_name(e.name().as_ref()) {
+                    b"bodyPr" if in_txbody => {
+                        let l = attr_value_by_local(&e, b"lIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                        let t = attr_value_by_local(&e, b"tIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                        let r = attr_value_by_local(&e, b"rIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                        let b = attr_value_by_local(&e, b"bIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                        if l.is_some() || t.is_some() || r.is_some() || b.is_some() {
+                            sh_insets = Some((l.unwrap_or(0.0), t.unwrap_or(0.0), r.unwrap_or(0.0), b.unwrap_or(0.0)));
+                        }
+                    }
+                    b"ph" if in_sp => ph_type = attr_value_by_local(&e, b"type"),
+                    b"off" if in_sppr => {
+                        has_xfrm = true;
+                        if let (Some(x), Some(y)) = (attr_value_by_local(&e, b"x"), attr_value_by_local(&e, b"y")) {
+                            if let (Ok(xn), Ok(yn)) = (x.parse::<f32>(), y.parse::<f32>()) {
+                                box_xy = (xn / EMU_PER_PT, yn / EMU_PER_PT);
+                            }
+                        }
+                    }
+                    b"ext" if in_sppr => {
+                        if let (Some(cx), Some(cy)) = (attr_value_by_local(&e, b"cx"), attr_value_by_local(&e, b"cy")) {
+                            if let (Ok(cxn), Ok(cyn)) = (cx.parse::<f32>(), cy.parse::<f32>()) {
+                                box_wh = (cxn / EMU_PER_PT, cyn / EMU_PER_PT);
+                            }
+                        }
+                    }
+                    b"blip" if in_pic => {
+                        pic_rid = attr_value_by_local(&e, b"embed");
+                    }
+                    b"noFill" if in_sppr => {
+                        if in_ln {
+                            sh_stroke = None;
+                        } else {
+                            sh_fill = None;
+                        }
+                    }
+                    b"srgbClr" if in_solid_fill => {
+                        if let Some(rgb) = parse_color_attr(&e, false) {
+                            assign_color(fill_target, rgb, &mut bg_rgb, &mut sh_fill, &mut sh_stroke, &mut cur_run);
+                        }
+                    }
+                    b"schemeClr" if in_solid_fill => {
+                        if let Some(rgb) = parse_color_attr(&e, true) {
+                            assign_color(fill_target, rgb, &mut bg_rgb, &mut sh_fill, &mut sh_stroke, &mut cur_run);
+                        }
+                    }
+                    b"bodyPr" if in_txbody => {
+                        let l = attr_value_by_local(&e, b"lIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                        let t = attr_value_by_local(&e, b"tIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                        let r = attr_value_by_local(&e, b"rIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                        let b = attr_value_by_local(&e, b"bIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                        if l.is_some() || t.is_some() || r.is_some() || b.is_some() {
+                            sh_insets = Some((l.unwrap_or(0.0), t.unwrap_or(0.0), r.unwrap_or(0.0), b.unwrap_or(0.0)));
+                        }
+                    }
+                    b"pPr" if in_p => {
+                        if let Some(a) = attr_value_by_local(&e, b"algn") {
+                            cur_para.align = match a.as_str() {
+                                "ctr" => "center".to_string(),
+                                "r" => "right".to_string(),
+                                "just" => "justify".to_string(),
+                                _ => "left".to_string(),
+                            };
+                        }
+                    }
+                    b"buChar" if in_p => {
+                        cur_para.bullet = attr_value_by_local(&e, b"char").or_else(|| Some("•".to_string()));
+                    }
+                    b"rPr" if in_r => {
+                        if let Some(b) = attr_value_by_local(&e, b"b") {
+                            cur_run.bold = b == "1" || b.eq_ignore_ascii_case("true");
+                        }
+                        if let Some(it) = attr_value_by_local(&e, b"i") {
+                            cur_run.italic = it == "1" || it.eq_ignore_ascii_case("true");
+                        }
+                        if let Some(u) = attr_value_by_local(&e, b"u") {
+                            cur_run.underline = u != "none" && u != "0";
+                        }
+                        if let Some(sz) = attr_value_by_local(&e, b"sz") {
+                            if let Ok(szn) = sz.parse::<f32>() {
+                                if szn > 100.0 {
+                                    cur_run.font_size_pt = szn / 100.0;
+                                }
+                            }
+                        }
+                    }
+                    b"latin" if in_r => {
+                        if let Some(tf) = attr_value_by_local(&e, b"typeface") {
+                            if !tf.starts_with('+') {
+                                cur_run.font_family = Some(tf);
+                            }
+                        }
+                    }
+                    b"br" if in_p => {
+                        cur_para.runs.push(SlideRun {
+                            text: "\n".to_string(),
+                            bold: false,
+                            italic: false,
+                            underline: false,
+                            font_size_pt: cur_run.font_size_pt,
+                            font_family: cur_run.font_family.clone(),
+                            color: cur_run.color,
+                        });
+                    }
+                    _ => {}
+                },
+                Ok(Event::Text(e)) if in_t => {
+                    if let Ok(t) = e.unescape() {
+                        cur_run.text.push_str(&t);
+                    }
+                }
+                Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
+                    b"bg" => in_bg = false,
+                    b"solidFill" => {
+                        in_solid_fill = false;
+                        fill_target = 0;
+                    }
+                    b"ln" => in_ln = false,
+                    b"spPr" => in_sppr = false,
+                    b"t" => in_t = false,
+                    b"r" if in_r => {
+                        if !cur_run.text.is_empty() {
+                            cur_para.runs.push(std::mem::replace(
+                                &mut cur_run,
+                                SlideRun {
+                                    text: String::new(),
+                                    bold: false,
+                                    italic: false,
+                                    underline: false,
+                                    font_size_pt: 14.0,
+                                    font_family: None,
+                                    color: (17, 24, 39),
+                                },
+                            ));
+                        }
+                        in_r = false;
+                    }
+                    b"p" if in_p => {
+                        paras.push(std::mem::replace(
+                            &mut cur_para,
+                            SlidePara {
+                                align: "left".to_string(),
+                                bullet: None,
+                                runs: Vec::new(),
+                            },
+                        ));
+                        in_p = false;
+                    }
+                    b"txBody" => in_txbody = false,
+                    b"sp" if in_sp => {
+                        if !has_xfrm || (box_wh.0 <= 1.0 && box_wh.1 <= 1.0) {
+                            match ph_type.as_deref() {
+                                Some("title") | Some("ctrTitle") => {
+                                    box_xy = (48.0, 36.0);
+                                    box_wh = (width_pt - 96.0, 84.0);
+                                }
+                                _ => {
+                                    box_xy = (48.0, 132.0);
+                                    box_wh = (width_pt - 96.0, height_pt - 172.0);
+                                }
+                            }
+                        }
+                        if sh_fill.is_some() || sh_stroke.is_some() || paras.iter().any(|p| !p.runs.is_empty()) {
+                            let (il, it, ir, _ib) = sh_insets.unwrap_or_else(|| {
+                                if sh_fill.is_some() || sh_stroke.is_some() {
+                                    (6.0, 4.0, 6.0, 4.0)
+                                } else {
+                                    (0.0, 0.0, 0.0, 0.0)
+                                }
+                            });
+                            elements.push(SlideVisualEl::Shape {
+                                x_pt: box_xy.0,
+                                y_pt: box_xy.1,
+                                w_pt: box_wh.0,
+                                h_pt: box_wh.1,
+                                fill_rgb: sh_fill,
+                                stroke_rgb: sh_stroke,
+                                stroke_w: sh_stroke_w,
+                                inset_l: il,
+                                inset_t: it,
+                                inset_r: ir,
+                                paras: std::mem::take(&mut paras),
+                            });
+                        }
+                        in_sp = false;
+                    }
+                    b"pic" if in_pic => {
+                        if let Some(rid) = pic_rid.take() {
+                            if let Some(target) = rels.get(&rid) {
+                                let clean = target.trim_start_matches("../").trim_start_matches('/');
+                                let zip_target = if clean.starts_with("ppt/") {
+                                    clean.to_string()
+                                } else {
+                                    format!("ppt/{clean}")
+                                };
+                                if let Ok(mut entry) = zip.by_name(&zip_target) {
+                                    let mut img_bytes = Vec::new();
+                                    if entry.read_to_end(&mut img_bytes).is_ok() && !img_bytes.is_empty() {
+                                        elements.push(SlideVisualEl::Picture {
+                                            x_pt: box_xy.0,
+                                            y_pt: box_xy.1,
+                                            w_pt: box_wh.0.max(10.0),
+                                            h_pt: box_wh.1.max(10.0),
+                                            bytes: img_bytes,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        in_pic = false;
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+
+        slides.push(VisualSlide { bg_rgb, elements });
+    }
+
+    Ok(VisualPresentation {
+        width_pt,
+        height_pt,
+        slides,
+    })
+}
+
+fn parse_odp_len_pt(raw: &str) -> f32 {
+    let s = raw.trim().to_lowercase();
+    if let Some(v) = s.strip_suffix("pt") {
+        v.trim().parse::<f32>().unwrap_or(0.0)
+    } else if let Some(v) = s.strip_suffix("cm") {
+        v.trim().parse::<f32>().unwrap_or(0.0) * 28.346_457
+    } else if let Some(v) = s.strip_suffix("mm") {
+        v.trim().parse::<f32>().unwrap_or(0.0) * 2.834_645_7
+    } else if let Some(v) = s.strip_suffix("in") {
+        v.trim().parse::<f32>().unwrap_or(0.0) * 72.0
+    } else {
+        s.parse::<f32>().unwrap_or(0.0)
+    }
+}
+
+fn parse_odp_visual_slides(path: &str) -> Result<VisualPresentation, String> {
+    let file = fs::File::open(path).map_err(|e| format!("Failed to open ODP '{path}': {e}"))?;
+    let mut zip = ZipArchive::new(file).map_err(|e| format!("Invalid ODP archive '{path}': {e}"))?;
+    let mut content_xml = String::new();
+    zip.by_name("content.xml")
+        .map_err(|e| format!("Missing content.xml in ODP: {e}"))?
+        .read_to_string(&mut content_xml)
+        .map_err(|e| format!("Failed decoding ODP content.xml: {e}"))?;
+
+    let mut slides = Vec::new();
+    let mut reader = XmlReader::from_str(&content_xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+
+    let mut in_page = false;
+    let mut in_frame = false;
+    let mut in_p = false;
+    let mut frame_xy = (36.0f32, 36.0f32);
+    let mut frame_wh = (720.0f32, 120.0f32);
+    let mut cur_els: Vec<SlideVisualEl> = Vec::new();
+    let mut cur_paras: Vec<SlidePara> = Vec::new();
+    let mut cur_text = String::new();
+    let mut pic_href: Option<String> = None;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
+                b"page" => {
+                    in_page = true;
+                    cur_els.clear();
+                }
+                b"frame" if in_page => {
+                    in_frame = true;
+                    frame_xy = (
+                        attr_value_by_local(&e, b"x").map(|v| parse_odp_len_pt(&v)).unwrap_or(36.0),
+                        attr_value_by_local(&e, b"y").map(|v| parse_odp_len_pt(&v)).unwrap_or(36.0),
+                    );
+                    frame_wh = (
+                        attr_value_by_local(&e, b"width").map(|v| parse_odp_len_pt(&v)).unwrap_or(720.0),
+                        attr_value_by_local(&e, b"height").map(|v| parse_odp_len_pt(&v)).unwrap_or(100.0),
+                    );
+                    cur_paras.clear();
+                    pic_href = None;
+                }
+                b"image" if in_frame => {
+                    pic_href = attr_value_by_local(&e, b"href");
+                }
+                b"p" if in_frame => {
+                    in_p = true;
+                    cur_text.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(e)) if in_frame && local_name(e.name().as_ref()) == b"image" => {
+                pic_href = attr_value_by_local(&e, b"href");
+            }
+            Ok(Event::Text(e)) if in_p => {
+                if let Ok(t) = e.unescape() {
+                    cur_text.push_str(&t);
+                }
+            }
+            Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
+                b"p" if in_p => {
+                    if !cur_text.trim().is_empty() {
+                        cur_paras.push(SlidePara {
+                            align: "left".to_string(),
+                            bullet: None,
+                            runs: vec![SlideRun {
+                                text: cur_text.trim().to_string(),
+                                bold: false,
+                                italic: false,
+                                underline: false,
+                                font_size_pt: 16.0,
+                                font_family: None,
+                                color: (17, 24, 39),
+                            }],
+                        });
+                    }
+                    in_p = false;
+                }
+                b"frame" if in_frame => {
+                    if let Some(href) = pic_href.take() {
+                        if let Ok(mut entry) = zip.by_name(&href) {
+                            let mut bytes = Vec::new();
+                            if entry.read_to_end(&mut bytes).is_ok() && !bytes.is_empty() {
+                                cur_els.push(SlideVisualEl::Picture {
+                                    x_pt: frame_xy.0,
+                                    y_pt: frame_xy.1,
+                                    w_pt: frame_wh.0.max(10.0),
+                                    h_pt: frame_wh.1.max(10.0),
+                                    bytes,
+                                });
+                            }
+                        }
+                    } else if !cur_paras.is_empty() {
+                        cur_els.push(SlideVisualEl::Shape {
+                            x_pt: frame_xy.0,
+                            y_pt: frame_xy.1,
+                            w_pt: frame_wh.0.max(20.0),
+                            h_pt: frame_wh.1.max(20.0),
+                            fill_rgb: None,
+                            stroke_rgb: None,
+                            stroke_w: 0.0,
+                            inset_l: 0.0,
+                            inset_t: 0.0,
+                            inset_r: 0.0,
+                            paras: std::mem::take(&mut cur_paras),
+                        });
+                    }
+                    in_frame = false;
+                }
+                b"page" if in_page => {
+                    slides.push(VisualSlide {
+                        bg_rgb: Some((255, 255, 255)),
+                        elements: std::mem::take(&mut cur_els),
+                    });
+                    in_page = false;
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Ok(VisualPresentation {
+        width_pt: 793.7,
+        height_pt: 446.5,
+        slides,
+    })
+}
+
+fn render_presentation_to_pdf(pres: &VisualPresentation, pdfa_2b: bool, title: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut doc = make_document(pdfa_2b, title)?;
+    let settings = PageSettings::from_wh(pres.width_pt.max(100.0), pres.height_pt.max(100.0))
+        .ok_or_else(|| "Invalid slide dimensions".to_string())?;
+
+    let slides = if pres.slides.is_empty() {
+        return Err("Presentation contains no slides".to_string());
+    } else {
+        &pres.slides
+    };
+
+    for slide in slides {
+        let mut page = doc.start_page_with(settings.clone());
+        let mut surface = page.surface();
+
+        if let Some(bg) = slide.bg_rgb {
+            fill_rect(&mut surface, 0.0, 0.0, pres.width_pt, pres.height_pt, bg, 1.0);
+        }
+
+        for el in &slide.elements {
+            match el {
+                SlideVisualEl::Picture { x_pt, y_pt, w_pt, h_pt, bytes } => {
+                    if let Ok((img, _, _)) = decode_krilla_image(bytes) {
+                        draw_image_at(&mut surface, img, *x_pt, *y_pt, *w_pt, *h_pt);
+                    }
+                }
+                SlideVisualEl::Shape { x_pt, y_pt, w_pt, h_pt, fill_rgb, stroke_rgb, stroke_w, inset_l, inset_t, inset_r, paras } => {
+                    if let Some(frgb) = *fill_rgb {
+                        fill_rect(&mut surface, *x_pt, *y_pt, *w_pt, *h_pt, frgb, 1.0);
+                    }
+                    if let Some(srgb) = *stroke_rgb {
+                        stroke_rect(&mut surface, *x_pt, *y_pt, *w_pt, *h_pt, srgb, (*stroke_w).max(0.5));
+                    }
+                    let mut cy = *y_pt + *inset_t;
+                    let inner_x = *x_pt + *inset_l;
+                    let inner_w = (*w_pt - *inset_l - *inset_r).max(20.0);
+                    let is_bare_textbox = fill_rgb.is_none() && stroke_rgb.is_none();
+                    for para in paras {
+                        if para.runs.is_empty() {
+                            cy += 8.0;
+                            continue;
+                        }
+                        let runs: Vec<DocxRun> = para
+                            .runs
+                            .iter()
+                            .map(|r| DocxRun {
+                                text: r.text.clone(),
+                                bold: r.bold,
+                                italic: r.italic,
+                                underline: r.underline,
+                                font_size_pt: Some(r.font_size_pt),
+                                font_family: r.font_family.clone(),
+                                color: Some(format!("{:02X}{:02X}{:02X}", r.color.0, r.color.1, r.color.2)),
+                                ..Default::default()
+                            })
+                            .collect();
+                        let def_sz = para.runs[0].font_size_pt;
+                        let bullet_indent = if para.bullet.is_some() { 14.0 } else { 0.0 };
+                        let mut wrap_w = (inner_w - bullet_indent).max(16.0);
+                        // Avoid spurious 1-word wrap on single-line bare textboxes when substituted
+                        // font metrics (e.g. Arial vs Helvetica) are slightly wider than box width.
+                        if is_bare_textbox && paras.len() == 1 && !para.runs.iter().any(|r| r.text.contains('\n')) {
+                            let nat_w: f32 = para
+                                .runs
+                                .iter()
+                                .map(|r| {
+                                    resolve_font(r.font_family.as_deref(), r.bold, r.italic)
+                                        .map(|f| measure_text_with_fallback(&r.text, &f, r.font_size_pt, r.bold, r.italic))
+                                        .unwrap_or(0.0)
+                                })
+                                .sum();
+                            if nat_w > wrap_w && nat_w <= wrap_w * 1.25 {
+                                wrap_w = nat_w.min((pres.width_pt - inner_x - bullet_indent - 6.0).max(wrap_w));
+                            }
+                        }
+                        let lines = layout_runs(&runs, wrap_w, def_sz, false, 1.18)?;
+                        for (li, line) in lines.iter().enumerate() {
+                            if li == 0 {
+                                if let Some(ref b) = para.bullet {
+                                    if let Ok(bf) = resolve_font(Some("Arial"), false, false) {
+                                        draw_text_line(&mut surface, inner_x, cy + line.ascent_pt, &bf, def_sz, b, para.runs[0].color, false, false);
+                                    }
+                                }
+                            }
+                            draw_layout_line(&mut surface, line, inner_x + bullet_indent, wrap_w, cy, Some(&para.align));
+                            cy += line.height_pt;
+                        }
+                        cy += 4.0;
+                    }
+                }
+            }
+        }
+
+        surface.finish();
+        page.finish();
+    }
+
+    finish_document(doc)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust PDF -> PDF/A-2b archival converter
+// ---------------------------------------------------------------------------
+
+fn render_pdf_bytes_to_pdfa(input_pdf_path: &str, title: Option<&str>) -> Result<Vec<u8>, String> {
+    let pdfium = bind_pdfium()?;
+    let src_doc = pdfium
+        .load_pdf_from_file(input_pdf_path, None)
+        .map_err(|e| format!("Failed to open PDF '{input_pdf_path}': {e}"))?;
+    let page_count = src_doc.pages().len();
+    if page_count == 0 {
+        return Err("Input PDF has no pages".to_string());
+    }
+    let mut page_sizes = Vec::with_capacity(page_count as usize);
+    for i in 0..page_count {
+        let src_page = src_doc
+            .pages()
+            .get(i)
+            .map_err(|e| format!("Failed to read page {}: {e}", i + 1))?;
+        page_sizes.push((src_page.width().value.max(72.0), src_page.height().value.max(72.0)));
+    }
+    drop(src_doc);
+
+    let tmp_dir = std::env::temp_dir().join(format!("ralvah_pdfa_img_{}", Uuid::new_v4()));
+    let tmp_dir_str = tmp_dir.to_string_lossy().to_string();
+    let img_paths = ralvah_pdf::pdf_to_images(input_pdf_path, &tmp_dir_str, "jpg", 200)?;
+
+    let mut out_doc = make_document(true, title)?;
+    for (idx, (w_pt, h_pt)) in page_sizes.into_iter().enumerate() {
+        let img_path = img_paths
+            .get(idx)
+            .ok_or_else(|| format!("Missing rendered image for page {}", idx + 1))?;
+        let jpeg_bytes = fs::read(img_path)
+            .map_err(|e| format!("Failed to read rendered page {}: {e}", idx + 1))?;
+        let img = Image::from_jpeg(Data::from(jpeg_bytes), false)?;
+
+        let settings = PageSettings::from_wh(w_pt, h_pt)
+            .ok_or_else(|| "Invalid page size for PDF/A-2b".to_string())?;
+        let mut page = out_doc.start_page_with(settings);
+        let mut surface = page.surface();
+        draw_image_at(&mut surface, img, 0.0, 0.0, w_pt, h_pt);
+        surface.finish();
+        page.finish();
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    finish_document(out_doc)
+}
+
+// ---------------------------------------------------------------------------
+// Public Native Conversion Entry Points
+// ---------------------------------------------------------------------------
+
+fn render_input_to_pdf_bytes(input_path: &str, pdfa_2b: bool) -> Result<Vec<u8>, String> {
+    if !Path::new(input_path).is_file() {
+        return Err(format!("File not found: '{input_path}'"));
+    }
+    let ext = file_ext_lower(input_path);
+    let title = Path::new(input_path).file_stem().and_then(|s| s.to_str());
+
+    match ext.as_str() {
+        "pdf" if pdfa_2b => render_pdf_bytes_to_pdfa(input_path, title),
+        "docx" => {
+            let (html, _plain, page_meta) = parse_docx_bytes(input_path)?;
+            let (hdr, ftr) = extract_docx_header_footer(input_path);
+            let blocks = parse_html_to_docx_blocks(&html);
+            let mut renderer = RichTextRenderer::new(page_meta.as_ref(), hdr, ftr, pdfa_2b, title)?;
+            renderer.render_blocks(&blocks)
+        }
+        "odt" => {
+            let (html, _plain, page_meta) = parse_odt_bytes(input_path)?;
+            let blocks = parse_html_to_docx_blocks(&html);
+            let mut renderer = RichTextRenderer::new(page_meta.as_ref(), None, None, pdfa_2b, title)?;
+            renderer.render_blocks(&blocks)
+        }
+        "rtf" => {
+            let (html, _plain, page_meta) = parse_rtf_bytes(input_path)?;
+            let blocks = parse_html_to_docx_blocks(&html);
+            let mut renderer = RichTextRenderer::new(page_meta.as_ref(), None, None, pdfa_2b, title)?;
+            renderer.render_blocks(&blocks)
+        }
+        "html" | "htm" => {
+            let raw = fs::read_to_string(input_path)
+                .map_err(|e| format!("Failed to read HTML '{input_path}': {e}"))?;
+            let script_re = regex::Regex::new(r"(?is)<script[^>]*>.*?</script>|<style[^>]*>.*?</style>").unwrap();
+            let safe = script_re.replace_all(&raw, "").to_string();
+            let body_re = regex::Regex::new(r"(?is)<body[^>]*>(.*?)</body>").unwrap();
+            let body = body_re
+                .captures(&safe)
+                .map(|c| c[1].trim().to_string())
+                .unwrap_or_else(|| safe.trim().to_string());
+            let blocks = parse_html_to_docx_blocks(&body);
+            let mut renderer = RichTextRenderer::new(None, None, None, pdfa_2b, title)?;
+            renderer.render_blocks(&blocks)
+        }
+        "md" | "markdown" => {
+            let raw = fs::read_to_string(input_path)
+                .map_err(|e| format!("Failed to read Markdown '{input_path}': {e}"))?;
+            let html = markdown_to_html(&raw);
+            let blocks = parse_html_to_docx_blocks(&html);
+            let mut renderer = RichTextRenderer::new(None, None, None, pdfa_2b, title)?;
+            renderer.render_blocks(&blocks)
+        }
+        "txt" => {
+            let raw = fs::read_to_string(input_path)
+                .map_err(|e| format!("Failed to read text file '{input_path}': {e}"))?;
+            let html = plain_text_to_html(&raw);
+            let blocks = parse_html_to_docx_blocks(&html);
+            let mut renderer = RichTextRenderer::new(None, None, None, pdfa_2b, title)?;
+            renderer.render_blocks(&blocks)
+        }
+        "xlsx" | "xls" | "ods" => {
+            if let EditableDocument::Spreadsheet { sheets, .. } = load_spreadsheet_calamine(input_path, &ext)? {
+                render_spreadsheet_to_pdf(&sheets, pdfa_2b, title)
+            } else {
+                Err("Unexpected document kind for spreadsheet".to_string())
+            }
+        }
+        "csv" => {
+            let mut rdr = csv::ReaderBuilder::new()
+                .has_headers(false)
+                .flexible(true)
+                .from_path(input_path)
+                .map_err(|e| format!("Failed to open CSV '{input_path}': {e}"))?;
+            let mut rows = Vec::new();
+            for rec in rdr.records() {
+                let record = rec.map_err(|e| format!("CSV parse error: {e}"))?;
+                rows.push(record.iter().map(|s| s.to_string()).collect());
+            }
+            let name = title.unwrap_or("Sheet1").to_string();
+            render_spreadsheet_to_pdf(&[SheetData { name, rows }], pdfa_2b, title)
+        }
+        "pptx" => {
+            let pres = parse_pptx_visual_slides(input_path)?;
+            render_presentation_to_pdf(&pres, pdfa_2b, title)
+        }
+        "odp" => {
+            let pres = parse_odp_visual_slides(input_path)?;
+            render_presentation_to_pdf(&pres, pdfa_2b, title)
+        }
+        "doc" | "ppt" => Err(format!(
+            "Legacy binary '.{ext}' format is not supported by pure-Rust ralvah-office; please save it as '.{}x' first.",
+            ext
+        )),
+        other => Err(format!("Unsupported format '.{other}' for PDF conversion")),
+    }
+}
+
+pub(crate) fn office_to_pdf_native(input_path: &str, output_path: Option<&str>) -> Result<String, String> {
+    let default_out = Path::new(input_path).with_extension("pdf");
+    let out = output_path
+        .map(PathBuf::from)
+        .unwrap_or(default_out)
+        .to_string_lossy()
+        .to_string();
+    let bytes = render_input_to_pdf_bytes(input_path, false)?;
+    write_bytes_atomic(&out, &bytes)
+}
+
+pub(crate) fn html_to_pdf_native(input_path: &str, output_path: &str) -> Result<String, String> {
+    let bytes = render_input_to_pdf_bytes(input_path, false)?;
+    write_bytes_atomic(output_path, &bytes)
+}
+
+pub(crate) fn pdf_to_pdfa_native(input_path: &str, output_path: &str) -> Result<String, String> {
+    let bytes = render_input_to_pdf_bytes(input_path, true)?;
+    write_bytes_atomic(output_path, &bytes)
+}
