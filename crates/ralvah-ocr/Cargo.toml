@@ -11,18 +11,21 @@ keywords = ["ocr", "paddleocr", "onnx", "pdf", "directml"]
 categories = ["computer-vision", "text-processing"]
 
 [features]
-default = ["directml"]
+default = ["directml", "pdf"]
 directml = ["ort/directml"]
+pdf = ["dep:ralvah-pdf", "dep:pdfium-render", "dep:lopdf"]
 
 [dependencies]
 image = "0.25"
-lopdf = "0.48"
+lopdf = { version = "0.48", optional = true }
 ndarray = "0.17"
 ort = { version = "2.0.0-rc.15", features = ["ndarray"] }
-pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_7881", "image_latest", "thread_safe"] }
-ralvah-pdf = { version = "0.1.0", path = "../ralvah-pdf" }
+pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_7881", "image_latest", "thread_safe"], optional = true }
+ralvah-pdf = { version = "0.1.0", path = "../ralvah-pdf", optional = true }
 serde = { version = "1", features = ["derive"] }
 sysinfo = "0.40"
+
+[dev-dependencies]
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]

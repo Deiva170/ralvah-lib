@@ -1,20 +1,26 @@
+#[cfg(feature = "pdf-import")]
+use ralvah_pdf::bind_pdfium;
+#[cfg(feature = "pdf-import")]
 use ralvah_pdf::layout::{
     extract_pdf_slides_for_pptx, extract_pdf_tables_for_xlsx, extract_pdf_visual_document,
-    PageLayoutMeta, PptxElement, PptxPageSlide, TableBorderStyle,
+    PptxElement, PptxPageSlide, TableBorderStyle,
 };
-use ralvah_pdf::bind_pdfium;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use calamine::{open_workbook_auto, Data, Reader};
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 use regex::Regex;
-use rust_xlsxwriter::{Color as XlColor, Format as XlFormat, FormatAlign, FormatBorder, Workbook};
+#[cfg(feature = "pdf-import")]
+use rust_xlsxwriter::{Color as XlColor, Format as XlFormat, FormatAlign, FormatBorder};
+use rust_xlsxwriter::Workbook;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(feature = "pdf-import", test))]
+use std::path::PathBuf;
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -22,6 +28,57 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 // ---------------------------------------------------------------------------
 // Public DTOs
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PageLayoutMeta {
+    pub width_pt: f32,
+    pub height_pt: f32,
+    pub margin_top_pt: f32,
+    pub margin_right_pt: f32,
+    pub margin_bottom_pt: f32,
+    pub margin_left_pt: f32,
+}
+
+impl Default for PageLayoutMeta {
+    fn default() -> Self {
+        Self {
+            width_pt: 595.3,
+            height_pt: 841.9,
+            margin_top_pt: 54.0,
+            margin_right_pt: 54.0,
+            margin_bottom_pt: 54.0,
+            margin_left_pt: 54.0,
+        }
+    }
+}
+
+#[cfg(feature = "pdf-import")]
+impl From<ralvah_pdf::layout::PageLayoutMeta> for PageLayoutMeta {
+    fn from(m: ralvah_pdf::layout::PageLayoutMeta) -> Self {
+        Self {
+            width_pt: m.width_pt,
+            height_pt: m.height_pt,
+            margin_top_pt: m.margin_top_pt,
+            margin_right_pt: m.margin_right_pt,
+            margin_bottom_pt: m.margin_bottom_pt,
+            margin_left_pt: m.margin_left_pt,
+        }
+    }
+}
+
+#[cfg(feature = "pdf-import")]
+impl From<PageLayoutMeta> for ralvah_pdf::layout::PageLayoutMeta {
+    fn from(m: PageLayoutMeta) -> Self {
+        Self {
+            width_pt: m.width_pt,
+            height_pt: m.height_pt,
+            margin_top_pt: m.margin_top_pt,
+            margin_right_pt: m.margin_right_pt,
+            margin_bottom_pt: m.margin_bottom_pt,
+            margin_left_pt: m.margin_left_pt,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -4762,18 +4819,22 @@ pub fn save_editable_document(path: &str, doc: &EditableDocument) -> Result<Stri
 // Conversions (100% pure Rust via pdf_render)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "pdf-export")]
 pub fn office_to_pdf(input_path: &str, output_path: Option<&str>) -> Result<String, String> {
     crate::pdf_render::office_to_pdf_native(input_path, output_path)
 }
 
+#[cfg(feature = "pdf-export")]
 pub fn html_to_pdf(input_path: &str, output_path: &str) -> Result<String, String> {
     crate::pdf_render::html_to_pdf_native(input_path, output_path)
 }
 
+#[cfg(feature = "pdf-export")]
 pub fn pdf_to_pdfa(input_path: &str, output_path: &str) -> Result<String, String> {
     crate::pdf_render::pdf_to_pdfa_native(input_path, output_path)
 }
 
+#[cfg(feature = "pdf-import")]
 fn extract_pdf_page_texts(pdf_path: &str) -> Result<Vec<String>, String> {
     let pdfium = bind_pdfium()?;
     let doc = pdfium
@@ -4799,6 +4860,7 @@ fn extract_pdf_page_texts(pdf_path: &str) -> Result<Vec<String>, String> {
 // Styled XLSX & Visual PPTX Writers (powered by pdf_layout IR)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "pdf-import")]
 fn hex_to_xl_color(hex: &str) -> Option<XlColor> {
     let clean = hex.trim().trim_start_matches('#');
     if clean.len() != 6 {
@@ -4808,6 +4870,7 @@ fn hex_to_xl_color(hex: &str) -> Option<XlColor> {
     Some(XlColor::RGB(val))
 }
 
+#[cfg(feature = "pdf-import")]
 fn build_visual_xlsx_bytes(pdf_path: &str) -> Result<Vec<u8>, String> {
     let pages = extract_pdf_tables_for_xlsx(pdf_path)?;
     let mut wb = Workbook::new();
@@ -4929,6 +4992,7 @@ fn build_visual_xlsx_bytes(pdf_path: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Failed to serialize XLSX workbook: {e}"))
 }
 
+#[cfg(feature = "pdf-import")]
 fn build_visual_pptx_bytes(slides: &[PptxPageSlide]) -> Result<Vec<u8>, String> {
     const EMU_PER_PT: f32 = 12700.0;
     let first_w_pt = slides.first().map(|s| s.width_pt).unwrap_or(612.0).max(200.0);
@@ -5168,10 +5232,12 @@ fn build_visual_pptx_bytes(slides: &[PptxPageSlide]) -> Result<Vec<u8>, String> 
     Ok(cursor.into_inner())
 }
 
+#[cfg(feature = "pdf-import")]
 pub fn extract_pdf_visual_html(pdf_path: &str) -> Result<String, String> {
     Ok(extract_pdf_visual_document(pdf_path)?.html)
 }
 
+#[cfg(feature = "pdf-import")]
 pub fn convert_pdf_for_edit(
     pdf_path: &str,
     target_format: &str,
@@ -5215,12 +5281,14 @@ pub fn convert_pdf_for_edit(
         }
         "docx" => {
             let vis = extract_pdf_visual_document(pdf_path)?;
-            let bytes = build_docx_bytes(&vis.html, Some(&vis.page_meta))?;
+            let meta: PageLayoutMeta = vis.page_meta.into();
+            let bytes = build_docx_bytes(&vis.html, Some(&meta))?;
             write_bytes_atomic(&out, &bytes)
         }
         "odt" => {
             let vis = extract_pdf_visual_document(pdf_path)?;
-            let bytes = build_odt_bytes(&vis.html, Some(&vis.page_meta))?;
+            let meta: PageLayoutMeta = vis.page_meta.into();
+            let bytes = build_odt_bytes(&vis.html, Some(&meta))?;
             write_bytes_atomic(&out, &bytes)
         }
         "xlsx" => {
@@ -5239,6 +5307,7 @@ pub fn convert_pdf_for_edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "pdf-import")]
     use ralvah_pdf::ops::create_sample_pdf;
 
     fn temp_dir() -> PathBuf {
@@ -5441,6 +5510,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(feature = "pdf-import")]
     #[test]
     fn test_convert_pdf_for_edit_txt_and_docx() {
         let d = temp_dir();
@@ -5486,6 +5556,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(feature = "pdf-import")]
     fn contains_hex_near(haystack: &str, target: (u8, u8, u8), tol: i16) -> bool {
         let re = Regex::new(r"#([0-9A-Fa-f]{6})").unwrap();
         for cap in re.captures_iter(haystack) {
@@ -5503,6 +5574,7 @@ mod tests {
         false
     }
 
+    #[cfg(feature = "pdf-import")]
     fn build_rich_synthetic_pdf(path: &Path) {
         use lopdf::content::{Content, Operation};
         use lopdf::{dictionary, Document, Object, Stream};
@@ -5627,6 +5699,7 @@ mod tests {
         doc.save(path).unwrap();
     }
 
+    #[cfg(feature = "pdf-import")]
     #[test]
     fn test_pdf_to_docx_preserves_colors_shading_fonts_and_images() {
         let d = temp_dir();
@@ -5719,6 +5792,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(feature = "pdf-import")]
     #[test]
     fn test_benchmarks_docx_xlsx_pptx_roundtrip() {
         use ralvah_pdf::layout::test_helpers::*;
@@ -5855,6 +5929,7 @@ mod tests {
         assert!((m.height_pt - 595.3).abs() < 1.0);
     }
 
+    #[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
     fn make_sample_png_data_url(w: u32, h: u32, rgb: [u8; 3]) -> String {
         let img = image::RgbImage::from_fn(w, h, |x, y| {
             if x < 6 || y < 6 || x >= w - 6 || y >= h - 6 {
@@ -5870,6 +5945,7 @@ mod tests {
         format!("data:image/png;base64,{}", BASE64.encode(buf.into_inner()))
     }
 
+    #[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
     #[test]
     fn test_docx_to_pdf_full_fidelity() {
         let d = temp_dir();
@@ -5942,6 +6018,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
     #[test]
     fn test_pdf_to_docx_to_pdf_roundtrip_fidelity() {
         let d = temp_dir();
@@ -5994,6 +6071,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
     #[test]
     fn test_html_md_txt_to_pdf() {
         let d = temp_dir();
@@ -6026,6 +6104,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
     #[test]
     fn test_xlsx_and_csv_to_pdf() {
         let d = temp_dir();
@@ -6069,6 +6148,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
     #[test]
     fn test_pptx_visual_to_pdf() {
         let d = temp_dir();
@@ -6106,6 +6186,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
     #[test]
     fn test_odt_and_rtf_native_roundtrip_and_pdf() {
         let d = temp_dir();
@@ -6154,6 +6235,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
     #[test]
     fn test_pdf_to_pdfa_pure_rust() {
         let d = temp_dir();
@@ -6194,8 +6276,51 @@ mod tests {
         assert!(e1.contains(".docx"), "Expected clear .docx guidance: {e1}");
         let e2 = load_editable_document(&ppt_f.to_string_lossy()).unwrap_err();
         assert!(e2.contains(".pptx"), "Expected clear .pptx guidance: {e2}");
-        let e3 = office_to_pdf(&doc_f.to_string_lossy(), None).unwrap_err();
-        assert!(e3.contains(".docx"), "Expected clear .docx guidance from office_to_pdf: {e3}");
+        #[cfg(feature = "pdf-export")]
+        {
+            let e3 = office_to_pdf(&doc_f.to_string_lossy(), None).unwrap_err();
+            assert!(e3.contains(".docx"), "Expected clear .docx guidance from office_to_pdf: {e3}");
+        }
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(all(feature = "pdf-export", not(feature = "pdf-import")))]
+    #[test]
+    fn test_pdf_export_standalone_without_pdf_import() {
+        let d = temp_dir();
+        let docx = d.join("standalone.docx");
+        let bytes = build_docx_bytes(
+            "<h1>Standalone Export</h1><p>No ralvah-pdf dependency.</p>",
+            None,
+        )
+        .unwrap();
+        fs::write(&docx, &bytes).unwrap();
+
+        let out_pdf = d.join("standalone.pdf");
+        office_to_pdf(&docx.to_string_lossy(), Some(&out_pdf.to_string_lossy())).unwrap();
+        let pdf_bytes = fs::read(&out_pdf).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"), "Expected valid PDF header");
+
+        let out_pdfa = d.join("standalone_pdfa.pdf");
+        pdf_to_pdfa(&docx.to_string_lossy(), &out_pdfa.to_string_lossy()).unwrap();
+        let pdfa_raw = String::from_utf8_lossy(&fs::read(&out_pdfa).unwrap()).into_owned();
+        assert!(
+            pdfa_raw.contains("pdfaid:part>2<") || pdfa_raw.contains("pdfaid:part=\"2\""),
+            "Missing pdfaid:part=2 in standalone PDF/A"
+        );
+
+        let dummy_pdf = d.join("input.pdf");
+        fs::write(&dummy_pdf, b"%PDF-1.4\n").unwrap();
+        let err = pdf_to_pdfa(
+            &dummy_pdf.to_string_lossy(),
+            &d.join("out.pdf").to_string_lossy(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("pdf-import"),
+            "Expected error mentioning pdf-import feature, got: {err}"
+        );
 
         let _ = fs::remove_dir_all(&d);
     }

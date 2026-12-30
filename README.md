@@ -6,7 +6,18 @@ Native Rust PDF, multilingual OCR (**PP-OCRv5** + DirectML), and 100% pure-Rust 
 |---|---|
 | [`ralvah-pdf`](crates/ralvah-pdf) | 20+ PDF operations (merge, split, organize, rotate, crop, watermark, sign, page numbers, protect/unlock, compress, redact, flatten, repair, compare, images ↔ PDF) + 4-stage geometric layout reconstructor |
 | [`ralvah-ocr`](crates/ralvah-ocr) | Multilingual **PP-OCRv5** engine (`latin`, `multi`, `cyrillic`, `auto`), optional DirectML GPU acceleration, shadow removal, auto-deskew, oriented text crops, multi-image PDF separation, 2D XY-Cut reading order, smart post-processing, and searchable PDF output |
-| [`ralvah-office`](crates/ralvah-office) | 100% pure-Rust **DOCX, XLSX, PPTX, ODT, ODP, RTF, HTML, Markdown, and TXT** engine with **PDF → Office** reconstruction and **Office/HTML → PDF & PDF/A-2b** rendering (no external office suite required) |
+| [`ralvah-office`](crates/ralvah-office) | 100% pure-Rust **DOCX, XLSX, PPTX, ODT, ODP, RTF, HTML, Markdown, and TXT** engine with optional **PDF → Office** reconstruction (`pdf-import`) and **Office/HTML → PDF & PDF/A-2b** rendering (`pdf-export`) (no external office suite required) |
+
+## Feature Flags (Standalone Crates)
+
+`ralvah-ocr` and `ralvah-office` can be used autonomously without depending on `ralvah-pdf`:
+
+| Crate | Features *(all enabled by default)* | Minimal standalone usage |
+|---|---|---|
+| `ralvah-ocr` | `directml`, `pdf` | `default-features = false` → CPU + image-only OCR (no `ralvah-pdf`, `pdfium-render`, or `lopdf`) |
+| `ralvah-office` | `pdf-import`, `pdf-export` | `default-features = false` → Office read/write only (no `ralvah-pdf`, `krilla`, `fontdb`, or `ttf-parser`) |
+
+You can also mix individual features, e.g. `ralvah-ocr` with `["pdf"]` (CPU + PDF) or `ralvah-office` with `["pdf-export"]` (Office/HTML → PDF without PDFium).
 
 ## License & Third-Party Assets
 

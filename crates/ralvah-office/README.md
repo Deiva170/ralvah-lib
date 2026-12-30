@@ -8,6 +8,19 @@
 - **Spreadsheets & Presentations:** reading (`calamine`), styled XLSX writing (`rust_xlsxwriter`), CSV, and visual PPTX read/write
 - **Pure-Rust Office/HTML → PDF & PDF/A-2b:** rendered with `krilla`, `fontdb`, and `ttf-parser` using system fonts (or custom directories via `add_font_dir` / `RALVAH_FONTS_DIR`), exact font metrics, per-glyph fallback, wrapped tables with repeating headers, callout boxes, inline images, spreadsheets, visual slides, and archival PDF/A-2b compliance
 
+## Cargo Features
+- `pdf-import` *(default)*: **PDF → Office** reconstruction (`convert_pdf_for_edit`, `extract_pdf_visual_html`) and existing **PDF → PDF/A-2b** conversion via `ralvah-pdf`
+- `pdf-export` *(default)*: **Office/HTML → PDF & PDF/A-2b** rendering (`office_to_pdf`, `html_to_pdf`, `pdf_to_pdfa`, `add_font_dir`) via `krilla`, `fontdb`, and `ttf-parser`
+
+For Office read/write only (zero PDF dependencies):
+```toml
+ralvah-office = { version = "0.1.0", default-features = false }
+```
+For Office read/write + pure-Rust Office/HTML → PDF without PDFium/`ralvah-pdf`:
+```toml
+ralvah-office = { version = "0.1.0", default-features = false, features = ["pdf-export"] }
+```
+
 ## Quick Start
 ```rust
 use ralvah_office::{convert_pdf_for_edit, office_to_pdf, pdf_to_pdfa};

@@ -13,8 +13,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Check workspace & examples
         run: cargo check --workspace --examples
+      - name: Check decoupled feature matrix
+        run: |
+          cargo check -p ralvah-ocr --no-default-features
+          cargo check -p ralvah-ocr --no-default-features --features pdf
+          cargo check -p ralvah-ocr --no-default-features --features directml
+          cargo check -p ralvah-office --no-default-features
+          cargo check -p ralvah-office --no-default-features --features pdf-export
+          cargo check -p ralvah-office --no-default-features --features pdf-import
       - name: Build docs
-        run: cargo doc --workspace --no-deps
+        run: |
+          cargo doc --workspace --no-deps
+          cargo doc -p ralvah-ocr --no-default-features --no-deps
+          cargo doc -p ralvah-office --no-default-features --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
       - name: Run pure-Rust unit tests (no external assets)
@@ -23,4 +34,8 @@ jobs:
           cargo test -p ralvah-ocr --lib test_postprocess_dehyphenation_and_punctuation
           cargo test -p ralvah-ocr --lib test_preprocess_deskew_and_shadow_cleanup
           cargo test -p ralvah-ocr --lib test_xy_cut_separates_side_by_side_blocks
+          cargo test -p ralvah-ocr --no-default-features --lib test_postprocess_dehyphenation_and_punctuation
+          cargo test -p ralvah-ocr --no-default-features --lib test_pdf_input_requires_pdf_feature
           cargo test -p ralvah-office --lib test_docx
+          cargo test -p ralvah-office --no-default-features --lib
+          cargo test -p ralvah-office --no-default-features --features pdf-export --lib test_pdf_export_standalone_without_pdf_import

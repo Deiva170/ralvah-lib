@@ -10,6 +10,19 @@ Native Rust multilingual **PP-OCRv5** OCR engine extracted from **RAlvah** (no P
 - Smart post-processing: de-hyphenation, URL/decimal protection, Spanish/multilingual punctuation spacing
 - Searchable PDF export (invisible WinAnsi text layer)
 
+## Cargo Features
+- `directml` *(default)*: DirectML GPU acceleration on Windows with automatic CPU fallback
+- `pdf` *(default)*: PDF input rendering, multi-image PDF page separation, and searchable PDF output (`ralvah-pdf`, `pdfium-render`, `lopdf`)
+
+For autonomous image-only OCR without PDF or GPU dependencies:
+```toml
+ralvah-ocr = { version = "0.1.0", default-features = false }
+```
+For CPU-only OCR with PDF support:
+```toml
+ralvah-ocr = { version = "0.1.0", default-features = false, features = ["pdf"] }
+```
+
 ## Quick Start
 Download the Apache 2.0 PP-OCRv5 weights with `scripts/download_models.*` and set `RALVAH_MODELS_DIR` (or call `ralvah_ocr::set_models_dir`).
 

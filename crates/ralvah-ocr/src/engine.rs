@@ -1,11 +1,17 @@
-use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "pdf")]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+#[cfg(feature = "pdf")]
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageFormat, RgbImage};
+#[cfg(feature = "pdf")]
+use image::{DynamicImage, ImageFormat};
+use image::{GenericImageView, RgbImage};
+#[cfg(feature = "pdf")]
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use ndarray::Array4;
 use ort::environment::Environment;
@@ -14,6 +20,7 @@ use ort::ep;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::Tensor;
+#[cfg(feature = "pdf")]
 use pdfium_render::prelude::*;
 use serde::Serialize;
 
@@ -115,7 +122,9 @@ struct TextBox {
 }
 
 struct PageOcrData {
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
     width: u32,
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
     height: u32,
     boxes: Vec<TextBox>,
     full_text: String,
@@ -369,6 +378,7 @@ struct RenderedPdfPage {
     image_regions: Vec<(u32, u32, u32, u32)>,
 }
 
+#[cfg(feature = "pdf")]
 fn box_iou(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> f32 {
     let ix0 = a.0.max(b.0);
     let iy0 = a.1.max(b.1);
@@ -388,6 +398,7 @@ fn box_iou(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> f32 {
     }
 }
 
+#[cfg(feature = "pdf")]
 fn collect_pdf_image_boxes(
     obj: &PdfPageObject<'_>,
     parent_matrix: PdfMatrix,
@@ -430,6 +441,7 @@ fn collect_pdf_image_boxes(
     }
 }
 
+#[cfg(feature = "pdf")]
 fn extract_page_image_regions_px(
     page: &PdfPage<'_>,
     img_w: u32,
@@ -549,6 +561,7 @@ fn extract_page_image_regions_px(
     regions_px
 }
 
+#[cfg(feature = "pdf")]
 fn render_pdf_pages_with_regions(path: &Path, dpi: f32) -> Result<Vec<RenderedPdfPage>, String> {
     let pdfium = ralvah_pdf::bind_pdfium()?;
     let document = pdfium
@@ -584,8 +597,16 @@ fn load_input_pages(path: &Path, mode: &str) -> Result<Vec<RenderedPdfPage>, Str
         return Err(format!("Input file does not exist: {}", path.display()));
     }
     if is_pdf_path(path) {
-        let dpi = if is_precise_mode(mode) { 220.0 } else { 150.0 };
-        render_pdf_pages_with_regions(path, dpi)
+        #[cfg(feature = "pdf")]
+        {
+            let dpi = if is_precise_mode(mode) { 220.0 } else { 150.0 };
+            render_pdf_pages_with_regions(path, dpi)
+        }
+        #[cfg(not(feature = "pdf"))]
+        {
+            let _ = mode;
+            Err("PDF input requires the `pdf` feature in `ralvah-ocr`".to_string())
+        }
     } else if is_supported_image_ext(path) {
         let img = image::open(path)
             .map_err(|e| format!("Failed to open image {}: {e}", path.display()))?;
@@ -1761,6 +1782,7 @@ pub fn run_ocr_with_lang(
     })
 }
 
+#[cfg(feature = "pdf")]
 fn pdf_escape_winansi(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     for ch in text.chars() {
@@ -1776,6 +1798,7 @@ fn pdf_escape_winansi(text: &str) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "pdf")]
 fn build_invisible_text_stream(
     boxes: &[TextBox],
     img_w: u32,
@@ -1826,6 +1849,7 @@ fn build_invisible_text_stream(
     out
 }
 
+#[cfg(feature = "pdf")]
 fn ensure_helvetica_font(doc: &mut Document, page_id: ObjectId) -> Result<String, String> {
     let font_name = "AlvahOcrF1";
     let mut font_dict = Dictionary::new();
@@ -1886,6 +1910,7 @@ fn ensure_helvetica_font(doc: &mut Document, page_id: ObjectId) -> Result<String
     Ok(font_name.to_string())
 }
 
+#[cfg(feature = "pdf")]
 fn insert_font_into_resources(res_dict: &mut Dictionary, font_name: &str, font_id: ObjectId) {
     if let Ok(Object::Dictionary(fonts)) = res_dict.get_mut(b"Font") {
         fonts.set(font_name, font_id);
@@ -1896,6 +1921,7 @@ fn insert_font_into_resources(res_dict: &mut Dictionary, font_name: &str, font_i
     }
 }
 
+#[cfg(feature = "pdf")]
 fn get_page_mediabox(doc: &Document, page_id: ObjectId) -> [f32; 4] {
     let mut current = Some(page_id);
     while let Some(id) = current {
@@ -1920,6 +1946,7 @@ fn get_page_mediabox(doc: &Document, page_id: ObjectId) -> [f32; 4] {
     [0.0, 0.0, 612.0, 792.0]
 }
 
+#[cfg(feature = "pdf")]
 fn save_image_as_searchable_pdf(
     img: &RgbImage,
     page_data: &PageOcrData,
@@ -2005,6 +2032,7 @@ fn save_image_as_searchable_pdf(
     Ok(())
 }
 
+#[cfg(feature = "pdf")]
 pub fn save_searchable_pdf(
     path: &str,
     output_path: &str,
@@ -2014,6 +2042,7 @@ pub fn save_searchable_pdf(
     save_searchable_pdf_with_lang(path, output_path, mode, gpu_mode, "latin")
 }
 
+#[cfg(feature = "pdf")]
 pub fn save_searchable_pdf_with_lang(
     path: &str,
     output_path: &str,
@@ -2104,7 +2133,16 @@ pub fn batch_ocr_folder_with_lang(
     let mut files: Vec<PathBuf> = std::fs::read_dir(in_dir)
         .map_err(|e| format!("Failed to read input directory {input_dir}: {e}"))?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && (is_pdf_path(p) || is_supported_image_ext(p)))
+        .filter(|p| {
+            if !p.is_file() {
+                return false;
+            }
+            #[cfg(feature = "pdf")]
+            if is_pdf_path(p) {
+                return true;
+            }
+            is_supported_image_ext(p)
+        })
         .collect();
     files.sort();
 
@@ -2207,6 +2245,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "pdf")]
     #[test]
     fn test_ppocrv5_spanish_accents_and_enye() {
         // Render Spanish text using PDFium Helvetica WinAnsiEncoding (supports Ñ, ¿, É, Ó natively)
@@ -2283,6 +2322,7 @@ mod tests {
         let tmp_dir = std::env::temp_dir().join("ralvah_ocr_test");
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let png_path = tmp_dir.join("synthetic.png");
+        #[cfg(feature = "pdf")]
         let searchable_pdf_path = tmp_dir.join("synthetic_searchable.pdf");
 
         // Render clean high-contrast text "RALVAH TEST 2026" using a built-in 5x7 bitmap font.
@@ -2349,19 +2389,23 @@ mod tests {
         );
 
         // Also verify searchable PDF generation works cleanly
-        let out_pdf = save_searchable_pdf(
-            &png_path.to_string_lossy(),
-            &searchable_pdf_path.to_string_lossy(),
-            "flash",
-            "auto",
-        )
-        .expect("save_searchable_pdf should succeed");
-        assert!(Path::new(&out_pdf).is_file());
-        println!("Saved searchable PDF: {out_pdf}");
+        #[cfg(feature = "pdf")]
+        {
+            let out_pdf = save_searchable_pdf(
+                &png_path.to_string_lossy(),
+                &searchable_pdf_path.to_string_lossy(),
+                "flash",
+                "auto",
+            )
+            .expect("save_searchable_pdf should succeed");
+            assert!(Path::new(&out_pdf).is_file());
+            println!("Saved searchable PDF: {out_pdf}");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    #[cfg(feature = "pdf")]
     #[test]
     fn test_all_tools_end_to_end_after_pdfium_init() {
         use std::collections::HashMap;
@@ -2453,6 +2497,7 @@ mod tests {
         assert_eq!(blocks[1], "RIGHT ONE\nRIGHT TWO");
     }
 
+    #[cfg(feature = "pdf")]
     #[test]
     fn test_ocr_separates_multiple_images_on_same_pdf_page() {
         fn glyph_5x7(ch: char) -> [u8; 7] {
@@ -2586,5 +2631,15 @@ mod tests {
         let p2 = parts[1].to_uppercase();
         assert!(p1.contains("ONE") || p1.contains("CARD"), "Image 1 text missing: {p1:?}");
         assert!(p2.contains("TWO") || p2.contains("CARD"), "Image 2 text missing: {p2:?}");
+    }
+
+    #[cfg(not(feature = "pdf"))]
+    #[test]
+    fn test_pdf_input_requires_pdf_feature() {
+        let tmp = std::env::temp_dir().join(format!("ralvah_no_pdf_{}.pdf", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, b"%PDF-1.4\n").unwrap();
+        let err = run_ocr(&tmp.to_string_lossy(), "flash", "cpu").unwrap_err();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(err.contains("pdf"), "Expected error mentioning pdf feature, got: {err}");
     }
 }

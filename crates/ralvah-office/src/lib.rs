@@ -6,24 +6,36 @@
 //! PDF/A-2b** rendering (via `krilla`, `fontdb`, and `ttf-parser`) — with zero
 //! external office suite required.
 //!
+//! ## Cargo Features
+//! - `pdf-import` *(default)*: **PDF → Office** reconstruction (`convert_pdf_for_edit`, `extract_pdf_visual_html`) and existing **PDF → PDF/A-2b** conversion (via `ralvah-pdf`).
+//! - `pdf-export` *(default)*: **Office/HTML → PDF & PDF/A-2b** rendering (`office_to_pdf`, `html_to_pdf`, `pdf_to_pdfa`, `add_font_dir`) via `krilla`, `fontdb`, and `ttf-parser`.
+//!
+//! Use `--no-default-features` for a minimal pure-Rust Office read/write crate with zero PDF dependencies.
+//!
 //! ## Custom Fonts
-//! By default, system TrueType/OpenType fonts are discovered automatically. In
-//! minimal containers without system fonts, call [`add_font_dir`] or set the
+//! When `pdf-export` is enabled, system TrueType/OpenType fonts are discovered automatically. In
+//! minimal containers without system fonts, call `add_font_dir` or set the
 //! `RALVAH_FONTS_DIR` environment variable.
 //!
 //! ## Quick Start
 //! ```no_run
-//! use ralvah_office::{convert_pdf_for_edit, office_to_pdf};
+//! use ralvah_office::{load_editable_document, save_editable_document};
 //!
-//! let docx = convert_pdf_for_edit("report.pdf", "docx", Some("report.docx"))?;
-//! let pdf = office_to_pdf(&docx, Some("roundtrip.pdf"))?;
+//! let doc = load_editable_document("report.docx")?;
+//! save_editable_document("copy.docx", &doc)?;
+//! # #[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
+//! # {
+//! let docx = ralvah_office::convert_pdf_for_edit("report.pdf", "docx", Some("report.docx"))?;
+//! let pdf = ralvah_office::office_to_pdf(&docx, Some("roundtrip.pdf"))?;
 //! println!("Created: {docx} -> {pdf}");
+//! # }
 //! # Ok::<(), String>(())
 //! ```
 
 pub mod office;
+#[cfg(feature = "pdf-export")]
 mod pdf_render;
 
 pub use office::*;
+#[cfg(feature = "pdf-export")]
 pub use pdf_render::add_font_dir;
-pub use ralvah_pdf::layout::PageLayoutMeta;

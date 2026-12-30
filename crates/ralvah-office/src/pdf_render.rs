@@ -21,8 +21,9 @@ use krilla::text::{Font, TextDirection};
 use krilla::{Data, SerializeSettings};
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
+#[cfg(feature = "pdf-import")]
 use ralvah_pdf::bind_pdfium;
-use ralvah_pdf::layout::PageLayoutMeta;
+use crate::office::PageLayoutMeta;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Cursor, Read};
@@ -2779,6 +2780,7 @@ fn render_presentation_to_pdf(pres: &VisualPresentation, pdfa_2b: bool, title: O
 // Pure-Rust PDF -> PDF/A-2b archival converter
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "pdf-import")]
 fn render_pdf_bytes_to_pdfa(input_pdf_path: &str, title: Option<&str>) -> Result<Vec<u8>, String> {
     let pdfium = bind_pdfium()?;
     let src_doc = pdfium
@@ -2836,7 +2838,17 @@ fn render_input_to_pdf_bytes(input_path: &str, pdfa_2b: bool) -> Result<Vec<u8>,
     let title = Path::new(input_path).file_stem().and_then(|s| s.to_str());
 
     match ext.as_str() {
-        "pdf" if pdfa_2b => render_pdf_bytes_to_pdfa(input_path, title),
+        "pdf" if pdfa_2b => {
+            #[cfg(feature = "pdf-import")]
+            {
+                render_pdf_bytes_to_pdfa(input_path, title)
+            }
+            #[cfg(not(feature = "pdf-import"))]
+            {
+                let _ = title;
+                Err("Converting an existing PDF to PDF/A-2b requires the `pdf-import` feature in `ralvah-office`".to_string())
+            }
+        }
         "docx" => {
             let (html, _plain, page_meta) = parse_docx_bytes(input_path)?;
             let (hdr, ftr) = extract_docx_header_footer(input_path);
