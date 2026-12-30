@@ -12,11 +12,9 @@ use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat};
 use image::{GenericImageView, RgbImage};
 #[cfg(feature = "pdf")]
-use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use ndarray::Array4;
 use ort::environment::Environment;
-#[cfg(feature = "directml")]
-use ort::ep;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::Tensor;
@@ -25,6 +23,7 @@ use pdfium_render::prelude::*;
 use serde::Serialize;
 
 use crate::hardware::detect_hardware;
+use crate::platform::try_build_gpu_session;
 
 const DET_MODEL_FILE: &str = "ch_PP-OCRv5_mobile_det.onnx";
 const CLS_MODEL_FILE: &str = "ch_ppocr_mobile_v2.0_cls_infer.onnx";
@@ -142,6 +141,7 @@ struct OcrEngine {
     rec_model_file: &'static str,
     rec_height: u32,
     keys: Vec<String>,
+    gpu_backend: &'static str,
     backend: String,
 }
 
@@ -150,17 +150,23 @@ static CUSTOM_MODELS_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 static ENGINE_CACHE: OnceLock<Mutex<HashMap<(bool, &'static str), OcrEngine>>> = OnceLock::new();
 
 /// Override the directory containing the PP-OCRv5 ONNX models and dictionaries.
+/// Clears any cached OCR sessions so the next call loads models from the new path.
 pub fn set_models_dir<P: AsRef<Path>>(dir: P) {
     let slot = CUSTOM_MODELS_DIR.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = slot.lock() {
         *g = Some(dir.as_ref().to_path_buf());
+    }
+    if let Some(cache) = ENGINE_CACHE.get() {
+        if let Ok(mut g) = cache.lock() {
+            g.clear();
+        }
     }
 }
 
 fn get_ort_env() -> Result<&'static Environment, String> {
     let res = ORT_ENV.get_or_init(|| {
         ort::init()
-            .with_name("RAlvah")
+            .with_name("ralvah-ocr")
             .build()
             .map_err(|e| format!("Failed to initialize ONNX Runtime environment: {e}"))
     });
@@ -193,24 +199,19 @@ pub fn resolve_models_dir() -> Result<PathBuf, String> {
         candidates.push(cwd.join("resources").join("models"));
         candidates.push(cwd.join("models"));
     }
-    candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("resources")
-            .join("models"),
-    );
 
     for dir in &candidates {
-        if dir.join(DET_MODEL_FILE).is_file()
-            && dir.join(CLS_MODEL_FILE).is_file()
-            && dir.join(REC_LATIN_FILE).is_file()
-            && dir.join(KEYS_LATIN_FILE).is_file()
-        {
+        let has_core = dir.join(DET_MODEL_FILE).is_file() && dir.join(CLS_MODEL_FILE).is_file();
+        let has_any_rec = (dir.join(REC_LATIN_FILE).is_file() && dir.join(KEYS_LATIN_FILE).is_file())
+            || (dir.join(REC_MULTI_FILE).is_file() && dir.join(KEYS_MULTI_FILE).is_file())
+            || (dir.join(REC_CYRILLIC_FILE).is_file() && dir.join(KEYS_CYRILLIC_FILE).is_file());
+        if has_core && has_any_rec {
             return Ok(dir.clone());
         }
     }
 
     Err(format!(
-        "Could not locate PP-OCRv5 models directory (set RALVAH_MODELS_DIR or call ralvah_ocr::set_models_dir). Needs {DET_MODEL_FILE}, {CLS_MODEL_FILE}, {REC_LATIN_FILE}, and {KEYS_LATIN_FILE}. Searched: {:?}",
+        "Could not locate PP-OCRv5 models directory (set RALVAH_MODELS_DIR or call ralvah_ocr::set_models_dir). Needs {DET_MODEL_FILE}, {CLS_MODEL_FILE}, and at least one language pack (latin/multi/cyrillic). Searched: {:?}",
         candidates
     ))
 }
@@ -228,24 +229,16 @@ fn load_keys(path: &Path) -> Result<Vec<String>, String> {
     Ok(keys)
 }
 
-fn build_session(env: &Environment, model_path: &Path, want_gpu: bool) -> Result<(Session, bool), String> {
-    #[cfg(feature = "directml")]
+fn build_session(
+    env: &Environment,
+    model_path: &Path,
+    want_gpu: bool,
+) -> Result<(Session, bool, &'static str), String> {
     if want_gpu {
-        let dml_attempt = (|| -> ort::Result<Session> {
-            let mut builder = Session::builder(env)?
-                .with_optimization_level(GraphOptimizationLevel::Level3)?
-                .with_memory_pattern(false)?
-                .with_parallel_execution(false)?
-                .with_execution_providers([ep::DirectML::default().build().error_on_failure()])?;
-            builder.commit_from_file(model_path)
-        })();
-
-        if let Ok(session) = dml_attempt {
-            return Ok((session, true));
+        if let Some((session, ep_name)) = try_build_gpu_session(env, model_path) {
+            return Ok((session, true, ep_name));
         }
     }
-    #[cfg(not(feature = "directml"))]
-    let _ = want_gpu;
 
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
@@ -259,7 +252,7 @@ fn build_session(env: &Environment, model_path: &Path, want_gpu: bool) -> Result
     })()
     .map_err(|e| format!("Failed to load ONNX model {}: {e}", model_path.display()))?;
 
-    Ok((session, false))
+    Ok((session, false, "cpu"))
 }
 
 fn create_engine(want_gpu: bool, profile: OcrLangProfile) -> Result<OcrEngine, String> {
@@ -279,9 +272,9 @@ fn create_engine(want_gpu: bool, profile: OcrLangProfile) -> Result<OcrEngine, S
     }
 
     let keys = load_keys(&keys_path)?;
-    let (det, det_gpu) = build_session(env, &models_dir.join(DET_MODEL_FILE), want_gpu)?;
-    let (cls, cls_gpu) = build_session(env, &models_dir.join(CLS_MODEL_FILE), want_gpu)?;
-    let (rec, rec_gpu) = build_session(env, &rec_path, want_gpu)?;
+    let (det, det_gpu, det_ep) = build_session(env, &models_dir.join(DET_MODEL_FILE), want_gpu)?;
+    let (cls, cls_gpu, cls_ep) = build_session(env, &models_dir.join(CLS_MODEL_FILE), want_gpu)?;
+    let (rec, rec_gpu, rec_ep) = build_session(env, &rec_path, want_gpu)?;
 
     // Detect static recognition height (32 or 48) if specified by the ONNX input tensor.
     let mut rec_height = REC_DEFAULT_HEIGHT;
@@ -293,8 +286,17 @@ fn create_engine(want_gpu: bool, profile: OcrLangProfile) -> Result<OcrEngine, S
         }
     }
 
-    let backend = if want_gpu && (det_gpu || rec_gpu) {
-        "directml".to_string()
+    let gpu_backend = if det_gpu {
+        det_ep
+    } else if rec_gpu {
+        rec_ep
+    } else if cls_gpu {
+        cls_ep
+    } else {
+        "cpu"
+    };
+    let backend = if want_gpu && (det_gpu || rec_gpu || cls_gpu) {
+        gpu_backend.to_string()
     } else {
         "cpu".to_string()
     };
@@ -309,13 +311,14 @@ fn create_engine(want_gpu: bool, profile: OcrLangProfile) -> Result<OcrEngine, S
         rec_model_file: rec_file,
         rec_height,
         keys,
+        gpu_backend,
         backend,
     })
 }
 
 fn refresh_engine_backend(engine: &mut OcrEngine) {
     engine.backend = if engine.det_gpu || engine.rec_gpu || engine.cls_gpu {
-        "directml".to_string()
+        engine.gpu_backend.to_string()
     } else {
         "cpu".to_string()
     };
@@ -324,7 +327,7 @@ fn refresh_engine_backend(engine: &mut OcrEngine) {
 fn fallback_session_to_cpu(model_file: &str) -> Result<Session, String> {
     let env = get_ort_env()?;
     let models_dir = resolve_models_dir()?;
-    let (session, _) = build_session(env, &models_dir.join(model_file), false)?;
+    let (session, _, _) = build_session(env, &models_dir.join(model_file), false)?;
     Ok(session)
 }
 
@@ -333,7 +336,7 @@ where
     F: FnOnce(&mut OcrEngine) -> Result<R, String>,
 {
     let hw = detect_hardware(gpu_mode);
-    let want_gpu = hw.active_backend == "directml";
+    let want_gpu = hw.active_backend != "cpu";
     let key = (want_gpu, profile.concrete_key());
     let cache = ENGINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
@@ -1851,7 +1854,7 @@ fn build_invisible_text_stream(
 
 #[cfg(feature = "pdf")]
 fn ensure_helvetica_font(doc: &mut Document, page_id: ObjectId) -> Result<String, String> {
-    let font_name = "AlvahOcrF1";
+    let font_name = "RalvahOcrF1";
     let mut font_dict = Dictionary::new();
     font_dict.set("Type", "Font");
     font_dict.set("Subtype", "Type1");
@@ -2101,7 +2104,6 @@ pub fn save_searchable_pdf_with_lang(
         return Err("No pages or image content found for OCR".to_string());
     }
 
-    let _ = StringFormat::Literal;
     Ok(output_path.to_string())
 }
 

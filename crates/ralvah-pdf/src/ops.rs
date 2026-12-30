@@ -1,3 +1,4 @@
+use crate::platform::{push_library_candidates, system_search_dirs};
 use image::{ColorType, DynamicImage, ImageEncoder, ImageFormat, Rgb, RgbImage};
 use lopdf::content::{Content, Operation};
 use lopdf::{
@@ -23,31 +24,6 @@ pub fn set_pdfium_path<P: AsRef<Path>>(path: P) {
     let slot = CUSTOM_PDFIUM_PATH.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = slot.lock() {
         *g = Some(path.as_ref().to_path_buf());
-    }
-}
-
-fn pdfium_lib_names() -> &'static [&'static str] {
-    #[cfg(target_os = "windows")]
-    {
-        &["pdfium.dll"]
-    }
-    #[cfg(target_os = "macos")]
-    {
-        &["libpdfium.dylib", "pdfium.dylib"]
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        &["libpdfium.so", "pdfium.so"]
-    }
-}
-
-fn push_pdfium_candidate(candidates: &mut Vec<PathBuf>, p: PathBuf) {
-    if p.is_dir() {
-        for name in pdfium_lib_names() {
-            candidates.push(p.join(name));
-        }
-    } else {
-        candidates.push(p);
     }
 }
 
@@ -101,12 +77,9 @@ pub struct MetadataInput {
 // ---------------------------------------------------------------------------
 
 /// Locate the PDFium shared library. Checks `set_pdfium_path`, `RALVAH_PDFIUM_PATH`,
-/// executable directory, current working directory, and crate `resources/` folder.
+/// executable directory, current working directory, and platform library directories
+/// (`LD_LIBRARY_PATH` / FHS paths on Linux, `DYLD_LIBRARY_PATH` / Homebrew on macOS).
 pub fn find_pdfium_library() -> Result<PathBuf, String> {
-    find_pdfium_dll()
-}
-
-pub fn find_pdfium_dll() -> Result<PathBuf, String> {
     if let Some(p) = PDFIUM_PATH.get() {
         if p.is_file() {
             return Ok(p.clone());
@@ -117,30 +90,29 @@ pub fn find_pdfium_dll() -> Result<PathBuf, String> {
     if let Some(slot) = CUSTOM_PDFIUM_PATH.get() {
         if let Ok(g) = slot.lock() {
             if let Some(ref custom) = *g {
-                push_pdfium_candidate(&mut candidates, custom.clone());
+                push_library_candidates(&mut candidates, custom.clone());
             }
         }
     }
     if let Ok(env_path) = std::env::var("RALVAH_PDFIUM_PATH") {
         let trimmed = env_path.trim();
         if !trimmed.is_empty() {
-            push_pdfium_candidate(&mut candidates, PathBuf::from(trimmed));
+            push_library_candidates(&mut candidates, PathBuf::from(trimmed));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            push_pdfium_candidate(&mut candidates, dir.to_path_buf());
-            push_pdfium_candidate(&mut candidates, dir.join("resources"));
+            push_library_candidates(&mut candidates, dir.to_path_buf());
+            push_library_candidates(&mut candidates, dir.join("resources"));
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        push_pdfium_candidate(&mut candidates, cwd.join("resources"));
-        push_pdfium_candidate(&mut candidates, cwd);
+        push_library_candidates(&mut candidates, cwd.join("resources"));
+        push_library_candidates(&mut candidates, cwd);
     }
-    push_pdfium_candidate(
-        &mut candidates,
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"),
-    );
+    for dir in system_search_dirs() {
+        push_library_candidates(&mut candidates, dir);
+    }
 
     for c in &candidates {
         if c.is_file() {
@@ -158,15 +130,21 @@ pub fn find_pdfium_dll() -> Result<PathBuf, String> {
     ))
 }
 
+#[doc(hidden)]
+#[deprecated(note = "use find_pdfium_library instead")]
+pub fn find_pdfium_dll() -> Result<PathBuf, String> {
+    find_pdfium_library()
+}
+
 pub fn bind_pdfium() -> Result<Pdfium, String> {
     let _guard = PDFIUM_INIT_LOCK
         .lock()
         .map_err(|e| format!("Pdfium initialization lock poisoned: {e}"))?;
 
-    if let Ok(dll_path) = find_pdfium_dll() {
-        match Pdfium::bind_to_library(&dll_path) {
+    if let Ok(lib_path) = find_pdfium_library() {
+        match Pdfium::bind_to_library(&lib_path) {
             Ok(bindings) => {
-                let _ = PDFIUM_PATH.set(dll_path);
+                let _ = PDFIUM_PATH.set(lib_path);
                 return Ok(Pdfium::new(bindings));
             }
             Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => {
@@ -175,7 +153,7 @@ pub fn bind_pdfium() -> Result<Pdfium, String> {
             Err(e) => {
                 return Err(format!(
                     "Failed to bind PDFium at {}: {e}",
-                    dll_path.display()
+                    lib_path.display()
                 ));
             }
         }

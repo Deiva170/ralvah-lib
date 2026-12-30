@@ -7,20 +7,26 @@ on:
 
 jobs:
   check:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Check workspace & examples
+      - name: Check workspace & examples (cross-platform defaults)
         run: cargo check --workspace --examples
       - name: Check decoupled feature matrix
         run: |
           cargo check -p ralvah-ocr --no-default-features
           cargo check -p ralvah-ocr --no-default-features --features pdf
-          cargo check -p ralvah-ocr --no-default-features --features directml
           cargo check -p ralvah-office --no-default-features
           cargo check -p ralvah-office --no-default-features --features pdf-export
           cargo check -p ralvah-office --no-default-features --features pdf-import
+      - name: Check Windows DirectML feature
+        if: matrix.os == 'windows-latest'
+        run: cargo check -p ralvah-ocr --features directml
       - name: Build docs
         run: |
           cargo doc --workspace --no-deps
@@ -34,8 +40,11 @@ jobs:
           cargo test -p ralvah-ocr --lib test_postprocess_dehyphenation_and_punctuation
           cargo test -p ralvah-ocr --lib test_preprocess_deskew_and_shadow_cleanup
           cargo test -p ralvah-ocr --lib test_xy_cut_separates_side_by_side_blocks
+          cargo test -p ralvah-ocr --lib hardware::tests::test_detect_hardware
           cargo test -p ralvah-ocr --no-default-features --lib test_postprocess_dehyphenation_and_punctuation
           cargo test -p ralvah-ocr --no-default-features --lib test_pdf_input_requires_pdf_feature
+          cargo test -p ralvah-ocr --no-default-features --lib hardware::tests::test_detect_hardware
           cargo test -p ralvah-office --lib test_docx
+          cargo test -p ralvah-office --lib pdf_render::tests::test_split_font_dirs_handles_os_separator_and_commas
           cargo test -p ralvah-office --no-default-features --lib
           cargo test -p ralvah-office --no-default-features --features pdf-export --lib test_pdf_export_standalone_without_pdf_import

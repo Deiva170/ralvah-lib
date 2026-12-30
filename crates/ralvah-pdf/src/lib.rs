@@ -22,6 +22,7 @@
 
 pub mod layout;
 pub mod ops;
+mod platform;
 
 pub use layout::{
     extract_pdf_slides_for_pptx, extract_pdf_tables_for_xlsx, extract_pdf_visual_document,

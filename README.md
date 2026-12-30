@@ -12,12 +12,18 @@ Native Rust PDF, multilingual OCR (**PP-OCRv5** + DirectML), and 100% pure-Rust 
 
 `ralvah-ocr` and `ralvah-office` can be used autonomously without depending on `ralvah-pdf`:
 
-| Crate | Features *(all enabled by default)* | Minimal standalone usage |
-|---|---|---|
-| `ralvah-ocr` | `directml`, `pdf` | `default-features = false` → CPU + image-only OCR (no `ralvah-pdf`, `pdfium-render`, or `lopdf`) |
-| `ralvah-office` | `pdf-import`, `pdf-export` | `default-features = false` → Office read/write only (no `ralvah-pdf`, `krilla`, `fontdb`, or `ttf-parser`) |
+| Crate | Default features | Optional features | Minimal standalone usage |
+|---|---|---|---|
+| `ralvah-ocr` | `pdf` *(CPU-safe on Linux/macOS)* | `directml` (Windows), `cuda`, `openvino`, `coreml` (macOS), `load-dynamic` | `default-features = false` → CPU + image-only OCR (no `ralvah-pdf`, `pdfium-render`, or `lopdf`) |
+| `ralvah-office` | `pdf-import`, `pdf-export` | — | `default-features = false` → Office read/write only (no `ralvah-pdf`, `krilla`, `fontdb`, or `ttf-parser`) |
 
-You can also mix individual features, e.g. `ralvah-ocr` with `["pdf"]` (CPU + PDF) or `ralvah-office` with `["pdf-export"]` (Office/HTML → PDF without PDFium).
+You can also mix individual features, e.g. `ralvah-ocr` with `["directml"]` (Windows GPU), `ralvah-ocr` with `["cuda", "load-dynamic"]` (Linux server), or `ralvah-office` with `["pdf-export"]` (Office/HTML → PDF without PDFium).
+
+## Linux / Headless Server Setup
+
+- **PDFium (`ralvah-pdf` / `ralvah-ocr --features pdf` / `ralvah-office --features pdf-import`):** install `libpdfium.so` (`chromium/7881`+ ABI) in `/usr/local/lib` or `/usr/lib/x86_64-linux-gnu`, add its dir to `LD_LIBRARY_PATH`, or set `RALVAH_PDFIUM_PATH`.
+- **ONNX Runtime (`ralvah-ocr`):** default builds use CPU and work out of the box on Linux/macOS; enable `cuda`/`openvino` for GPU or `load-dynamic` in air-gapped Docker builds. Point `RALVAH_MODELS_DIR` to the downloaded PP-OCRv5 directory (requires `det` + `cls` + at least one language pack).
+- **Fonts (`ralvah-office --features pdf-export`):** install `fonts-liberation`, `fonts-dejavu-core`, `fonts-crosextra-carlito`, `fonts-crosextra-caladea`, or pass `RALVAH_FONTS_DIR="/app/fonts:/extra/fonts"` (OS PATH separator `:` / `;` and commas are supported).
 
 ## License & Third-Party Assets
 

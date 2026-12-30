@@ -2,6 +2,7 @@
 name = "ralvah-pdf"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -9,6 +10,10 @@ readme = "README.md"
 description = "Native Rust PDF toolkit (20+ operations) and 4-stage geometric PDF layout reconstructor."
 keywords = ["pdf", "pdfium", "document", "layout", "extraction"]
 categories = ["parsing", "multimedia::images"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 base64 = "0.22"

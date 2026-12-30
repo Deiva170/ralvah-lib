@@ -21,6 +21,9 @@ For Office read/write + pure-Rust Office/HTML → PDF without PDFium/`ralvah-pdf
 ralvah-office = { version = "0.1.0", default-features = false, features = ["pdf-export"] }
 ```
 
+## Headless Linux Fonts
+For accurate metrics on minimal Debian/Ubuntu/Alpine containers when `pdf-export` is enabled, install metric-compatible fonts (e.g. `fonts-liberation`, `fonts-dejavu-core`, `fonts-crosextra-carlito`, `fonts-crosextra-caladea`) or point `RALVAH_FONTS_DIR="/path/a:/path/b"` (or `ralvah_office::add_font_dir(...)`) to your TTF/OTF directory.
+
 ## Quick Start
 ```rust
 use ralvah_office::{convert_pdf_for_edit, office_to_pdf, pdf_to_pdfa};

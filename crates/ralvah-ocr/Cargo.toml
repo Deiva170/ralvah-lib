@@ -2,18 +2,27 @@
 name = "ralvah-ocr"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
 readme = "README.md"
-description = "Native Rust multilingual PP-OCRv5 engine with DirectML GPU acceleration, auto-deskew, shadow removal, multi-image PDF separation, and searchable PDF output."
-keywords = ["ocr", "paddleocr", "onnx", "pdf", "directml"]
+description = "Cross-platform Rust multilingual PP-OCRv5 engine with optional GPU acceleration (DirectML, CUDA, OpenVINO, CoreML), preprocessing, multi-image PDF separation, and searchable PDF output."
+keywords = ["ocr", "paddleocr", "onnx", "pdf", "computer-vision"]
 categories = ["computer-vision", "text-processing"]
 
+[package.metadata.docs.rs]
+features = ["pdf"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
-default = ["directml", "pdf"]
-directml = ["ort/directml"]
+default = ["pdf"]
 pdf = ["dep:ralvah-pdf", "dep:pdfium-render", "dep:lopdf"]
+directml = ["ort/directml"]
+cuda = ["ort/cuda"]
+openvino = ["ort/openvino"]
+coreml = ["ort/coreml"]
+load-dynamic = ["ort/load-dynamic"]
 
 [dependencies]
 image = "0.25"

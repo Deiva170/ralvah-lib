@@ -62,20 +62,30 @@ struct FontRegistry {
 
 static FONT_REGISTRY: OnceLock<Mutex<FontRegistry>> = OnceLock::new();
 
+fn split_font_dirs(raw: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::env::split_paths(raw) {
+        let s = entry.to_string_lossy();
+        for part in s.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                out.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    out
+}
+
 fn registry() -> &'static Mutex<FontRegistry> {
     FONT_REGISTRY.get_or_init(|| {
         let mut db = Database::new();
         db.load_system_fonts();
         let mut loaded_dirs = Vec::new();
         if let Ok(env_dirs) = std::env::var("RALVAH_FONTS_DIR") {
-            for part in env_dirs.split([';', ',']) {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() {
-                    let p = PathBuf::from(trimmed);
-                    if p.is_dir() {
-                        db.load_fonts_dir(&p);
-                        loaded_dirs.push(p);
-                    }
+            for p in split_font_dirs(&env_dirs) {
+                if p.is_dir() {
+                    db.load_fonts_dir(&p);
+                    loaded_dirs.push(p);
                 }
             }
         }
@@ -90,7 +100,8 @@ fn registry() -> &'static Mutex<FontRegistry> {
 /// Register an additional directory of `.ttf` / `.otf` fonts for PDF rendering.
 ///
 /// Useful in headless or minimal container environments that lack system fonts.
-/// You can also pass comma- or semicolon-separated paths via `RALVAH_FONTS_DIR`.
+/// You can also pass OS path-separated (`:` on Linux/macOS, `;` on Windows) or
+/// comma-separated paths via `RALVAH_FONTS_DIR`.
 pub fn add_font_dir<P: AsRef<Path>>(path: P) {
     let p = path.as_ref().to_path_buf();
     if !p.is_dir() {
@@ -175,9 +186,13 @@ impl FontRegistry {
                     "Times New Roman",
                     "Georgia",
                     "Cambria",
+                    "Caladea",
+                    "Tinos",
                     "Liberation Serif",
                     "DejaVu Serif",
                     "Noto Serif",
+                    "FreeSerif",
+                    "Nimbus Roman",
                 ] {
                     chain.push(Family::Name(n));
                 }
@@ -188,9 +203,12 @@ impl FontRegistry {
                     "Consolas",
                     "Courier New",
                     "Cascadia Mono",
+                    "Cousine",
                     "Liberation Mono",
                     "DejaVu Sans Mono",
                     "Noto Sans Mono",
+                    "Ubuntu Mono",
+                    "FreeMono",
                 ] {
                     chain.push(Family::Name(n));
                 }
@@ -200,11 +218,18 @@ impl FontRegistry {
                 for n in [
                     "Arial",
                     "Calibri",
+                    "Carlito",
+                    "Arimo",
                     "Segoe UI",
                     "Helvetica",
                     "Liberation Sans",
                     "DejaVu Sans",
                     "Noto Sans",
+                    "Ubuntu",
+                    "Cantarell",
+                    "Roboto",
+                    "Inter",
+                    "FreeSans",
                 ] {
                     chain.push(Family::Name(n));
                 }
@@ -224,9 +249,36 @@ impl FontRegistry {
             }
         }
 
-        // Fallback to any face in the database
-        let first_id = self.db.faces().next().map(|f| f.id)?;
-        self.load_id(first_id)
+        // Fallback: score all faces (skipping emoji/symbol fonts first) and pick the first loadable one.
+        let want_weight = if bold { 700i32 } else { 400i32 };
+        let mut candidates: Vec<(i32, FontId)> = self
+            .db
+            .faces()
+            .map(|f| {
+                let name = f
+                    .families
+                    .first()
+                    .map(|(n, _)| n.to_lowercase())
+                    .unwrap_or_default();
+                let is_symbol_or_emoji = name.contains("emoji")
+                    || name.contains("symbol")
+                    || name.contains("dingbat")
+                    || name.contains("wingding")
+                    || name.contains("webding");
+                let penalty = if is_symbol_or_emoji { 10_000 } else { 0 };
+                let style_penalty = if f.style == style { 0 } else { 200 };
+                let weight_penalty = (f.weight.0 as i32 - want_weight).abs();
+                (penalty + style_penalty + weight_penalty, f.id)
+            })
+            .collect();
+        candidates.sort_by_key(|(score, _)| *score);
+
+        for (_, id) in candidates {
+            if let Some(loaded) = self.load_id(id) {
+                return Some(loaded);
+            }
+        }
+        None
     }
 
     fn find_fallback_for_char(&mut self, ch: char, bold: bool, italic: bool) -> Option<Arc<CachedFont>> {
@@ -2954,4 +3006,20 @@ pub(crate) fn html_to_pdf_native(input_path: &str, output_path: &str) -> Result<
 pub(crate) fn pdf_to_pdfa_native(input_path: &str, output_path: &str) -> Result<String, String> {
     let bytes = render_input_to_pdf_bytes(input_path, true)?;
     write_bytes_atomic(output_path, &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_font_dirs_handles_os_separator_and_commas() {
+        #[cfg(windows)]
+        let raw = r"C:\fonts\a;C:\fonts\b,C:\fonts\c";
+        #[cfg(not(windows))]
+        let raw = "/usr/share/fonts/a:/usr/share/fonts/b,/usr/share/fonts/c";
+
+        let dirs = split_font_dirs(raw);
+        assert_eq!(dirs.len(), 3, "Expected 3 font dirs, got {dirs:?}");
+    }
 }

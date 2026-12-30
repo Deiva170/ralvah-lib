@@ -9,11 +9,16 @@
 //! - Searchable PDF generation (invisible WinAnsi text layer)
 //!
 //! ## Cargo Features
-//! - `directml` *(default)*: optional **DirectML GPU** acceleration with automatic CPU fallback
 //! - `pdf` *(default)*: PDF input rendering, multi-image page separation, and searchable PDF output (via `ralvah-pdf`, `pdfium-render`, and `lopdf`)
+//! - `directml`: optional **DirectML GPU** acceleration on Windows (opt-in so Linux/macOS build out of the box)
+//! - `cuda`: optional **CUDA GPU** acceleration (`ort/cuda`)
+//! - `openvino`: optional **OpenVINO** acceleration (`ort/openvino`)
+//! - `coreml`: optional **CoreML** acceleration on macOS (`ort/coreml`)
+//! - `load-dynamic`: load ONNX Runtime dynamically at runtime (`ort/load-dynamic`) for air-gapped Linux/Docker builds
 //!
-//! Use `--no-default-features` for a CPU + image-only build with zero PDF dependencies, or
-//! `--no-default-features --features pdf` for CPU + PDF OCR.
+//! > **Note:** This crate pins `ort = "2.0.0-rc.15"` until `ort 2.0.0` reaches GA.
+//!
+//! Use `--no-default-features` for a CPU + image-only build with zero PDF dependencies.
 //!
 //! ## Runtime Note
 //! Download the Apache 2.0 PP-OCRv5 ONNX weights using `scripts/download_models.*`
@@ -31,6 +36,7 @@
 
 pub mod engine;
 pub mod hardware;
+mod platform;
 
 pub use engine::*;
 pub use hardware::{detect_hardware, HardwareInfo};

@@ -3449,9 +3449,9 @@ fn build_pptx_bytes(slides: &[SlideData]) -> Result<Vec<u8>, String> {
 </Relationships>"#;
 
     let theme_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="AlvahTheme">
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="RAlvahTheme">
   <a:themeElements>
-    <a:clrScheme name="Alvah">
+    <a:clrScheme name="RAlvah">
       <a:dk1><a:srgbClr val="111111"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
       <a:dk2><a:srgbClr val="334155"/></a:dk2><a:lt2><a:srgbClr val="F8FAFC"/></a:lt2>
       <a:accent1><a:srgbClr val="3B82F6"/></a:accent1><a:accent2><a:srgbClr val="6366F1"/></a:accent2>
@@ -3459,11 +3459,11 @@ fn build_pptx_bytes(slides: &[SlideData]) -> Result<Vec<u8>, String> {
       <a:accent5><a:srgbClr val="EF4444"/></a:accent5><a:accent6><a:srgbClr val="8B5CF6"/></a:accent6>
       <a:hlink><a:srgbClr val="2563EB"/></a:hlink><a:folHlink><a:srgbClr val="7C3AED"/></a:folHlink>
     </a:clrScheme>
-    <a:fontScheme name="Alvah">
+    <a:fontScheme name="RAlvah">
       <a:majorFont><a:latin typeface="Calibri"/></a:majorFont>
       <a:minorFont><a:latin typeface="Calibri"/></a:minorFont>
     </a:fontScheme>
-    <a:fmtScheme name="Alvah"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>
+    <a:fmtScheme name="RAlvah"><a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme>
   </a:themeElements>
 </a:theme>"#;
 

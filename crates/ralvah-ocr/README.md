@@ -11,16 +11,24 @@ Native Rust multilingual **PP-OCRv5** OCR engine extracted from **RAlvah** (no P
 - Searchable PDF export (invisible WinAnsi text layer)
 
 ## Cargo Features
-- `directml` *(default)*: DirectML GPU acceleration on Windows with automatic CPU fallback
 - `pdf` *(default)*: PDF input rendering, multi-image PDF page separation, and searchable PDF output (`ralvah-pdf`, `pdfium-render`, `lopdf`)
+- `directml`: optional DirectML GPU acceleration on Windows (opt-in so Linux/macOS compile with default features)
+- `cuda` / `openvino` / `coreml`: optional execution providers forwarded to `ort`
+- `load-dynamic`: load `libonnxruntime` dynamically at runtime (useful in air-gapped Linux/Docker containers)
 
-For autonomous image-only OCR without PDF or GPU dependencies:
+> **Prerelease note:** depends on `ort = "2.0.0-rc.15"` until `ort 2.0.0` reaches stable.
+
+For autonomous image-only OCR (CPU, zero PDF deps):
 ```toml
 ralvah-ocr = { version = "0.1.0", default-features = false }
 ```
-For CPU-only OCR with PDF support:
+For Windows with DirectML GPU + PDF support:
 ```toml
-ralvah-ocr = { version = "0.1.0", default-features = false, features = ["pdf"] }
+ralvah-ocr = { version = "0.1.0", features = ["directml"] }
+```
+For Linux servers with CUDA + dynamic ONNX Runtime:
+```toml
+ralvah-ocr = { version = "0.1.0", features = ["cuda", "load-dynamic"] }
 ```
 
 ## Quick Start

@@ -363,6 +363,7 @@ fn normalize_pdf_text(raw: &str) -> String {
     out
 }
 
+#[doc(hidden)]
 pub fn clean_pdf_font_family(raw_name: &str) -> String {
     let mut name = raw_name.trim().to_string();
     if name.is_empty() {
