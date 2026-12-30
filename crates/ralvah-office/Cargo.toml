@@ -1,0 +1,27 @@
+[package]
+name = "ralvah-office"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Native Rust DOCX, XLSX, PPTX, ODT, HTML, Markdown, and TXT document engine with high-fidelity PDF-to-Office conversion."
+keywords = ["docx", "xlsx", "pptx", "office", "pdf"]
+categories = ["parsing", "encoding"]
+
+[dependencies]
+base64 = "0.22"
+calamine = "0.41"
+csv = "1"
+image = "0.25"
+quick-xml = "0.37"
+ralvah-pdf = { version = "0.1.0", path = "../ralvah-pdf" }
+regex = "1"
+rust_xlsxwriter = "0.107"
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+lopdf = "0.48"

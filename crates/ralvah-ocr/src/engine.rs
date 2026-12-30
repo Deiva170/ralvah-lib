@@ -1,0 +1,2590 @@
+use std::collections::{BTreeMap, HashMap};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use image::imageops::FilterType;
+use image::{DynamicImage, GenericImageView, ImageFormat, RgbImage};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
+use ndarray::Array4;
+use ort::environment::Environment;
+#[cfg(feature = "directml")]
+use ort::ep;
+use ort::session::builder::GraphOptimizationLevel;
+use ort::session::Session;
+use ort::value::Tensor;
+use pdfium_render::prelude::*;
+use serde::Serialize;
+
+use crate::hardware::detect_hardware;
+
+const DET_MODEL_FILE: &str = "ch_PP-OCRv5_mobile_det.onnx";
+const CLS_MODEL_FILE: &str = "ch_ppocr_mobile_v2.0_cls_infer.onnx";
+
+const REC_LATIN_FILE: &str = "latin_PP-OCRv5_rec_mobile_infer.onnx";
+const KEYS_LATIN_FILE: &str = "ppocrv5_latin_dict.txt";
+
+const REC_MULTI_FILE: &str = "ch_PP-OCRv5_rec_mobile_infer.onnx";
+const KEYS_MULTI_FILE: &str = "ppocrv5_dict.txt";
+
+const REC_CYRILLIC_FILE: &str = "eslav_PP-OCRv5_rec_mobile_infer.onnx";
+const KEYS_CYRILLIC_FILE: &str = "ppocrv5_eslav_dict.txt";
+
+const DET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const DET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+const DET_THRESH: f32 = 0.30;
+const DET_BOX_THRESH: f32 = 0.45;
+const DET_UNCLIP_RATIO: f32 = 1.5;
+
+const CLS_THRESH: f32 = 0.90;
+const REC_DEFAULT_HEIGHT: u32 = 48;
+const REC_MIN_WIDTH: u32 = 32;
+const REC_MAX_WIDTH: u32 = 1280;
+const REC_CONF_THRESH: f32 = 0.35;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcrLangProfile {
+    Latin,
+    Multi,
+    Cyrillic,
+    Auto,
+}
+
+impl OcrLangProfile {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "multi" | "cjk" | "zh" | "ja" | "ch" => Self::Multi,
+            "cyrillic" | "eslav" | "ru" | "uk" | "bg" => Self::Cyrillic,
+            "auto" => Self::Auto,
+            _ => Self::Latin,
+        }
+    }
+
+    fn concrete_key(self) -> &'static str {
+        match self {
+            Self::Multi => "multi",
+            Self::Cyrillic => "cyrillic",
+            Self::Latin | Self::Auto => "latin",
+        }
+    }
+
+    fn profile_id(self) -> &'static str {
+        match self {
+            Self::Multi => "ppocrv5-multi",
+            Self::Cyrillic => "ppocrv5-cyrillic",
+            Self::Latin | Self::Auto => "ppocrv5-latin",
+        }
+    }
+
+    fn rec_and_keys(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Multi => (REC_MULTI_FILE, KEYS_MULTI_FILE),
+            Self::Cyrillic => (REC_CYRILLIC_FILE, KEYS_CYRILLIC_FILE),
+            Self::Latin | Self::Auto => (REC_LATIN_FILE, KEYS_LATIN_FILE),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OcrResult {
+    pub text: String,
+    pub pages: u32,
+    pub backend: String,
+    pub profile: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DetectedBox {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    angle_rad: f32,
+}
+
+#[derive(Debug, Clone)]
+struct TextBox {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    text: String,
+    confidence: f32,
+}
+
+struct PageOcrData {
+    width: u32,
+    height: u32,
+    boxes: Vec<TextBox>,
+    full_text: String,
+    raw_box_count: usize,
+    mean_confidence: f32,
+}
+
+struct OcrEngine {
+    det: Session,
+    det_gpu: bool,
+    cls: Session,
+    cls_gpu: bool,
+    rec: Session,
+    rec_gpu: bool,
+    rec_model_file: &'static str,
+    rec_height: u32,
+    keys: Vec<String>,
+    backend: String,
+}
+
+static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+static CUSTOM_MODELS_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static ENGINE_CACHE: OnceLock<Mutex<HashMap<(bool, &'static str), OcrEngine>>> = OnceLock::new();
+
+/// Override the directory containing the PP-OCRv5 ONNX models and dictionaries.
+pub fn set_models_dir<P: AsRef<Path>>(dir: P) {
+    let slot = CUSTOM_MODELS_DIR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = slot.lock() {
+        *g = Some(dir.as_ref().to_path_buf());
+    }
+}
+
+fn get_ort_env() -> Result<&'static Environment, String> {
+    let res = ORT_ENV.get_or_init(|| {
+        ort::init()
+            .with_name("RAlvah")
+            .build()
+            .map_err(|e| format!("Failed to initialize ONNX Runtime environment: {e}"))
+    });
+    res.as_ref().map_err(|e| e.clone())
+}
+
+pub fn resolve_models_dir() -> Result<PathBuf, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(slot) = CUSTOM_MODELS_DIR.get() {
+        if let Ok(g) = slot.lock() {
+            if let Some(ref custom) = *g {
+                candidates.push(custom.clone());
+            }
+        }
+    }
+    if let Ok(env_dir) = std::env::var("RALVAH_MODELS_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("resources").join("models"));
+            candidates.push(dir.join("models"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("resources").join("models"));
+        candidates.push(cwd.join("models"));
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("models"),
+    );
+
+    for dir in &candidates {
+        if dir.join(DET_MODEL_FILE).is_file()
+            && dir.join(CLS_MODEL_FILE).is_file()
+            && dir.join(REC_LATIN_FILE).is_file()
+            && dir.join(KEYS_LATIN_FILE).is_file()
+        {
+            return Ok(dir.clone());
+        }
+    }
+
+    Err(format!(
+        "Could not locate PP-OCRv5 models directory (set RALVAH_MODELS_DIR or call ralvah_ocr::set_models_dir). Needs {DET_MODEL_FILE}, {CLS_MODEL_FILE}, {REC_LATIN_FILE}, and {KEYS_LATIN_FILE}. Searched: {:?}",
+        candidates
+    ))
+}
+
+fn load_keys(path: &Path) -> Result<Vec<String>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read keys file {}: {e}", path.display()))?;
+    let keys: Vec<String> = raw
+        .split('\n')
+        .map(|s| s.trim_end_matches('\r').to_string())
+        .collect();
+    if keys.is_empty() {
+        return Err(format!("Keys file {} is empty", path.display()));
+    }
+    Ok(keys)
+}
+
+fn build_session(env: &Environment, model_path: &Path, want_gpu: bool) -> Result<(Session, bool), String> {
+    #[cfg(feature = "directml")]
+    if want_gpu {
+        let dml_attempt = (|| -> ort::Result<Session> {
+            let mut builder = Session::builder(env)?
+                .with_optimization_level(GraphOptimizationLevel::Level3)?
+                .with_memory_pattern(false)?
+                .with_parallel_execution(false)?
+                .with_execution_providers([ep::DirectML::default().build().error_on_failure()])?;
+            builder.commit_from_file(model_path)
+        })();
+
+        if let Ok(session) = dml_attempt {
+            return Ok((session, true));
+        }
+    }
+    #[cfg(not(feature = "directml"))]
+    let _ = want_gpu;
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4);
+
+    let session = (|| -> ort::Result<Session> {
+        let mut builder = Session::builder(env)?
+            .with_optimization_level(GraphOptimizationLevel::Level3)?
+            .with_intra_threads(threads)?;
+        builder.commit_from_file(model_path)
+    })()
+    .map_err(|e| format!("Failed to load ONNX model {}: {e}", model_path.display()))?;
+
+    Ok((session, false))
+}
+
+fn create_engine(want_gpu: bool, profile: OcrLangProfile) -> Result<OcrEngine, String> {
+    let env = get_ort_env()?;
+    let models_dir = resolve_models_dir()?;
+    let (rec_file, keys_file) = profile.rec_and_keys();
+    let keys_path = models_dir.join(keys_file);
+    let rec_path = models_dir.join(rec_file);
+    if !rec_path.is_file() || !keys_path.is_file() {
+        return Err(format!(
+            "Missing PP-OCRv5 language pack '{}' ({} / {}) in {}",
+            profile.concrete_key(),
+            rec_file,
+            keys_file,
+            models_dir.display()
+        ));
+    }
+
+    let keys = load_keys(&keys_path)?;
+    let (det, det_gpu) = build_session(env, &models_dir.join(DET_MODEL_FILE), want_gpu)?;
+    let (cls, cls_gpu) = build_session(env, &models_dir.join(CLS_MODEL_FILE), want_gpu)?;
+    let (rec, rec_gpu) = build_session(env, &rec_path, want_gpu)?;
+
+    // Detect static recognition height (32 or 48) if specified by the ONNX input tensor.
+    let mut rec_height = REC_DEFAULT_HEIGHT;
+    if let Some(first_input) = rec.inputs().first() {
+        if let Some(shape) = first_input.dtype().tensor_shape() {
+            if shape.len() == 4 && (shape[2] == 32 || shape[2] == 48) {
+                rec_height = shape[2] as u32;
+            }
+        }
+    }
+
+    let backend = if want_gpu && (det_gpu || rec_gpu) {
+        "directml".to_string()
+    } else {
+        "cpu".to_string()
+    };
+
+    Ok(OcrEngine {
+        det,
+        det_gpu,
+        cls,
+        cls_gpu,
+        rec,
+        rec_gpu,
+        rec_model_file: rec_file,
+        rec_height,
+        keys,
+        backend,
+    })
+}
+
+fn refresh_engine_backend(engine: &mut OcrEngine) {
+    engine.backend = if engine.det_gpu || engine.rec_gpu || engine.cls_gpu {
+        "directml".to_string()
+    } else {
+        "cpu".to_string()
+    };
+}
+
+fn fallback_session_to_cpu(model_file: &str) -> Result<Session, String> {
+    let env = get_ort_env()?;
+    let models_dir = resolve_models_dir()?;
+    let (session, _) = build_session(env, &models_dir.join(model_file), false)?;
+    Ok(session)
+}
+
+fn with_engine<F, R>(gpu_mode: &str, profile: OcrLangProfile, f: F) -> Result<(R, String), String>
+where
+    F: FnOnce(&mut OcrEngine) -> Result<R, String>,
+{
+    let hw = detect_hardware(gpu_mode);
+    let want_gpu = hw.active_backend == "directml";
+    let key = (want_gpu, profile.concrete_key());
+    let cache = ENGINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let mut guard = cache
+        .lock()
+        .map_err(|_| "OCR engine mutex poisoned".to_string())?;
+
+    if !guard.contains_key(&key) {
+        let engine = create_engine(want_gpu, profile)?;
+        guard.insert(key, engine);
+    }
+
+    let engine = guard.get_mut(&key).unwrap();
+    let result = f(engine)?;
+    let backend = engine.backend.clone();
+    Ok((result, backend))
+}
+
+fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false)
+}
+
+fn is_supported_image_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff")
+    )
+}
+
+fn is_precise_mode(mode: &str) -> bool {
+    mode.trim().eq_ignore_ascii_case("precise")
+}
+
+struct RenderedPdfPage {
+    image: RgbImage,
+    image_regions: Vec<(u32, u32, u32, u32)>,
+}
+
+fn box_iou(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> f32 {
+    let ix0 = a.0.max(b.0);
+    let iy0 = a.1.max(b.1);
+    let ix1 = a.2.min(b.2);
+    let iy1 = a.3.min(b.3);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return 0.0;
+    }
+    let inter = (ix1 - ix0) * (iy1 - iy0);
+    let area_a = (a.2 - a.0).max(0.0) * (a.3 - a.1).max(0.0);
+    let area_b = (b.2 - b.0).max(0.0) * (b.3 - b.1).max(0.0);
+    let union = area_a + area_b - inter;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+fn collect_pdf_image_boxes(
+    obj: &PdfPageObject<'_>,
+    parent_matrix: PdfMatrix,
+    out: &mut Vec<(f32, f32, f32, f32)>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    match obj {
+        PdfPageObject::XObjectForm(form_obj) => {
+            let child_matrix = form_obj
+                .matrix()
+                .map(|m| m * parent_matrix)
+                .unwrap_or(parent_matrix);
+            for child in form_obj.iter() {
+                collect_pdf_image_boxes(&child, child_matrix, out, depth + 1);
+            }
+        }
+        PdfPageObject::Image(_) => {
+            let Ok(quad) = obj.bounds() else {
+                return;
+            };
+            let rect = quad.transform(parent_matrix).to_rect();
+            let left = rect.left().value;
+            let bottom = rect.bottom().value;
+            let right = rect.right().value;
+            let top = rect.top().value;
+            if left.is_finite() && bottom.is_finite() && right.is_finite() && top.is_finite() {
+                let x0 = left.min(right);
+                let x1 = left.max(right);
+                let y0 = bottom.min(top);
+                let y1 = bottom.max(top);
+                if x1 - x0 >= 1.0 && y1 - y0 >= 1.0 {
+                    out.push((x0, y0, x1, y1));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_page_image_regions_px(
+    page: &PdfPage<'_>,
+    img_w: u32,
+    img_h: u32,
+) -> Vec<(u32, u32, u32, u32)> {
+    let crop_rect = page
+        .boundaries()
+        .crop()
+        .or_else(|_| page.boundaries().media())
+        .ok()
+        .map(|b| b.bounds);
+    let (ox, oy, crop_w, crop_h) = match crop_rect {
+        Some(cr) => (
+            cr.left().value,
+            cr.bottom().value,
+            (cr.right().value - cr.left().value).max(1.0),
+            (cr.top().value - cr.bottom().value).max(1.0),
+        ),
+        None => (0.0, 0.0, page.width().value.max(1.0), page.height().value.max(1.0)),
+    };
+
+    let mut raw_pt = Vec::new();
+    for obj in page.objects().iter() {
+        collect_pdf_image_boxes(&obj, PdfMatrix::identity(), &mut raw_pt, 0);
+    }
+
+    let page_area = crop_w * crop_h;
+    let mut filtered: Vec<(f32, f32, f32, f32)> = raw_pt
+        .into_iter()
+        .filter_map(|(l, b, r, t)| {
+            let nl = (l - ox).clamp(0.0, crop_w);
+            let nr = (r - ox).clamp(0.0, crop_w);
+            let nb = (b - oy).clamp(0.0, crop_h);
+            let nt = (t - oy).clamp(0.0, crop_h);
+            let w = nr - nl;
+            let h = nt - nb;
+            if w < 48.0 || h < 48.0 || (w * h) < page_area * 0.015 {
+                None
+            } else {
+                Some((nl, nb, nr, nt))
+            }
+        })
+        .collect();
+
+    // Deduplicate overlapping images (IoU > 0.70, keep larger)
+    filtered.sort_by(|a, b| {
+        let area_a = (a.2 - a.0) * (a.3 - a.1);
+        let area_b = (b.2 - b.0) * (b.3 - b.1);
+        area_b
+            .partial_cmp(&area_a)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut deduped: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for cand in filtered {
+        if deduped.iter().any(|existing| box_iou(*existing, cand) > 0.70) {
+            continue;
+        }
+        deduped.push(cand);
+    }
+
+    if deduped.is_empty() {
+        return Vec::new();
+    }
+
+    // Sort in reading order: group into horizontal bands (vertical overlap > 30%),
+    // top-to-bottom bands (higher PDF Y first), left-to-right within each band.
+    deduped.sort_by(|a, b| {
+        let cy_a = 0.5 * (a.1 + a.3);
+        let cy_b = 0.5 * (b.1 + b.3);
+        cy_b.partial_cmp(&cy_a).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut bands: Vec<Vec<(f32, f32, f32, f32)>> = Vec::new();
+    for bx in deduped {
+        let bh = (bx.3 - bx.1).max(1.0);
+        let mut placed = false;
+        for band in &mut bands {
+            let ref_y0 = band.iter().map(|r| r.1).fold(f32::INFINITY, f32::min);
+            let ref_y1 = band.iter().map(|r| r.3).fold(f32::NEG_INFINITY, f32::max);
+            let band_h = (ref_y1 - ref_y0).max(1.0);
+            let overlap = (bx.3.min(ref_y1) - bx.1.max(ref_y0)).max(0.0);
+            if overlap / bh.min(band_h) > 0.30 {
+                band.push(bx);
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            bands.push(vec![bx]);
+        }
+    }
+
+    bands.sort_by(|a, b| {
+        let top_a = a.iter().map(|r| r.3).fold(f32::NEG_INFINITY, f32::max);
+        let top_b = b.iter().map(|r| r.3).fold(f32::NEG_INFINITY, f32::max);
+        top_b
+            .partial_cmp(&top_a)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let sx = img_w as f32 / crop_w;
+    let sy = img_h as f32 / crop_h;
+    let mut regions_px = Vec::new();
+    for mut band in bands {
+        band.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (l, b, r, t) in band {
+            let x0 = (l * sx).floor().clamp(0.0, img_w as f32) as u32;
+            let x1 = (r * sx).ceil().clamp(0.0, img_w as f32) as u32;
+            let y0 = ((crop_h - t) * sy).floor().clamp(0.0, img_h as f32) as u32;
+            let y1 = ((crop_h - b) * sy).ceil().clamp(0.0, img_h as f32) as u32;
+            if x1 > x0 + 8 && y1 > y0 + 8 {
+                regions_px.push((x0, y0, x1, y1));
+            }
+        }
+    }
+
+    regions_px
+}
+
+fn render_pdf_pages_with_regions(path: &Path, dpi: f32) -> Result<Vec<RenderedPdfPage>, String> {
+    let pdfium = ralvah_pdf::bind_pdfium()?;
+    let document = pdfium
+        .load_pdf_from_file(path, None)
+        .map_err(|e| format!("Failed to open PDF {}: {e}", path.display()))?;
+
+    let mut pages = Vec::new();
+    for page in document.pages().iter() {
+        let width_pt = page.width().value;
+        let target_w = ((width_pt * dpi / 72.0).round() as i32).clamp(64, 6000);
+        let config = PdfRenderConfig::new()
+            .set_target_width(target_w)
+            .set_maximum_height(6000);
+        let bitmap = page
+            .render_with_config(&config)
+            .map_err(|e| format!("Failed to render PDF page: {e}"))?;
+        let dyn_img: DynamicImage = bitmap
+            .as_image()
+            .map_err(|e| format!("Failed to convert rendered PDF page to image: {e}"))?;
+        let rgb = dyn_img.to_rgb8();
+        let image_regions = extract_page_image_regions_px(&page, rgb.width(), rgb.height());
+        pages.push(RenderedPdfPage {
+            image: rgb,
+            image_regions,
+        });
+    }
+
+    Ok(pages)
+}
+
+fn load_input_pages(path: &Path, mode: &str) -> Result<Vec<RenderedPdfPage>, String> {
+    if !path.is_file() {
+        return Err(format!("Input file does not exist: {}", path.display()));
+    }
+    if is_pdf_path(path) {
+        let dpi = if is_precise_mode(mode) { 220.0 } else { 150.0 };
+        render_pdf_pages_with_regions(path, dpi)
+    } else if is_supported_image_ext(path) {
+        let img = image::open(path)
+            .map_err(|e| format!("Failed to open image {}: {e}", path.display()))?;
+        Ok(vec![RenderedPdfPage {
+            image: img.to_rgb8(),
+            image_regions: Vec::new(),
+        }])
+    } else {
+        Err(format!("Unsupported file format: {}", path.display()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Image Preprocessing: Shadow Removal, Auto-Deskew, Oriented Crops
+// ---------------------------------------------------------------------------
+
+fn pixel_luma(p: &image::Rgb<u8>) -> f32 {
+    0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
+}
+
+fn normalize_uneven_lighting(img: &RgbImage) -> RgbImage {
+    let (w, h) = (img.width(), img.height());
+    if w < 32 || h < 32 {
+        return img.clone();
+    }
+
+    // Measure 85th-percentile luma across a 4x4 grid to detect shadows / dark photos
+    let mut cell_bgs = Vec::with_capacity(16);
+    for gy in 0..4u32 {
+        for gx in 0..4u32 {
+            let x0 = (gx * w) / 4;
+            let x1 = ((gx + 1) * w) / 4;
+            let y0 = (gy * h) / 4;
+            let y1 = ((gy + 1) * h) / 4;
+            let step_x = ((x1 - x0) / 16).max(1);
+            let step_y = ((y1 - y0) / 16).max(1);
+            let mut vals = Vec::new();
+            let mut y = y0;
+            while y < y1 {
+                let mut x = x0;
+                while x < x1 {
+                    vals.push(pixel_luma(img.get_pixel(x, y)));
+                    x += step_x;
+                }
+                y += step_y;
+            }
+            if !vals.is_empty() {
+                vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let idx = ((vals.len() - 1) as f32 * 0.85).round() as usize;
+                cell_bgs.push(vals[idx.min(vals.len() - 1)]);
+            }
+        }
+    }
+
+    let min_bg = cell_bgs.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_bg = cell_bgs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    // Clean digital PDF renders have bright uniform background -> leave untouched
+    if (max_bg - min_bg) <= 22.0 && min_bg >= 195.0 {
+        return img.clone();
+    }
+
+    let sw = (w / 10).max(16);
+    let sh = (h / 10).max(16);
+    let small = image::imageops::resize(img, sw, sh, FilterType::Triangle);
+    let blurred = image::imageops::blur(&small, 2.5);
+    let bg_img = image::imageops::resize(&blurred, w, h, FilterType::Triangle);
+
+    let mut out = RgbImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let p = img.get_pixel(x, y);
+            let bg = bg_img.get_pixel(x, y);
+            let nr = ((p[0] as f32 * 255.0) / (bg[0] as f32).max(36.0)).clamp(0.0, 255.0);
+            let ng = ((p[1] as f32 * 255.0) / (bg[1] as f32).max(36.0)).clamp(0.0, 255.0);
+            let nb = ((p[2] as f32 * 255.0) / (bg[2] as f32).max(36.0)).clamp(0.0, 255.0);
+            // Gentle contrast pull so faded ink stays crisp after shadow division
+            let pull = |v: f32| -> u8 {
+                if v < 215.0 {
+                    ((v - 18.0) * 1.06).clamp(0.0, 255.0) as u8
+                } else {
+                    (v * 1.03).clamp(0.0, 255.0) as u8
+                }
+            };
+            out.put_pixel(x, y, image::Rgb([pull(nr), pull(ng), pull(nb)]));
+        }
+    }
+    out
+}
+
+fn projection_variance(ink: &[u8], w: usize, h: usize, angle_deg: f32) -> f32 {
+    let rad = angle_deg.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let max_rows = h + (w as f32 * sin_a.abs()).ceil() as usize + 2;
+    let mut row_sums = vec![0u32; max_rows];
+    let offset = max_rows as f32 * 0.5;
+
+    for y in (0..h).step_by(2) {
+        let dy = y as f32 - cy;
+        let row_off = y * w;
+        for x in (0..w).step_by(2) {
+            if ink[row_off + x] == 0 {
+                continue;
+            }
+            let dx = x as f32 - cx;
+            let ry = (-dx * sin_a + dy * cos_a + offset).round() as isize;
+            if ry >= 0 && (ry as usize) < max_rows {
+                row_sums[ry as usize] += 1;
+            }
+        }
+    }
+
+    let n = row_sums.len() as f32;
+    let mean = row_sums.iter().map(|&v| v as f32).sum::<f32>() / n.max(1.0);
+    row_sums
+        .iter()
+        .map(|&v| {
+            let d = v as f32 - mean;
+            d * d
+        })
+        .sum::<f32>()
+        / n.max(1.0)
+}
+
+fn rotate_rgb_bilinear(img: &RgbImage, angle_deg: f32) -> RgbImage {
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let rad = angle_deg.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+
+    let mut out = RgbImage::from_pixel(w as u32, h as u32, image::Rgb([255, 255, 255]));
+    for y in 0..h {
+        let dy = y as f32 - cy;
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            // Inverse mapping to keep lines clean with zero holes
+            let sx = dx * cos_a + dy * sin_a + cx;
+            let sy = -dx * sin_a + dy * cos_a + cy;
+            if sx < 0.0 || sy < 0.0 || sx >= (w - 1) as f32 || sy >= (h - 1) as f32 {
+                continue;
+            }
+            let x0 = sx.floor() as u32;
+            let y0 = sy.floor() as u32;
+            let fx = sx - x0 as f32;
+            let fy = sy - y0 as f32;
+            let p00 = img.get_pixel(x0, y0);
+            let p10 = img.get_pixel(x0 + 1, y0);
+            let p01 = img.get_pixel(x0, y0 + 1);
+            let p11 = img.get_pixel(x0 + 1, y0 + 1);
+            let interp = |c: usize| -> u8 {
+                let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
+                let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+                (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8
+            };
+            out.put_pixel(x as u32, y as u32, image::Rgb([interp(0), interp(1), interp(2)]));
+        }
+    }
+    out
+}
+
+fn auto_deskew_image(img: &RgbImage) -> (RgbImage, f32) {
+    let (orig_w, orig_h) = (img.width(), img.height());
+    if orig_w < 80 || orig_h < 80 {
+        return (img.clone(), 0.0);
+    }
+
+    let scale = if orig_w > 600 { 600.0 / orig_w as f32 } else { 1.0 };
+    let sw = ((orig_w as f32 * scale).round() as u32).max(32);
+    let sh = ((orig_h as f32 * scale).round() as u32).max(32);
+    let small = if sw == orig_w && sh == orig_h {
+        img.clone()
+    } else {
+        image::imageops::resize(img, sw, sh, FilterType::Triangle)
+    };
+
+    let mut lumas = Vec::with_capacity((sw * sh) as usize);
+    for p in small.pixels() {
+        lumas.push(pixel_luma(p));
+    }
+    let avg = lumas.iter().sum::<f32>() / lumas.len().max(1) as f32;
+    let thresh = (avg * 0.78).clamp(60.0, 190.0);
+    let ink: Vec<u8> = lumas.iter().map(|&l| if l < thresh { 1 } else { 0 }).collect();
+    let ink_count = ink.iter().filter(|&&v| v == 1).count();
+    if ink_count < 40 || ink_count > (sw * sh) as usize / 2 {
+        return (img.clone(), 0.0);
+    }
+
+    let zero_var = projection_variance(&ink, sw as usize, sh as usize, 0.0);
+    let mut best_angle = 0.0_f32;
+    let mut best_var = zero_var;
+
+    let mut a = -12.0_f32;
+    while a <= 12.01 {
+        let v = projection_variance(&ink, sw as usize, sh as usize, a);
+        if v > best_var {
+            best_var = v;
+            best_angle = a;
+        }
+        a += 1.5;
+    }
+
+    let center = best_angle;
+    let mut ra = (center - 1.5).max(-12.0);
+    let ra_end = (center + 1.5).min(12.0);
+    while ra <= ra_end + 0.01 {
+        let v = projection_variance(&ink, sw as usize, sh as usize, ra);
+        if v > best_var {
+            best_var = v;
+            best_angle = ra;
+        }
+        ra += 0.3;
+    }
+
+    if best_angle.abs() >= 0.7 && best_var > zero_var * 1.12 {
+        (rotate_rgb_bilinear(img, -best_angle), -best_angle)
+    } else {
+        (img.clone(), 0.0)
+    }
+}
+
+fn preprocess_image_for_ocr(img: &RgbImage) -> RgbImage {
+    let lit = normalize_uneven_lighting(img);
+    let (deskewed, _angle) = auto_deskew_image(&lit);
+    deskewed
+}
+
+fn extract_oriented_crop(img: &RgbImage, dbox: &DetectedBox) -> RgbImage {
+    let img_w = img.width();
+    let img_h = img.height();
+    let bw = (dbox.x1 - dbox.x0).max(1.0);
+    let bh = (dbox.y1 - dbox.y0).max(1.0);
+    let angle_deg = dbox.angle_rad.to_degrees();
+
+    if angle_deg.abs() >= 2.5 && angle_deg.abs() <= 35.0 && (bw / bh) >= 2.2 {
+        let cx = 0.5 * (dbox.x0 + dbox.x1);
+        let cy = 0.5 * (dbox.y0 + dbox.y1);
+        let cos_a = dbox.angle_rad.cos();
+        let sin_a = dbox.angle_rad.sin();
+        let out_w = (bw / cos_a.abs().max(0.6)).round().clamp(8.0, img_w as f32) as u32;
+        let out_h = (bh * 0.85).round().clamp(8.0, (bh * 1.35).min(img_h as f32)) as u32;
+        let ocx = out_w as f32 * 0.5;
+        let ocy = out_h as f32 * 0.5;
+
+        let mut crop = RgbImage::from_pixel(out_w, out_h, image::Rgb([255, 255, 255]));
+        for y in 0..out_h {
+            let dy = y as f32 - ocy;
+            for x in 0..out_w {
+                let dx = x as f32 - ocx;
+                let sx = cx + dx * cos_a - dy * sin_a;
+                let sy = cy + dx * sin_a + dy * cos_a;
+                if sx < 0.0 || sy < 0.0 || sx >= (img_w - 1) as f32 || sy >= (img_h - 1) as f32 {
+                    continue;
+                }
+                let x0 = sx.floor() as u32;
+                let y0 = sy.floor() as u32;
+                let fx = sx - x0 as f32;
+                let fy = sy - y0 as f32;
+                let p00 = img.get_pixel(x0, y0);
+                let p10 = img.get_pixel(x0 + 1, y0);
+                let p01 = img.get_pixel(x0, y0 + 1);
+                let p11 = img.get_pixel(x0 + 1, y0 + 1);
+                let interp = |c: usize| -> u8 {
+                    let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
+                    let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+                    (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8
+                };
+                crop.put_pixel(x, y, image::Rgb([interp(0), interp(1), interp(2)]));
+            }
+        }
+        return crop;
+    }
+
+    let cx = dbox.x0.floor().max(0.0) as u32;
+    let cy = dbox.y0.floor().max(0.0) as u32;
+    let cw = (dbox.x1.ceil().min(img_w as f32) as u32).saturating_sub(cx);
+    let ch = (dbox.y1.ceil().min(img_h as f32) as u32).saturating_sub(cy);
+    img.view(cx, cy, cw.max(1), ch.max(1)).to_image()
+}
+
+// ---------------------------------------------------------------------------
+// Intelligent Multilingual Post-Processing
+// ---------------------------------------------------------------------------
+
+fn is_section_marker_line(line: &str) -> bool {
+    let t = line.trim();
+    (t.starts_with("=== ") && t.ends_with(" ===")) || (t.starts_with("--- ") && t.ends_with(" ---"))
+}
+
+fn clean_inline_punctuation_and_spaces(line: &str) -> String {
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || is_section_marker_line(&collapsed) {
+        return collapsed;
+    }
+
+    // Process token-by-token so URLs (http://, https://) and emails are left intact.
+    let cleaned_tokens: Vec<String> = collapsed
+        .split(' ')
+        .map(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") || tok.contains("://") {
+                return tok.to_string();
+            }
+            let chars: Vec<char> = tok.chars().collect();
+            let mut out = String::with_capacity(tok.len());
+            for (i, &ch) in chars.iter().enumerate() {
+                if matches!(ch, '¿' | '¡') && i > 0 && chars[i - 1].is_alphabetic() {
+                    out.push(' ');
+                }
+                out.push(ch);
+                if matches!(ch, ',' | ';' | '!' | '?' | ':')
+                    && i + 1 < chars.len()
+                    && chars[i + 1].is_alphabetic()
+                {
+                    out.push(' ');
+                }
+            }
+            out
+        })
+        .collect();
+
+    let joined = cleaned_tokens.join(" ");
+    let chars: Vec<char> = joined.chars().collect();
+    let mut out = String::with_capacity(joined.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        // Skip stray space before closing punctuation
+        if ch == ' '
+            && i + 1 < chars.len()
+            && matches!(chars[i + 1], ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '%')
+        {
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        // Skip stray space right after opening Spanish/parenthetical punctuation
+        if matches!(ch, '¿' | '¡' | '(' | '[') && i + 1 < chars.len() && chars[i + 1] == ' ' {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out.trim().to_string()
+}
+
+pub fn postprocess_ocr_text(raw: &str) -> String {
+    let blocks: Vec<String> = raw
+        .split("\n\n")
+        .map(|block| {
+            let trimmed_block = block.trim();
+            if trimmed_block.is_empty() {
+                return String::new();
+            }
+            let raw_lines: Vec<&str> = trimmed_block.lines().collect();
+            let mut merged: Vec<String> = Vec::with_capacity(raw_lines.len());
+
+            for raw_line in raw_lines {
+                let line = clean_inline_punctuation_and_spaces(raw_line);
+                if line.is_empty() {
+                    continue;
+                }
+                if is_section_marker_line(&line) {
+                    merged.push(line);
+                    continue;
+                }
+                // Smart de-hyphenation across wrapped lines when next line starts lowercase
+                if let Some(prev) = merged.last_mut() {
+                    if !is_section_marker_line(prev) && prev.ends_with('-') {
+                        let before_hyphen = prev.trim_end_matches('-');
+                        let prev_alpha = before_hyphen
+                            .chars()
+                            .last()
+                            .map(|c| c.is_alphabetic())
+                            .unwrap_or(false);
+                        let next_lower = line
+                            .chars()
+                            .next()
+                            .map(|c| c.is_lowercase())
+                            .unwrap_or(false);
+                        if prev_alpha && next_lower {
+                            prev.pop();
+                            prev.push_str(&line);
+                            continue;
+                        }
+                    }
+                }
+                merged.push(line);
+            }
+            merged.join("\n")
+        })
+        .filter(|b| !b.is_empty())
+        .collect();
+
+    blocks.join("\n\n")
+}
+
+fn detect_boxes(
+    det_session: &mut Session,
+    img: &RgbImage,
+    limit_side: u32,
+) -> Result<Vec<DetectedBox>, String> {
+    let orig_w = img.width();
+    let orig_h = img.height();
+    if orig_w == 0 || orig_h == 0 {
+        return Ok(Vec::new());
+    }
+
+    let max_side = orig_w.max(orig_h);
+    let ratio = if max_side > limit_side {
+        limit_side as f32 / max_side as f32
+    } else {
+        1.0
+    };
+
+    let resize_w = (((orig_w as f32 * ratio) / 32.0).round().max(1.0) as u32) * 32;
+    let resize_h = (((orig_h as f32 * ratio) / 32.0).round().max(1.0) as u32) * 32;
+
+    let resized = if resize_w == orig_w && resize_h == orig_h {
+        img.clone()
+    } else {
+        image::imageops::resize(img, resize_w, resize_h, FilterType::Triangle)
+    };
+
+    let w = resize_w as usize;
+    let h = resize_h as usize;
+    let mut input = Array4::<f32>::zeros((1, 3, h, w));
+
+    for y in 0..h {
+        for x in 0..w {
+            let p = resized.get_pixel(x as u32, y as u32);
+            // PaddleOCR models expect BGR order with ImageNet normalization.
+            let b = p[2] as f32 / 255.0;
+            let g = p[1] as f32 / 255.0;
+            let r = p[0] as f32 / 255.0;
+            input[[0, 0, y, x]] = (b - DET_MEAN[0]) / DET_STD[0];
+            input[[0, 1, y, x]] = (g - DET_MEAN[1]) / DET_STD[1];
+            input[[0, 2, y, x]] = (r - DET_MEAN[2]) / DET_STD[2];
+        }
+    }
+
+    let input_tensor = Tensor::from_array(input)
+        .map_err(|e| format!("Failed to create detection input tensor: {e}"))?;
+    let outputs = det_session
+        .run(ort::inputs![input_tensor])
+        .map_err(|e| format!("DBNet detection inference failed: {e}"))?;
+
+    let (shape, data) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| format!("Failed to extract DBNet output tensor: {e}"))?;
+
+    let dims: &[i64] = shape;
+    if dims.len() < 2 {
+        return Err(format!("Unexpected DBNet output rank: {dims:?}"));
+    }
+    let out_h = dims[dims.len() - 2] as usize;
+    let out_w = dims[dims.len() - 1] as usize;
+    if out_h == 0 || out_w == 0 || data.len() < out_h * out_w {
+        return Ok(Vec::new());
+    }
+
+    let mut mask = vec![false; out_h * out_w];
+    for i in 0..(out_h * out_w) {
+        if data[i] > DET_THRESH {
+            mask[i] = true;
+        }
+    }
+
+    let scale_x = orig_w as f32 / out_w as f32;
+    let scale_y = orig_h as f32 / out_h as f32;
+
+    let mut visited = vec![false; out_h * out_w];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut boxes: Vec<DetectedBox> = Vec::new();
+
+    for sy in 0..out_h {
+        for sx in 0..out_w {
+            let idx = sy * out_w + sx;
+            if !mask[idx] || visited[idx] {
+                continue;
+            }
+
+            visited[idx] = true;
+            stack.push((sx, sy));
+
+            let mut min_x = sx;
+            let mut max_x = sx;
+            let mut min_y = sy;
+            let mut max_y = sy;
+            let mut count: usize = 0;
+            let mut prob_sum: f32 = 0.0;
+            let mut sum_x: f64 = 0.0;
+            let mut sum_y: f64 = 0.0;
+            let mut sum_xx: f64 = 0.0;
+            let mut sum_yy: f64 = 0.0;
+            let mut sum_xy: f64 = 0.0;
+
+            while let Some((cx, cy)) = stack.pop() {
+                let cidx = cy * out_w + cx;
+                count += 1;
+                prob_sum += data[cidx];
+                let fx = cx as f64;
+                let fy = cy as f64;
+                sum_x += fx;
+                sum_y += fy;
+                sum_xx += fx * fx;
+                sum_yy += fy * fy;
+                sum_xy += fx * fy;
+
+                if cx < min_x {
+                    min_x = cx;
+                }
+                if cx > max_x {
+                    max_x = cx;
+                }
+                if cy < min_y {
+                    min_y = cy;
+                }
+                if cy > max_y {
+                    max_y = cy;
+                }
+
+                if cx > 0 && mask[cidx - 1] && !visited[cidx - 1] {
+                    visited[cidx - 1] = true;
+                    stack.push((cx - 1, cy));
+                }
+                if cx + 1 < out_w && mask[cidx + 1] && !visited[cidx + 1] {
+                    visited[cidx + 1] = true;
+                    stack.push((cx + 1, cy));
+                }
+                if cy > 0 && mask[cidx - out_w] && !visited[cidx - out_w] {
+                    visited[cidx - out_w] = true;
+                    stack.push((cx, cy - 1));
+                }
+                if cy + 1 < out_h && mask[cidx + out_w] && !visited[cidx + out_w] {
+                    visited[cidx + out_w] = true;
+                    stack.push((cx, cy + 1));
+                }
+            }
+
+            let bw = (max_x - min_x + 1) as f32;
+            let bh = (max_y - min_y + 1) as f32;
+            if bw < 3.0 || bh < 3.0 || count < 8 {
+                continue;
+            }
+
+            let mean_score = prob_sum / count as f32;
+            if mean_score < DET_BOX_THRESH {
+                continue;
+            }
+
+            // DBNet unclip expansion: distance = area * unclip_ratio / perimeter
+            let area = bw * bh;
+            let perimeter = 2.0 * (bw + bh);
+            let pad = (area * DET_UNCLIP_RATIO / perimeter).min(bh * 0.9);
+            let pad_x = pad * 1.1;
+            let pad_y = pad;
+
+            let x0 = ((min_x as f32 - pad_x) * scale_x).clamp(0.0, orig_w as f32);
+            let y0 = ((min_y as f32 - pad_y) * scale_y).clamp(0.0, orig_h as f32);
+            let x1 = ((max_x as f32 + 1.0 + pad_x) * scale_x).clamp(0.0, orig_w as f32);
+            let y1 = ((max_y as f32 + 1.0 + pad_y) * scale_y).clamp(0.0, orig_h as f32);
+
+            if x1 - x0 >= 5.0 && y1 - y0 >= 5.0 {
+                let n = count as f64;
+                let mx = sum_x / n;
+                let my = sum_y / n;
+                let mu20 = (sum_xx / n) - mx * mx;
+                let mu02 = (sum_yy / n) - my * my;
+                let mu11 = (sum_xy / n) - mx * my;
+                let angle_rad = if (mu20 - mu02).abs() > 1e-3 || mu11.abs() > 1e-3 {
+                    (0.5 * (2.0 * mu11).atan2(mu20 - mu02)) as f32
+                } else {
+                    0.0
+                };
+                boxes.push(DetectedBox {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    angle_rad,
+                });
+            }
+        }
+    }
+
+    Ok(boxes)
+}
+
+fn classify_and_rotate(cls_session: &mut Session, crop: &RgbImage) -> RgbImage {
+    let cw = crop.width();
+    let ch = crop.height();
+    if cw < 8 || ch < 8 || cw < ch {
+        return crop.clone();
+    }
+
+    let cls_h: u32 = 48;
+    let cls_w: u32 = 192;
+    let resized_w = ((cls_h as f32 * cw as f32 / ch as f32).ceil() as u32).clamp(1, cls_w);
+    let resized = image::imageops::resize(crop, resized_w, cls_h, FilterType::Triangle);
+
+    let mut input = Array4::<f32>::zeros((1, 3, cls_h as usize, cls_w as usize));
+    for y in 0..cls_h as usize {
+        for x in 0..resized_w as usize {
+            let p = resized.get_pixel(x as u32, y as u32);
+            input[[0, 0, y, x]] = (p[2] as f32 / 255.0 - 0.5) / 0.5;
+            input[[0, 1, y, x]] = (p[1] as f32 / 255.0 - 0.5) / 0.5;
+            input[[0, 2, y, x]] = (p[0] as f32 / 255.0 - 0.5) / 0.5;
+        }
+    }
+
+    let Ok(tensor) = Tensor::from_array(input) else {
+        return crop.clone();
+    };
+    let Ok(outputs) = cls_session.run(ort::inputs![tensor]) else {
+        return crop.clone();
+    };
+    let Ok((_shape, data)) = outputs[0].try_extract_tensor::<f32>() else {
+        return crop.clone();
+    };
+
+    if data.len() >= 2 && data[1] > data[0] && data[1] > CLS_THRESH {
+        image::imageops::rotate180(crop)
+    } else {
+        crop.clone()
+    }
+}
+
+fn recognize_crop(
+    rec_session: &mut Session,
+    rec_height: u32,
+    keys: &[String],
+    crop: &RgbImage,
+) -> Result<(String, f32), String> {
+    let cw = crop.width();
+    let ch = crop.height();
+    if cw < 2 || ch < 2 {
+        return Ok((String::new(), 0.0));
+    }
+
+    let target_w = ((rec_height as f32 * cw as f32 / ch as f32).ceil() as u32)
+        .clamp(REC_MIN_WIDTH, REC_MAX_WIDTH);
+    let resized = image::imageops::resize(crop, target_w, rec_height, FilterType::Triangle);
+
+    let w = target_w as usize;
+    let h = rec_height as usize;
+    let mut input = Array4::<f32>::zeros((1, 3, h, w));
+    for y in 0..h {
+        for x in 0..w {
+            let p = resized.get_pixel(x as u32, y as u32);
+            input[[0, 0, y, x]] = (p[2] as f32 / 255.0 - 0.5) / 0.5;
+            input[[0, 1, y, x]] = (p[1] as f32 / 255.0 - 0.5) / 0.5;
+            input[[0, 2, y, x]] = (p[0] as f32 / 255.0 - 0.5) / 0.5;
+        }
+    }
+
+    let input_tensor = Tensor::from_array(input)
+        .map_err(|e| format!("Failed to create recognition input tensor: {e}"))?;
+    let outputs = rec_session
+        .run(ort::inputs![input_tensor])
+        .map_err(|e| format!("CRNN recognition inference failed: {e}"))?;
+
+    let (shape, data) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| format!("Failed to extract CRNN output tensor: {e}"))?;
+
+    let dims: &[i64] = shape;
+    if dims.len() < 2 {
+        return Err(format!("Unexpected CRNN output rank: {dims:?}"));
+    }
+    let time_steps = dims[dims.len() - 2] as usize;
+    let num_classes = dims[dims.len() - 1] as usize;
+    if time_steps == 0 || num_classes == 0 || data.len() < time_steps * num_classes {
+        return Ok((String::new(), 0.0));
+    }
+
+    let mut text = String::new();
+    let mut prev_idx: usize = 0;
+    let mut score_sum: f32 = 0.0;
+    let mut score_count: usize = 0;
+
+    for t in 0..time_steps {
+        let row = &data[t * num_classes..(t + 1) * num_classes];
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (c, &v) in row.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_idx = c;
+            }
+        }
+
+        if best_idx != 0 && best_idx != prev_idx {
+            if best_idx <= keys.len() {
+                text.push_str(&keys[best_idx - 1]);
+                score_sum += best_val;
+                score_count += 1;
+            } else if best_idx == keys.len() + 1 {
+                text.push(' ');
+                score_sum += best_val;
+                score_count += 1;
+            }
+        }
+        prev_idx = best_idx;
+    }
+
+    let confidence = if score_count > 0 {
+        score_sum / score_count as f32
+    } else {
+        0.0
+    };
+    Ok((text, confidence))
+}
+
+fn format_single_region_boxes(mut boxes: Vec<TextBox>) -> (Vec<TextBox>, String) {
+    if boxes.is_empty() {
+        return (boxes, String::new());
+    }
+
+    boxes.sort_by(|a, b| {
+        a.y0.partial_cmp(&b.y0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let mut rows: Vec<Vec<TextBox>> = Vec::new();
+    for tb in boxes {
+        let cy = 0.5 * (tb.y0 + tb.y1);
+        let bh = (tb.y1 - tb.y0).max(1.0);
+
+        let mut placed = false;
+        if let Some(row) = rows.last_mut() {
+            let row_cy =
+                row.iter().map(|b| 0.5 * (b.y0 + b.y1)).sum::<f32>() / row.len() as f32;
+            let row_h =
+                row.iter().map(|b| (b.y1 - b.y0).max(1.0)).sum::<f32>() / row.len() as f32;
+            if (cy - row_cy).abs() <= bh.max(row_h) * 0.55 {
+                row.push(tb.clone());
+                placed = true;
+            }
+        }
+
+        if !placed {
+            rows.push(vec![tb]);
+        }
+    }
+
+    let mut ordered = Vec::new();
+    let mut lines = Vec::new();
+    for mut row in rows {
+        row.sort_by(|a, b| a.x0.partial_cmp(&b.x0).unwrap_or(std::cmp::Ordering::Equal));
+        let line_text = row
+            .iter()
+            .map(|b| b.text.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !line_text.is_empty() {
+            lines.push(line_text);
+        }
+        ordered.extend(row);
+    }
+
+    (ordered, lines.join("\n"))
+}
+
+fn find_clean_split(
+    boxes: &[TextBox],
+    horizontal_axis: bool,
+    min_gap: f32,
+) -> Option<(Vec<TextBox>, Vec<TextBox>)> {
+    if boxes.len() < 2 {
+        return None;
+    }
+
+    let mut intervals: Vec<(f32, f32)> = boxes
+        .iter()
+        .map(|b| {
+            if horizontal_axis {
+                (b.x0, b.x1)
+            } else {
+                (b.y0, b.y1)
+            }
+        })
+        .collect();
+    intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut best_gap = 0.0_f32;
+    let mut best_cut = None;
+    let mut cur_max = intervals[0].1;
+
+    for &(start, end) in intervals.iter().skip(1) {
+        if start > cur_max {
+            let gap = start - cur_max;
+            if gap >= min_gap && gap > best_gap {
+                best_gap = gap;
+                best_cut = Some(0.5 * (cur_max + start));
+            }
+        }
+        if end > cur_max {
+            cur_max = end;
+        }
+    }
+
+    let cut = best_cut?;
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    for tb in boxes {
+        let center = if horizontal_axis {
+            0.5 * (tb.x0 + tb.x1)
+        } else {
+            0.5 * (tb.y0 + tb.y1)
+        };
+        if center < cut {
+            first.push(tb.clone());
+        } else {
+            second.push(tb.clone());
+        }
+    }
+    if first.is_empty() || second.is_empty() {
+        return None;
+    }
+    Some((first, second))
+}
+
+fn xy_cut_regions(boxes: Vec<TextBox>, min_x_gap: f32, min_y_gap: f32, depth: usize) -> Vec<Vec<TextBox>> {
+    if boxes.len() < 2 || depth >= 6 {
+        return if boxes.is_empty() { Vec::new() } else { vec![boxes] };
+    }
+
+    // Prefer splitting cleanly on wide vertical gutters first so side-by-side images/cards stay separated.
+    if let Some((left, right)) = find_clean_split(&boxes, true, min_x_gap) {
+        let mut out = xy_cut_regions(left, min_x_gap, min_y_gap, depth + 1);
+        out.extend(xy_cut_regions(right, min_x_gap, min_y_gap, depth + 1));
+        return out;
+    }
+
+    if let Some((top, bottom)) = find_clean_split(&boxes, false, min_y_gap) {
+        let mut out = xy_cut_regions(top, min_x_gap, min_y_gap, depth + 1);
+        out.extend(xy_cut_regions(bottom, min_x_gap, min_y_gap, depth + 1));
+        return out;
+    }
+
+    vec![boxes]
+}
+
+fn sort_and_format_boxes(boxes: Vec<TextBox>) -> (Vec<TextBox>, String) {
+    if boxes.is_empty() {
+        return (boxes, String::new());
+    }
+
+    let mut heights: Vec<f32> = boxes.iter().map(|b| (b.y1 - b.y0).max(1.0)).collect();
+    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_h = heights[heights.len() / 2];
+    let min_x_gap = (median_h * 2.6).max(36.0);
+    let min_y_gap = (median_h * 1.85).max(28.0);
+
+    let mut regions = xy_cut_regions(boxes, min_x_gap, min_y_gap, 0);
+    if regions.len() <= 1 {
+        return format_single_region_boxes(regions.pop().unwrap_or_default());
+    }
+
+    // Sort leaf regions top-to-bottom (grouping overlapping vertical bands), then left-to-right.
+    let region_bounds = |reg: &[TextBox]| -> (f32, f32, f32) {
+        let min_x = reg.iter().map(|b| b.x0).fold(f32::INFINITY, f32::min);
+        let min_y = reg.iter().map(|b| b.y0).fold(f32::INFINITY, f32::min);
+        let max_y = reg.iter().map(|b| b.y1).fold(f32::NEG_INFINITY, f32::max);
+        (min_x, min_y, max_y)
+    };
+    regions.sort_by(|a, b| {
+        let (ax, ay0, ay1) = region_bounds(a);
+        let (bx, by0, by1) = region_bounds(b);
+        let overlap = (ay1.min(by1) - ay0.max(by0)).max(0.0);
+        let min_h = (ay1 - ay0).min(by1 - by0).max(1.0);
+        if overlap / min_h > 0.35 {
+            ax.partial_cmp(&bx).unwrap_or(std::cmp::Ordering::Equal)
+        } else {
+            ay0.partial_cmp(&by0).unwrap_or(std::cmp::Ordering::Equal)
+        }
+    });
+
+    let mut ordered = Vec::new();
+    let mut blocks = Vec::new();
+    for reg in regions {
+        let (reg_boxes, reg_text) = format_single_region_boxes(reg);
+        if !reg_text.trim().is_empty() {
+            blocks.push(reg_text);
+        }
+        ordered.extend(reg_boxes);
+    }
+
+    (ordered, blocks.join("\n\n"))
+}
+
+fn ocr_image(engine: &mut OcrEngine, raw_img: &RgbImage, mode: &str) -> Result<PageOcrData, String> {
+    let prep = preprocess_image_for_ocr(raw_img);
+    let img = &prep;
+    let limit_side = if is_precise_mode(mode) { 1536 } else { 960 };
+    let raw_boxes = match detect_boxes(&mut engine.det, img, limit_side) {
+        Ok(b) => b,
+        Err(_dml_err) if engine.det_gpu => {
+            engine.det = fallback_session_to_cpu(DET_MODEL_FILE)?;
+            engine.det_gpu = false;
+            refresh_engine_backend(engine);
+            detect_boxes(&mut engine.det, img, limit_side)?
+        }
+        Err(e) => return Err(e),
+    };
+
+    let raw_box_count = raw_boxes.len();
+    let mut recognized = Vec::new();
+    let mut conf_sum = 0.0_f32;
+    let img_w = img.width();
+    let img_h = img.height();
+
+    for dbox in raw_boxes {
+        let cw = (dbox.x1.ceil().min(img_w as f32) - dbox.x0.floor().max(0.0)).max(0.0);
+        let ch = (dbox.y1.ceil().min(img_h as f32) - dbox.y0.floor().max(0.0)).max(0.0);
+        if cw < 4.0 || ch < 4.0 {
+            continue;
+        }
+
+        let crop = extract_oriented_crop(img, &dbox);
+        let oriented = classify_and_rotate(&mut engine.cls, &crop);
+        let (text, confidence) = match recognize_crop(&mut engine.rec, engine.rec_height, &engine.keys, &oriented) {
+            Ok(r) => r,
+            Err(_dml_err) if engine.rec_gpu => {
+                engine.rec = fallback_session_to_cpu(engine.rec_model_file)?;
+                engine.rec_gpu = false;
+                refresh_engine_backend(engine);
+                recognize_crop(&mut engine.rec, engine.rec_height, &engine.keys, &oriented)?
+            }
+            Err(e) => return Err(e),
+        };
+        let trimmed = text.trim().to_string();
+
+        if !trimmed.is_empty() && confidence >= REC_CONF_THRESH {
+            conf_sum += confidence;
+            recognized.push(TextBox {
+                x0: dbox.x0,
+                y0: dbox.y0,
+                x1: dbox.x1,
+                y1: dbox.y1,
+                text: trimmed,
+                confidence,
+            });
+        }
+    }
+
+    let mean_confidence = if recognized.is_empty() {
+        0.0
+    } else {
+        conf_sum / recognized.len() as f32
+    };
+    let (ordered, raw_text) = sort_and_format_boxes(recognized);
+    let full_text = postprocess_ocr_text(&raw_text);
+    Ok(PageOcrData {
+        width: img_w,
+        height: img_h,
+        boxes: ordered,
+        full_text,
+        raw_box_count,
+        mean_confidence,
+    })
+}
+
+fn ocr_page_with_regions(
+    engine: &mut OcrEngine,
+    page: &RenderedPdfPage,
+    mode: &str,
+) -> Result<PageOcrData, String> {
+    let img = &page.image;
+    if page.image_regions.len() < 2 {
+        return ocr_image(engine, img, mode);
+    }
+
+    let img_w = img.width();
+    let img_h = img.height();
+    let mut all_boxes = Vec::new();
+    let mut sections: Vec<String> = Vec::new();
+    let mut region_blocks: Vec<String> = Vec::new();
+    let mut total_raw = 0usize;
+    let mut conf_sum = 0.0_f32;
+
+    let mut residual = img.clone();
+    let white = image::Rgb([255u8, 255u8, 255u8]);
+
+    for (idx, &(rx0, ry0, rx1, ry1)) in page.image_regions.iter().enumerate() {
+        let x0 = rx0.min(img_w);
+        let y0 = ry0.min(img_h);
+        let x1 = rx1.min(img_w);
+        let y1 = ry1.min(img_h);
+        let cw = x1.saturating_sub(x0);
+        let ch = y1.saturating_sub(y0);
+        if cw < 8 || ch < 8 {
+            continue;
+        }
+
+        for py in y0..y1 {
+            for px in x0..x1 {
+                residual.put_pixel(px, py, white);
+            }
+        }
+
+        let crop = img.view(x0, y0, cw, ch).to_image();
+        let crop_data = ocr_image(engine, &crop, mode)?;
+        total_raw += crop_data.raw_box_count;
+        let ox = x0 as f32;
+        let oy = y0 as f32;
+        for tb in crop_data.boxes {
+            conf_sum += tb.confidence;
+            all_boxes.push(TextBox {
+                x0: tb.x0 + ox,
+                y0: tb.y0 + oy,
+                x1: tb.x1 + ox,
+                y1: tb.y1 + oy,
+                text: tb.text,
+                confidence: tb.confidence,
+            });
+        }
+        let trimmed = crop_data.full_text.trim();
+        if !trimmed.is_empty() {
+            region_blocks.push(format!("--- Imagen {} ---\n{trimmed}", idx + 1));
+        }
+    }
+
+    let residual_data = ocr_image(engine, &residual, mode)?;
+    total_raw += residual_data.raw_box_count;
+    if !residual_data.full_text.trim().is_empty() {
+        sections.push(residual_data.full_text.trim().to_string());
+    }
+    for tb in residual_data.boxes {
+        conf_sum += tb.confidence;
+        all_boxes.push(tb);
+    }
+    sections.extend(region_blocks);
+
+    let mean_confidence = if all_boxes.is_empty() {
+        0.0
+    } else {
+        conf_sum / all_boxes.len() as f32
+    };
+    let full_text = postprocess_ocr_text(&sections.join("\n\n"));
+
+    Ok(PageOcrData {
+        width: img_w,
+        height: img_h,
+        boxes: all_boxes,
+        full_text,
+        raw_box_count: total_raw,
+        mean_confidence,
+    })
+}
+
+fn format_multipage_text(page_texts: Vec<String>) -> String {
+    let joined = if page_texts.len() == 1 {
+        page_texts.into_iter().next().unwrap_or_default()
+    } else {
+        page_texts
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, s)| {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(format!("=== Página {} ===\n{t}", idx + 1))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    postprocess_ocr_text(&joined)
+}
+
+fn score_pages_quality(pages: &[PageOcrData]) -> (f32, usize, usize) {
+    let total_raw: usize = pages.iter().map(|p| p.raw_box_count).sum();
+    let total_kept: usize = pages.iter().map(|p| p.boxes.len()).sum();
+    let total_conf: f32 = pages
+        .iter()
+        .map(|p| p.mean_confidence * p.boxes.len() as f32)
+        .sum();
+    let mean_conf = if total_kept > 0 {
+        total_conf / total_kept as f32
+    } else {
+        0.0
+    };
+    (mean_conf, total_kept, total_raw)
+}
+
+fn run_pages_with_profile(
+    pages: &[RenderedPdfPage],
+    mode: &str,
+    gpu_mode: &str,
+    profile: OcrLangProfile,
+) -> Result<(Vec<PageOcrData>, String, String), String> {
+    let (data, backend) = with_engine(gpu_mode, profile, |engine| {
+        let mut results = Vec::with_capacity(pages.len());
+        for page in pages {
+            results.push(ocr_page_with_regions(engine, page, mode)?);
+        }
+        Ok(results)
+    })?;
+    Ok((data, backend, profile.profile_id().to_string()))
+}
+
+fn run_pages_auto_fallback(
+    pages: &[RenderedPdfPage],
+    mode: &str,
+    gpu_mode: &str,
+    requested: OcrLangProfile,
+) -> Result<(Vec<PageOcrData>, String, String), String> {
+    if requested != OcrLangProfile::Auto {
+        return run_pages_with_profile(pages, mode, gpu_mode, requested);
+    }
+
+    let (latin_pages, latin_backend, latin_profile) =
+        run_pages_with_profile(pages, mode, gpu_mode, OcrLangProfile::Latin)?;
+    let (latin_conf, latin_kept, latin_raw) = score_pages_quality(&latin_pages);
+
+    let needs_fallback =
+        latin_raw >= 1 && (latin_conf < 0.68 || (latin_kept * 10) < (latin_raw * 6));
+    if !needs_fallback {
+        return Ok((latin_pages, latin_backend, latin_profile));
+    }
+
+    if let Ok((multi_pages, multi_backend, multi_profile)) =
+        run_pages_with_profile(pages, mode, gpu_mode, OcrLangProfile::Multi)
+    {
+        let latin_chars: usize = latin_pages.iter().map(|p| p.full_text.chars().count()).sum();
+        let multi_chars: usize = multi_pages.iter().map(|p| p.full_text.chars().count()).sum();
+        let (multi_conf, _, _) = score_pages_quality(&multi_pages);
+        let latin_score = latin_chars as f32 * latin_conf;
+        let multi_score = multi_chars as f32 * multi_conf;
+        if multi_score > latin_score {
+            return Ok((multi_pages, multi_backend, multi_profile));
+        }
+    }
+
+    Ok((latin_pages, latin_backend, latin_profile))
+}
+
+pub fn run_ocr(path: &str, mode: &str, gpu_mode: &str) -> Result<OcrResult, String> {
+    run_ocr_with_lang(path, mode, gpu_mode, "latin")
+}
+
+pub fn run_ocr_with_lang(
+    path: &str,
+    mode: &str,
+    gpu_mode: &str,
+    lang: &str,
+) -> Result<OcrResult, String> {
+    let start = Instant::now();
+    let input_path = Path::new(path);
+    let pages = load_input_pages(input_path, mode)?;
+    let page_count = pages.len() as u32;
+    let profile = OcrLangProfile::parse(lang);
+
+    let (pages_ocr, backend, used_profile) =
+        run_pages_auto_fallback(&pages, mode, gpu_mode, profile)?;
+
+    let text = format_multipage_text(pages_ocr.into_iter().map(|p| p.full_text).collect());
+
+    Ok(OcrResult {
+        text,
+        pages: page_count,
+        backend,
+        profile: used_profile,
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+fn pdf_escape_winansi(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '(' => out.extend_from_slice(b"\\("),
+            ')' => out.extend_from_slice(b"\\)"),
+            c if (0x20..=0x7E).contains(&(c as u32)) => out.push(c as u8),
+            c if (0xA0..=0xFF).contains(&(c as u32)) => out.push(c as u8),
+            _ => out.push(b'?'),
+        }
+    }
+    out
+}
+
+fn build_invisible_text_stream(
+    boxes: &[TextBox],
+    img_w: u32,
+    img_h: u32,
+    llx: f32,
+    lly: f32,
+    page_w: f32,
+    page_h: f32,
+    font_name: &str,
+) -> Vec<u8> {
+    if img_w == 0 || img_h == 0 || boxes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"q\nBT\n3 Tr\n");
+
+    let iw = img_w as f32;
+    let ih = img_h as f32;
+
+    for tb in boxes {
+        let escaped = pdf_escape_winansi(&tb.text);
+        if escaped.is_empty() {
+            continue;
+        }
+        let px = llx + (tb.x0 / iw) * page_w;
+        let box_h_pt = ((tb.y1 - tb.y0) / ih) * page_h;
+        let box_w_pt = ((tb.x1 - tb.x0) / iw) * page_w;
+        let py = lly + ((ih - tb.y1) / ih) * page_h + box_h_pt * 0.12;
+        let font_size = (box_h_pt * 0.82).clamp(4.0, 200.0);
+
+        let est_w = (tb.text.chars().count().max(1) as f32) * font_size * 0.52;
+        let tz = if est_w > 0.1 && box_w_pt > 1.0 {
+            ((box_w_pt / est_w) * 100.0).clamp(40.0, 250.0)
+        } else {
+            100.0
+        };
+
+        let header = format!(
+            "/{font_name} {font_size:.2} Tf\n{tz:.1} Tz\n1 0 0 1 {px:.2} {py:.2} Tm\n("
+        );
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(&escaped);
+        out.extend_from_slice(b") Tj\n");
+    }
+
+    out.extend_from_slice(b"ET\nQ\n");
+    out
+}
+
+fn ensure_helvetica_font(doc: &mut Document, page_id: ObjectId) -> Result<String, String> {
+    let font_name = "AlvahOcrF1";
+    let mut font_dict = Dictionary::new();
+    font_dict.set("Type", "Font");
+    font_dict.set("Subtype", "Type1");
+    font_dict.set("BaseFont", "Helvetica");
+    font_dict.set("Encoding", "WinAnsiEncoding");
+    let font_id = doc.add_object(font_dict);
+
+    let page_dict = doc
+        .get_object_mut(page_id)
+        .and_then(Object::as_dict_mut)
+        .map_err(|e| format!("Failed to access PDF page dictionary: {e}"))?;
+
+    if !page_dict.has(b"Resources") {
+        let mut resources = Dictionary::new();
+        let mut fonts = Dictionary::new();
+        fonts.set(font_name, font_id);
+        resources.set("Font", fonts);
+        page_dict.set("Resources", resources);
+        return Ok(font_name.to_string());
+    }
+
+    let res_obj = page_dict
+        .get(b"Resources")
+        .cloned()
+        .map_err(|e| format!("Failed to read page Resources: {e}"))?;
+
+    match res_obj {
+        Object::Reference(res_id) => {
+            let res_dict = doc
+                .get_object_mut(res_id)
+                .and_then(Object::as_dict_mut)
+                .map_err(|e| format!("Failed to access indirect Resources dict: {e}"))?;
+            insert_font_into_resources(res_dict, font_name, font_id);
+        }
+        Object::Dictionary(mut res_dict) => {
+            insert_font_into_resources(&mut res_dict, font_name, font_id);
+            let page_dict = doc
+                .get_object_mut(page_id)
+                .and_then(Object::as_dict_mut)
+                .map_err(|e| format!("Failed to update page dictionary: {e}"))?;
+            page_dict.set("Resources", res_dict);
+        }
+        _ => {
+            let mut resources = Dictionary::new();
+            let mut fonts = Dictionary::new();
+            fonts.set(font_name, font_id);
+            resources.set("Font", fonts);
+            let page_dict = doc
+                .get_object_mut(page_id)
+                .and_then(Object::as_dict_mut)
+                .map_err(|e| format!("Failed to replace page Resources: {e}"))?;
+            page_dict.set("Resources", resources);
+        }
+    }
+
+    Ok(font_name.to_string())
+}
+
+fn insert_font_into_resources(res_dict: &mut Dictionary, font_name: &str, font_id: ObjectId) {
+    if let Ok(Object::Dictionary(fonts)) = res_dict.get_mut(b"Font") {
+        fonts.set(font_name, font_id);
+    } else {
+        let mut fonts = Dictionary::new();
+        fonts.set(font_name, font_id);
+        res_dict.set("Font", fonts);
+    }
+}
+
+fn get_page_mediabox(doc: &Document, page_id: ObjectId) -> [f32; 4] {
+    let mut current = Some(page_id);
+    while let Some(id) = current {
+        if let Ok(dict) = doc.get_dictionary(id) {
+            if let Ok(Object::Array(arr)) = dict.get(b"MediaBox") {
+                if arr.len() >= 4 {
+                    let num = |o: &Object| -> f32 {
+                        match o {
+                            Object::Integer(i) => *i as f32,
+                            Object::Real(f) => *f as f32,
+                            _ => 0.0,
+                        }
+                    };
+                    return [num(&arr[0]), num(&arr[1]), num(&arr[2]), num(&arr[3])];
+                }
+            }
+            current = dict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
+        } else {
+            break;
+        }
+    }
+    [0.0, 0.0, 612.0, 792.0]
+}
+
+fn save_image_as_searchable_pdf(
+    img: &RgbImage,
+    page_data: &PageOcrData,
+    output_path: &Path,
+) -> Result<(), String> {
+    let mut jpeg_bytes = Vec::new();
+    DynamicImage::ImageRgb8(img.clone())
+        .write_to(&mut Cursor::new(&mut jpeg_bytes), ImageFormat::Jpeg)
+        .map_err(|e| format!("Failed to encode image as JPEG: {e}"))?;
+
+    let w_px = img.width();
+    let h_px = img.height();
+    let page_w = (w_px as f32 * 0.75).max(72.0);
+    let page_h = (h_px as f32 * 0.75).max(72.0);
+
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+
+    let mut img_dict = Dictionary::new();
+    img_dict.set("Type", "XObject");
+    img_dict.set("Subtype", "Image");
+    img_dict.set("Width", w_px as i64);
+    img_dict.set("Height", h_px as i64);
+    img_dict.set("ColorSpace", "DeviceRGB");
+    img_dict.set("BitsPerComponent", 8i64);
+    img_dict.set("Filter", "DCTDecode");
+    let img_id = doc.add_object(Stream::new(img_dict, jpeg_bytes));
+
+    let mut font_dict = Dictionary::new();
+    font_dict.set("Type", "Font");
+    font_dict.set("Subtype", "Type1");
+    font_dict.set("BaseFont", "Helvetica");
+    font_dict.set("Encoding", "WinAnsiEncoding");
+    let font_id = doc.add_object(font_dict);
+
+    let mut content_bytes = format!("q\n{page_w:.2} 0 0 {page_h:.2} 0 0 cm\n/Im1 Do\nQ\n").into_bytes();
+    let text_bytes = build_invisible_text_stream(
+        &page_data.boxes,
+        page_data.width,
+        page_data.height,
+        0.0,
+        0.0,
+        page_w,
+        page_h,
+        "F1",
+    );
+    content_bytes.extend_from_slice(&text_bytes);
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content_bytes));
+
+    let mut xobjects = Dictionary::new();
+    xobjects.set("Im1", img_id);
+    let mut fonts = Dictionary::new();
+    fonts.set("F1", font_id);
+    let mut resources = Dictionary::new();
+    resources.set("XObject", xobjects);
+    resources.set("Font", fonts);
+
+    let mut page_dict = Dictionary::new();
+    page_dict.set("Type", "Page");
+    page_dict.set("Parent", pages_id);
+    page_dict.set(
+        "MediaBox",
+        vec![0.into(), 0.into(), page_w.into(), page_h.into()],
+    );
+    page_dict.set("Resources", resources);
+    page_dict.set("Contents", content_id);
+    let page_id = doc.add_object(page_dict);
+
+    let mut pages_dict = Dictionary::new();
+    pages_dict.set("Type", "Pages");
+    pages_dict.set("Kids", vec![page_id.into()]);
+    pages_dict.set("Count", 1i64);
+    doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", "Catalog");
+    catalog.set("Pages", pages_id);
+    let catalog_id = doc.add_object(catalog);
+    doc.trailer.set("Root", catalog_id);
+
+    doc.save(output_path)
+        .map_err(|e| format!("Failed to save searchable PDF {}: {e}", output_path.display()))?;
+    Ok(())
+}
+
+pub fn save_searchable_pdf(
+    path: &str,
+    output_path: &str,
+    mode: &str,
+    gpu_mode: &str,
+) -> Result<String, String> {
+    save_searchable_pdf_with_lang(path, output_path, mode, gpu_mode, "latin")
+}
+
+pub fn save_searchable_pdf_with_lang(
+    path: &str,
+    output_path: &str,
+    mode: &str,
+    gpu_mode: &str,
+    lang: &str,
+) -> Result<String, String> {
+    let input_path = Path::new(path);
+    let out_path = Path::new(output_path);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output directory: {e}"))?;
+        }
+    }
+
+    let pages_input = load_input_pages(input_path, mode)?;
+    let profile = OcrLangProfile::parse(lang);
+    let (pages_ocr, _backend, _used_profile) =
+        run_pages_auto_fallback(&pages_input, mode, gpu_mode, profile)?;
+
+    if is_pdf_path(input_path) {
+        let mut doc = Document::load(input_path)
+            .map_err(|e| format!("Failed to load PDF {}: {e}", input_path.display()))?;
+        let pages: BTreeMap<u32, ObjectId> = doc.get_pages();
+
+        for ((_page_num, page_id), page_data) in pages.into_iter().zip(pages_ocr.iter()) {
+            if page_data.boxes.is_empty() {
+                continue;
+            }
+            let font_name = ensure_helvetica_font(&mut doc, page_id)?;
+            let [llx, lly, urx, ury] = get_page_mediabox(&doc, page_id);
+            let page_w = (urx - llx).abs().max(1.0);
+            let page_h = (ury - lly).abs().max(1.0);
+            let stream_bytes = build_invisible_text_stream(
+                &page_data.boxes,
+                page_data.width,
+                page_data.height,
+                llx.min(urx),
+                lly.min(ury),
+                page_w,
+                page_h,
+                &font_name,
+            );
+            if !stream_bytes.is_empty() {
+                doc.add_page_contents(page_id, stream_bytes)
+                    .map_err(|e| format!("Failed to add OCR text layer to page: {e}"))?;
+            }
+        }
+
+        doc.save(out_path)
+            .map_err(|e| format!("Failed to save searchable PDF {}: {e}", out_path.display()))?;
+    } else if let (Some(first_page), Some(page_data)) = (pages_input.first(), pages_ocr.first()) {
+        save_image_as_searchable_pdf(&first_page.image, page_data, out_path)?;
+    } else {
+        return Err("No pages or image content found for OCR".to_string());
+    }
+
+    let _ = StringFormat::Literal;
+    Ok(output_path.to_string())
+}
+
+pub fn batch_ocr_folder(
+    input_dir: &str,
+    output_dir: &str,
+    mode: &str,
+    gpu_mode: &str,
+) -> Result<Vec<String>, String> {
+    batch_ocr_folder_with_lang(input_dir, output_dir, mode, gpu_mode, "latin")
+}
+
+pub fn batch_ocr_folder_with_lang(
+    input_dir: &str,
+    output_dir: &str,
+    mode: &str,
+    gpu_mode: &str,
+    lang: &str,
+) -> Result<Vec<String>, String> {
+    let in_dir = Path::new(input_dir);
+    if !in_dir.is_dir() {
+        return Err(format!("Input directory does not exist: {input_dir}"));
+    }
+
+    let out_dir = Path::new(output_dir);
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("Failed to create output directory {output_dir}: {e}"))?;
+
+    let mut files: Vec<PathBuf> = std::fs::read_dir(in_dir)
+        .map_err(|e| format!("Failed to read input directory {input_dir}: {e}"))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && (is_pdf_path(p) || is_supported_image_ext(p)))
+        .collect();
+    files.sort();
+
+    let mut output_paths = Vec::new();
+    for file in files {
+        let stem = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        let out_file = out_dir.join(format!("{stem}.txt"));
+        let res = run_ocr_with_lang(&file.to_string_lossy(), mode, gpu_mode, lang)?;
+        std::fs::write(&out_file, &res.text)
+            .map_err(|e| format!("Failed to write {}: {e}", out_file.display()))?;
+        output_paths.push(out_file.to_string_lossy().to_string());
+    }
+
+    Ok(output_paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_models_dir() {
+        let dir = resolve_models_dir().expect("models directory should resolve");
+        assert!(dir.join(DET_MODEL_FILE).is_file());
+        assert!(dir.join(CLS_MODEL_FILE).is_file());
+        assert!(dir.join(REC_LATIN_FILE).is_file());
+        assert!(dir.join(KEYS_LATIN_FILE).is_file());
+        assert!(dir.join(REC_MULTI_FILE).is_file());
+        assert!(dir.join(KEYS_MULTI_FILE).is_file());
+        assert!(dir.join(REC_CYRILLIC_FILE).is_file());
+        assert!(dir.join(KEYS_CYRILLIC_FILE).is_file());
+        println!("Resolved PP-OCRv5 models dir: {}", dir.display());
+    }
+
+    #[test]
+    fn test_postprocess_dehyphenation_and_punctuation() {
+        let raw = "=== Página 1 ===\n--- Imagen 1 ---\nHola ,  ¿ cómo estás ?\nEsta es una pala-\nbra dividida en v3.2.0 con pi 3.14 .\n¡ Bienvenido !Visita https://example.com/a:b";
+        let out = postprocess_ocr_text(raw);
+        assert!(out.contains("=== Página 1 ==="));
+        assert!(out.contains("--- Imagen 1 ---"));
+        assert!(out.contains("Hola, ¿cómo estás?"), "got: {out:?}");
+        assert!(out.contains("palabra dividida"), "got: {out:?}");
+        assert!(out.contains("v3.2.0") && out.contains("3.14."), "got: {out:?}");
+        assert!(out.contains("¡Bienvenido! Visita"), "got: {out:?}");
+        assert!(out.contains("https://example.com/a:b"), "got: {out:?}");
+    }
+
+    #[test]
+    fn test_preprocess_deskew_and_shadow_cleanup() {
+        // Create a shadowed synthetic page with horizontal dark text bars
+        let mut base = RgbImage::from_pixel(480, 260, image::Rgb([245, 245, 245]));
+        for row in [55u32, 105, 155, 205] {
+            for y in row..(row + 12) {
+                for x in 40..440 {
+                    base.put_pixel(x, y, image::Rgb([20, 20, 20]));
+                }
+            }
+        }
+        // Apply strong left-to-right shadow gradient
+        for y in 0..260u32 {
+            for x in 0..480u32 {
+                let factor = 0.48 + 0.52 * (x as f32 / 480.0);
+                let p = base.get_pixel(x, y);
+                base.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([
+                        (p[0] as f32 * factor) as u8,
+                        (p[1] as f32 * factor) as u8,
+                        (p[2] as f32 * factor) as u8,
+                    ]),
+                );
+            }
+        }
+        let cleaned = normalize_uneven_lighting(&base);
+        let left_bg = pixel_luma(cleaned.get_pixel(10, 10));
+        let right_bg = pixel_luma(cleaned.get_pixel(465, 10));
+        assert!(
+            left_bg > 220.0 && right_bg > 220.0,
+            "Shadow removal failed: left={left_bg}, right={right_bg}"
+        );
+
+        // Rotate clean bars by +5 deg and confirm auto_deskew detects & rotates back
+        let mut clean_bars = RgbImage::from_pixel(480, 260, image::Rgb([255, 255, 255]));
+        for row in [55u32, 105, 155, 205] {
+            for y in row..(row + 10) {
+                for x in 60..420 {
+                    clean_bars.put_pixel(x, y, image::Rgb([10, 10, 10]));
+                }
+            }
+        }
+        let skewed = rotate_rgb_bilinear(&clean_bars, 5.0);
+        let (_deskewed, applied_deg) = auto_deskew_image(&skewed);
+        assert!(
+            applied_deg.abs() >= 2.0 && applied_deg.abs() <= 8.0,
+            "Expected deskew around 5 deg, got applied_deg={applied_deg}"
+        );
+    }
+
+    #[test]
+    fn test_ppocrv5_spanish_accents_and_enye() {
+        // Render Spanish text using PDFium Helvetica WinAnsiEncoding (supports Ñ, ¿, É, Ó natively)
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+
+        let mut font_dict = Dictionary::new();
+        font_dict.set("Type", "Font");
+        font_dict.set("Subtype", "Type1");
+        font_dict.set("BaseFont", "Helvetica-Bold");
+        font_dict.set("Encoding", "WinAnsiEncoding");
+        let font_id = doc.add_object(font_dict);
+
+        // WinAnsi bytes for: "ESPAÑA ¿QUIÉN? CAMIÓN 2026"
+        let winansi_text: Vec<u8> = vec![
+            b'E', b'S', b'P', b'A', 0xD1, b'A', b' ',
+            0xBF, b'Q', b'U', b'I', 0xC9, b'N', b'?', b' ',
+            b'C', b'A', b'M', b'I', 0xD3, b'N', b' ',
+            b'2', b'0', b'2', b'6',
+        ];
+        let mut content = Vec::new();
+        content.extend_from_slice(b"BT\n/F1 36 Tf\n40 120 Td\n(");
+        content.extend_from_slice(&winansi_text);
+        content.extend_from_slice(b") Tj\nET\n");
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), content));
+
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", font_id);
+        let mut resources = Dictionary::new();
+        resources.set("Font", fonts);
+
+        let mut page_dict = Dictionary::new();
+        page_dict.set("Type", "Page");
+        page_dict.set("Parent", pages_id);
+        page_dict.set("MediaBox", vec![0.into(), 0.into(), 720.into(), 260.into()]);
+        page_dict.set("Resources", resources);
+        page_dict.set("Contents", content_id);
+        let page_id = doc.add_object(page_dict);
+
+        let mut pages_dict = Dictionary::new();
+        pages_dict.set("Type", "Pages");
+        pages_dict.set("Kids", vec![page_id.into()]);
+        pages_dict.set("Count", 1i64);
+        doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", "Catalog");
+        catalog.set("Pages", pages_id);
+        let catalog_id = doc.add_object(catalog);
+        doc.trailer.set("Root", catalog_id);
+
+        let tmp = std::env::temp_dir().join(format!("ralvah_es_ocr_{}.pdf", uuid::Uuid::new_v4()));
+        doc.save(&tmp).unwrap();
+
+        let res = run_ocr_with_lang(&tmp.to_string_lossy(), "precise", "auto", "latin")
+            .expect("Spanish PP-OCRv5 latin OCR should succeed");
+        let _ = std::fs::remove_file(&tmp);
+        println!("ES_OCR_RESULT={res:#?}");
+        assert_eq!(res.profile, "ppocrv5-latin");
+        assert!(
+            res.text.contains('Ñ') || res.text.contains('ñ'),
+            "Expected Ñ/ñ in Spanish OCR output, got: {:?}",
+            res.text
+        );
+        assert!(
+            res.text.contains('¿'),
+            "Expected ¿ in Spanish OCR output, got: {:?}",
+            res.text
+        );
+    }
+
+    #[test]
+    fn test_ocr_runs_on_synthetic_image() {
+        let tmp_dir = std::env::temp_dir().join("ralvah_ocr_test");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let png_path = tmp_dir.join("synthetic.png");
+        let searchable_pdf_path = tmp_dir.join("synthetic_searchable.pdf");
+
+        // Render clean high-contrast text "RALVAH TEST 2026" using a built-in 5x7 bitmap font.
+        fn glyph_5x7(ch: char) -> [u8; 7] {
+            match ch {
+                'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+                'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+                'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+                'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+                'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+                'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+                'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+                'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+                '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+                '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110],
+                '6' => [0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+                _ => [0; 7],
+            }
+        }
+
+        let text = "RALVAH TEST 2026";
+        let scale: u32 = 8;
+        let pad_x: u32 = 64;
+        let pad_y: u32 = 80;
+        let char_w: u32 = 6 * scale;
+        let img_w = pad_x * 2 + (text.len() as u32) * char_w;
+        let img_h = pad_y * 2 + 7 * scale;
+
+        let mut img = RgbImage::from_pixel(img_w, img_h, image::Rgb([255, 255, 255]));
+        for (idx, ch) in text.chars().enumerate() {
+            let rows = glyph_5x7(ch);
+            let ox = pad_x + (idx as u32) * char_w;
+            for (ry, bits) in rows.iter().enumerate() {
+                for rx in 0..5u32 {
+                    if (bits >> (4 - rx)) & 1 == 1 {
+                        for dy in 0..scale {
+                            for dx in 0..scale {
+                                img.put_pixel(
+                                    ox + rx * scale + dx,
+                                    pad_y + (ry as u32) * scale + dy,
+                                    image::Rgb([15, 15, 15]),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let smoothed = image::imageops::blur(&img, 1.0);
+        smoothed.save(&png_path).unwrap();
+
+        // Run OCR on the rendered PNG image
+        let result = run_ocr(&png_path.to_string_lossy(), "flash", "auto")
+            .expect("OCR should succeed on synthetic image");
+        println!("OCR Result: {result:#?}");
+
+        assert_eq!(result.pages, 1);
+        assert!(!result.text.trim().is_empty(), "OCR text should be non-empty");
+        let upper = result.text.to_uppercase();
+        assert!(
+            upper.contains("RALVAH") || upper.contains("TEST") || upper.contains("2026"),
+            "Expected OCR text to contain RALVAH/TEST/2026, got: {:?}",
+            result.text
+        );
+
+        // Also verify searchable PDF generation works cleanly
+        let out_pdf = save_searchable_pdf(
+            &png_path.to_string_lossy(),
+            &searchable_pdf_path.to_string_lossy(),
+            "flash",
+            "auto",
+        )
+        .expect("save_searchable_pdf should succeed");
+        assert!(Path::new(&out_pdf).is_file());
+        println!("Saved searchable PDF: {out_pdf}");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_all_tools_end_to_end_after_pdfium_init() {
+        use std::collections::HashMap;
+
+        let tmp = std::env::temp_dir().join(format!("ralvah_e2e_audit_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let src_pdf = tmp.join("source.pdf");
+        let second_pdf = tmp.join("second.pdf");
+        ralvah_pdf::ops::create_sample_pdf(&src_pdf, &["RALVAH AUDIT 2026", "SECOND PAGE TEST"]);
+        ralvah_pdf::ops::create_sample_pdf(&second_pdf, &["EXTRA DOC PAGE"]);
+        let src_str = src_pdf.to_string_lossy().to_string();
+        let second_str = second_pdf.to_string_lossy().to_string();
+
+        // 1. Initialize global PDFium first via ralvah-pdf
+        let info = ralvah_pdf::pdf_info(&src_str).expect("pdf_info failed");
+        assert_eq!(info.page_count, 2);
+
+        // 2. OCR on PDF (must NOT fail with PdfiumLibraryBindingsAlreadyInitialized!)
+        let ocr_pdf = run_ocr(&src_str, "flash", "auto").expect("OCR on PDF failed");
+        assert_eq!(ocr_pdf.pages, 2);
+        assert!(!ocr_pdf.text.trim().is_empty(), "OCR text on PDF should be non-empty");
+
+        // 3. Searchable PDF from PDF
+        let spdf_out = tmp.join("searchable_from_pdf.pdf");
+        save_searchable_pdf(&src_str, &spdf_out.to_string_lossy(), "flash", "auto")
+            .expect("save_searchable_pdf on PDF failed");
+        assert!(spdf_out.is_file());
+
+        // 4. Batch OCR folder (1 PDF + 1 PNG)
+        let batch_in = tmp.join("batch_in");
+        let batch_out = tmp.join("batch_out");
+        std::fs::create_dir_all(&batch_in).unwrap();
+        std::fs::copy(&src_pdf, batch_in.join("doc.pdf")).unwrap();
+        let png_img = batch_in.join("pic.png");
+        let img = RgbImage::from_pixel(240, 120, image::Rgb([255, 255, 255]));
+        img.save(&png_img).unwrap();
+        let batch_files = batch_ocr_folder(
+            &batch_in.to_string_lossy(),
+            &batch_out.to_string_lossy(),
+            "flash",
+            "auto",
+        )
+        .expect("batch_ocr_folder failed");
+        assert_eq!(batch_files.len(), 2);
+
+        // 5. Verify interoperability with ralvah-pdf operations
+        let merged = tmp.join("merged.pdf");
+        ralvah_pdf::merge_pdfs(&[src_str.clone(), second_str.clone()], &merged.to_string_lossy())
+            .expect("merge_pdfs failed");
+        assert_eq!(ralvah_pdf::pdf_info(&merged.to_string_lossy()).unwrap().page_count, 3);
+
+        let split_dir = tmp.join("split");
+        let split_files = ralvah_pdf::split_pdf(
+            &merged.to_string_lossy(),
+            &split_dir.to_string_lossy(),
+            "ranges",
+            Some("1-2,3"),
+        )
+        .expect("split_pdf failed");
+        assert_eq!(split_files.len(), 2);
+
+        let rotated = tmp.join("rotated.pdf");
+        ralvah_pdf::rotate_pdf(&src_str, &rotated.to_string_lossy(), 90, Some("1"))
+            .expect("rotate_pdf failed");
+
+        let organized = tmp.join("organized.pdf");
+        let mut rots = HashMap::new();
+        rots.insert("2".to_string(), 90);
+        rots.insert("3".to_string(), 180);
+        ralvah_pdf::organize_pdf(&src_str, &organized.to_string_lossy(), &[2, 1, 1], Some(&rots))
+            .expect("organize_pdf failed");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_xy_cut_separates_side_by_side_blocks() {
+        let boxes = vec![
+            TextBox { x0: 40.0, y0: 40.0, x1: 180.0, y1: 60.0, text: "LEFT ONE".into(), confidence: 0.99 },
+            TextBox { x0: 40.0, y0: 66.0, x1: 180.0, y1: 86.0, text: "LEFT TWO".into(), confidence: 0.99 },
+            TextBox { x0: 360.0, y0: 40.0, x1: 520.0, y1: 60.0, text: "RIGHT ONE".into(), confidence: 0.99 },
+            TextBox { x0: 360.0, y0: 66.0, x1: 520.0, y1: 86.0, text: "RIGHT TWO".into(), confidence: 0.99 },
+        ];
+        let (_ordered, text) = sort_and_format_boxes(boxes);
+        let blocks: Vec<&str> = text.split("\n\n").collect();
+        assert_eq!(blocks.len(), 2, "Expected 2 separated blocks, got: {text:?}");
+        assert_eq!(blocks[0], "LEFT ONE\nLEFT TWO");
+        assert_eq!(blocks[1], "RIGHT ONE\nRIGHT TWO");
+    }
+
+    #[test]
+    fn test_ocr_separates_multiple_images_on_same_pdf_page() {
+        fn glyph_5x7(ch: char) -> [u8; 7] {
+            match ch {
+                'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+                'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+                'C' => [0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111],
+                'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+                'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+                'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+                'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+                'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+                'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+                'M' => [0b10001, 0b11011, 0b10101, 0b10001, 0b10001, 0b10001, 0b10001],
+                'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+                'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+                'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+                'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+                'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+                'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+                'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+                'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+                '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+                '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+                _ => [0; 7],
+            }
+        }
+
+        fn make_card_jpeg(label: &str) -> (Vec<u8>, u32, u32) {
+            let scale: u32 = 8;
+            let pad_x: u32 = 48;
+            let pad_y: u32 = 80;
+            let char_w: u32 = 6 * scale;
+            let img_w = pad_x * 2 + (label.len() as u32) * char_w;
+            let img_h = pad_y * 2 + 7 * scale;
+            let mut img = RgbImage::from_pixel(img_w, img_h, image::Rgb([255, 255, 255]));
+            for (idx, ch) in label.chars().enumerate() {
+                let rows = glyph_5x7(ch);
+                let ox = pad_x + (idx as u32) * char_w;
+                for (ry, bits) in rows.iter().enumerate() {
+                    for rx in 0..5u32 {
+                        if (bits >> (4 - rx)) & 1 == 1 {
+                            for dy in 0..scale {
+                                for dx in 0..scale {
+                                    img.put_pixel(
+                                        ox + rx * scale + dx,
+                                        pad_y + (ry as u32) * scale + dy,
+                                        image::Rgb([10, 10, 10]),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let smoothed = image::imageops::blur(&img, 1.0);
+            let mut jpeg = Vec::new();
+            DynamicImage::ImageRgb8(smoothed)
+                .write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+                .unwrap();
+            (jpeg, img_w, img_h)
+        }
+
+        let (jpg1, w1, h1) = make_card_jpeg("CARD ONE");
+        let (jpg2, w2, h2) = make_card_jpeg("CARD TWO");
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+
+        let make_xobj = |doc: &mut Document, bytes: Vec<u8>, w: u32, h: u32| {
+            let mut d = Dictionary::new();
+            d.set("Type", "XObject");
+            d.set("Subtype", "Image");
+            d.set("Width", w as i64);
+            d.set("Height", h as i64);
+            d.set("ColorSpace", "DeviceRGB");
+            d.set("BitsPerComponent", 8i64);
+            d.set("Filter", "DCTDecode");
+            doc.add_object(Stream::new(d, bytes))
+        };
+
+        let im1_id = make_xobj(&mut doc, jpg1, w1, h1);
+        let im2_id = make_xobj(&mut doc, jpg2, w2, h2);
+
+        // Two side-by-side images on a single 612x792 page
+        let content = b"q\n240 0 0 110 36 520 cm\n/Im1 Do\nQ\nq\n240 0 0 110 336 520 cm\n/Im2 Do\nQ\n";
+        let content_id = doc.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Im1", im1_id);
+        xobjects.set("Im2", im2_id);
+        let mut resources = Dictionary::new();
+        resources.set("XObject", xobjects);
+
+        let mut page_dict = Dictionary::new();
+        page_dict.set("Type", "Page");
+        page_dict.set("Parent", pages_id);
+        page_dict.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+        page_dict.set("Resources", resources);
+        page_dict.set("Contents", content_id);
+        let page_id = doc.add_object(page_dict);
+
+        let mut pages_dict = Dictionary::new();
+        pages_dict.set("Type", "Pages");
+        pages_dict.set("Kids", vec![page_id.into()]);
+        pages_dict.set("Count", 1i64);
+        doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", "Catalog");
+        catalog.set("Pages", pages_id);
+        let catalog_id = doc.add_object(catalog);
+        doc.trailer.set("Root", catalog_id);
+
+        let tmp = std::env::temp_dir().join(format!("ralvah_multi_img_ocr_{}.pdf", uuid::Uuid::new_v4()));
+        doc.save(&tmp).unwrap();
+
+        let result = run_ocr(&tmp.to_string_lossy(), "flash", "auto")
+            .expect("multi-image OCR should succeed");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(result.pages, 1);
+        assert!(
+            result.text.contains("--- Imagen 1 ---") && result.text.contains("--- Imagen 2 ---"),
+            "Expected separated image markers, got: {:?}",
+            result.text
+        );
+        let parts: Vec<&str> = result.text.split("--- Imagen 2 ---").collect();
+        assert_eq!(parts.len(), 2);
+        let p1 = parts[0].to_uppercase();
+        let p2 = parts[1].to_uppercase();
+        assert!(p1.contains("ONE") || p1.contains("CARD"), "Image 1 text missing: {p1:?}");
+        assert!(p2.contains("TWO") || p2.contains("CARD"), "Image 2 text missing: {p2:?}");
+    }
+}

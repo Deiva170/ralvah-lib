@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ralvah-pdf",
+    "crates/ralvah-ocr",
+    "crates/ralvah-office",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Deiva170"]
+repository = "https://github.com/Deiva170/ralvah-lib"

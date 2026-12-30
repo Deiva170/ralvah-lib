@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check workspace & examples
+        run: cargo check --workspace --examples
+      - name: Build docs
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      - name: Run pure-Rust unit tests (no external assets)
+        run: |
+          cargo test -p ralvah-pdf --lib -- --skip test_benchmark
+          cargo test -p ralvah-ocr --lib test_postprocess_dehyphenation_and_punctuation
+          cargo test -p ralvah-ocr --lib test_preprocess_deskew_and_shadow_cleanup
+          cargo test -p ralvah-ocr --lib test_xy_cut_separates_side_by_side_blocks
+          cargo test -p ralvah-office --lib test_docx
