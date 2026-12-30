@@ -55,6 +55,13 @@ cargo doc --workspace --no-deps
 cargo test --workspace
 ```
 
+To run the reusable real-world fidelity benchmark against any folder of PDF/Office documents (produces `report.md`, `report.json`, and PNG previews):
+
+```powershell
+cargo run --release -p ralvah-office --example fidelity_bench -- <docs_dir> [out_dir]
+.\scripts\run_fidelity_bench.ps1 -DocsDir <docs_dir> [-OutDir <out_dir>] [-PdfiumPath <dll>] [-ModelsDir <dir>] [-RunOcr]
+```
+
 ## Publishing Order (crates.io)
 
 1. `cargo publish -p ralvah-pdf`

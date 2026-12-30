@@ -725,7 +725,7 @@ fn parse_inline_style(style_attr: &str) -> InlineStyle {
                         }
                     }
                 } else if let Ok(n) = vl.parse::<f32>() {
-                    if n.is_finite() && n >= 0.8 && n <= 3.0 {
+                    if n.is_finite() && n >= 0.15 && n <= 3.0 {
                         out.line_height = Some(n);
                     }
                 }
@@ -978,12 +978,12 @@ impl DocxParagraph {
             }
         }
         if let Some(mt) = self.margin_top_pt {
-            if mt >= 1.0 {
+            if mt >= 0.0 {
                 parts.push(format!("margin-top:{}pt", format_pt_num_clean(mt)));
             }
         }
         if let Some(mb) = self.margin_bottom_pt {
-            if mb >= 1.0 {
+            if mb >= 0.0 {
                 parts.push(format!("margin-bottom:{}pt", format_pt_num_clean(mb)));
             }
         }
@@ -1003,6 +1003,7 @@ impl DocxParagraph {
 #[derive(Default, Clone)]
 struct ParsedDocxCell {
     paras: Vec<String>,
+    para_styles: Vec<String>,
     bg_color: Option<String>,
     border_color: Option<String>,
     border_width_pt: Option<f32>,
@@ -1273,11 +1274,13 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                 let inner: String = cell
                     .paras
                     .iter()
-                    .map(|p| {
+                    .enumerate()
+                    .map(|(idx, p)| {
                         if p.starts_with("<p") || p.starts_with("<h") || p.starts_with("<ul") || p.starts_with("<ol") || p.starts_with("<table") {
                             p.clone()
                         } else {
-                            format!("<p>{p}</p>")
+                            let st = cell.para_styles.get(idx).map(|s| s.as_str()).unwrap_or("");
+                            format!("<p{st}>{p}</p>")
                         }
                     })
                     .collect();
@@ -1516,21 +1519,26 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
         b"spacing" => {
             if let Some(val) = attr_value_by_local(e, b"before") {
                 if let Ok(tw) = val.trim().parse::<f32>() {
-                    if tw > 0.0 {
+                    if tw >= 0.0 {
                         p.margin_top_pt = Some(tw / 20.0);
                     }
                 }
             }
             if let Some(val) = attr_value_by_local(e, b"after") {
                 if let Ok(tw) = val.trim().parse::<f32>() {
-                    if tw > 0.0 {
+                    if tw >= 0.0 {
                         p.margin_bottom_pt = Some(tw / 20.0);
                     }
                 }
             }
             if let Some(val) = attr_value_by_local(e, b"line") {
                 if let Ok(l) = val.trim().parse::<f32>() {
-                    if l >= 180.0 && l <= 720.0 {
+                    let rule = attr_value_by_local(e, b"lineRule")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if (rule == "exact" || rule == "atleast") && l >= 20.0 && l <= 720.0 {
+                        p.line_height = Some((l / 240.0).clamp(0.15, 3.0));
+                    } else if l >= 180.0 && l <= 720.0 {
                         p.line_height = Some((l / 240.0).clamp(0.8, 3.0));
                     }
                 }
@@ -2008,6 +2016,7 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                                     }
                                     if !p_html.is_empty() {
                                         t.cur_cell.paras.push(p_html);
+                                        t.cur_cell.para_styles.push(finished_p.block_style_attr());
                                     }
                                     if !p_plain.trim().is_empty() {
                                         plain.push_str(p_plain.trim());
@@ -2098,6 +2107,7 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                                 if let Some(parent_t) = tbl_stack.last_mut() {
                                     if parent_t.in_cell {
                                         parent_t.cur_cell.paras.push(table_html);
+                                        parent_t.cur_cell.para_styles.push(String::new());
                                     }
                                 } else {
                                     html.push_str(&table_html);
@@ -5256,6 +5266,31 @@ fn build_visual_xlsx_bytes(pdf_path: &Path) -> OfficeResult<Vec<u8>> {
 }
 
 #[cfg(feature = "pdf-import")]
+fn optimize_pptx_image_bytes(raw: &[u8]) -> (&'static str, Vec<u8>) {
+    if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return ("jpg", raw.to_vec());
+    }
+    if raw.len() > 24_000 {
+        if let Ok(img) = image::load_from_memory(raw) {
+            let is_opaque = !img.color().has_alpha()
+                || img.to_rgba8().pixels().all(|p| p.0[3] >= 252);
+            if is_opaque {
+                let rgb = img.to_rgb8();
+                let mut jpg_buf = Vec::new();
+                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg_buf, 85);
+                if encoder.encode_image(&rgb).is_ok()
+                    && !jpg_buf.is_empty()
+                    && jpg_buf.len() * 100 < raw.len() * 85
+                {
+                    return ("jpg", jpg_buf);
+                }
+            }
+        }
+    }
+    ("png", raw.to_vec())
+}
+
+#[cfg(feature = "pdf-import")]
 fn build_visual_pptx_bytes(slides: &[PptxPageSlide]) -> Result<Vec<u8>, String> {
     const EMU_PER_PT: f32 = 12700.0;
     let first_w_pt = slides.first().map(|s| s.width_pt).unwrap_or(612.0).max(200.0);
@@ -5293,6 +5328,7 @@ fn build_visual_pptx_bytes(slides: &[PptxPageSlide]) -> Result<Vec<u8>, String> 
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
   <Default Extension="png" ContentType="image/png"/>
+  <Default Extension="jpg" ContentType="image/jpeg"/>
   <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
   <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
   <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
@@ -5418,14 +5454,15 @@ fn build_visual_pptx_bytes(slides: &[PptxPageSlide]) -> Result<Vec<u8>, String> 
                         let cy = (*h_pt * EMU_PER_PT).round().max(1.0) as u64;
                         let rid = format!("rId{next_rid}");
                         next_rid += 1;
-                        let mname = format!("ppt/media/slide_img{media_counter}.png");
-                        let rel_target = format!("../media/slide_img{media_counter}.png");
+                        let (ext, opt_bytes) = optimize_pptx_image_bytes(png_bytes);
+                        let mname = format!("ppt/media/slide_img{media_counter}.{ext}");
+                        let rel_target = format!("../media/slide_img{media_counter}.{ext}");
                         media_counter += 1;
                         rels_extra.push_str(&format!(
                             r#"  <Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="{rel_target}"/>
 "#
                         ));
-                        media_entries.push((mname, png_bytes.clone()));
+                        media_entries.push((mname, opt_bytes));
                         shapes_xml.push_str(&format!(
                             r#"<p:pic><p:nvPicPr><p:cNvPr id="{obj_id}" name="Image {obj_id}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"#
                         ));
@@ -6647,5 +6684,137 @@ mod tests {
         let err = crate::add_font_dir(std::env::temp_dir().join(format!("ralvah_missing_fonts_{}", Uuid::new_v4())))
             .unwrap_err();
         assert!(matches!(err, OfficeError::Io(_)), "Expected OfficeError::Io, got {err:?}");
+    }
+
+    #[test]
+    fn test_docx_preserves_explicit_zero_spacing() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr><w:r><w:t>Tight line</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Default line</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("[Content_Types].xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#).unwrap();
+            zip.start_file("word/document.xml", opts).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let (html, _, _) = parse_docx_slice(&cursor.into_inner()).unwrap();
+        assert!(
+            html.contains("margin-top:0pt") && html.contains("margin-bottom:0pt"),
+            "expected explicit 0pt spacing preserved, got: {html}"
+        );
+        assert!(
+            html.contains("<p>Default line</p>"),
+            "expected default paragraph without spurious margin-bottom:0pt, got: {html}"
+        );
+    }
+
+    #[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
+    #[test]
+    fn test_build_visual_pptx_optimizes_opaque_png_to_jpeg_preserves_alpha_png() {
+        // Large opaque textured RGB image (> 24 KB as PNG) -> should optimize to .jpg
+        let mut opaque_img = image::RgbImage::new(360, 240);
+        for (x, y, p) in opaque_img.enumerate_pixels_mut() {
+            let v = (((x * 13 + y * 7) ^ (x.wrapping_mul(y) / 3)) & 0xFF) as u8;
+            *p = image::Rgb([
+                ((x * 2) % 256) as u8,
+                ((y * 3) % 256) as u8,
+                v,
+            ]);
+        }
+        let mut opaque_png = Vec::new();
+        image::DynamicImage::ImageRgb8(opaque_img)
+            .write_to(&mut Cursor::new(&mut opaque_png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(opaque_png.len() > 24_000, "fixture PNG should exceed 24 KB");
+
+        // Transparent RGBA image (> 24 KB as PNG) -> MUST stay .png
+        let mut alpha_img = image::RgbaImage::new(360, 240);
+        for (x, y, p) in alpha_img.enumerate_pixels_mut() {
+            let a = if (x + y) % 4 == 0 { 0 } else { 255 };
+            let v = (((x * 17 + y * 11) ^ (x.wrapping_mul(y) / 5)) & 0xFF) as u8;
+            *p = image::Rgba([v, ((x * 5) % 256) as u8, ((y * 7) % 256) as u8, a]);
+        }
+        let mut alpha_png = Vec::new();
+        image::DynamicImage::ImageRgba8(alpha_img)
+            .write_to(&mut Cursor::new(&mut alpha_png), image::ImageFormat::Png)
+            .unwrap();
+
+        let slides = vec![PptxPageSlide {
+            page_index: 0,
+            width_pt: 720.0,
+            height_pt: 405.0,
+            elements: vec![
+                PptxElement::Image {
+                    x_pt: 20.0,
+                    y_top_pt: 20.0,
+                    w_pt: 300.0,
+                    h_pt: 200.0,
+                    png_bytes: opaque_png.clone(),
+                },
+                PptxElement::Image {
+                    x_pt: 360.0,
+                    y_top_pt: 20.0,
+                    w_pt: 300.0,
+                    h_pt: 200.0,
+                    png_bytes: alpha_png.clone(),
+                },
+            ],
+        }];
+
+        let pptx_bytes = build_visual_pptx_bytes(&slides).unwrap();
+        let mut zip = ZipArchive::new(Cursor::new(&pptx_bytes)).unwrap();
+        let names: Vec<String> = (0..zip.len())
+            .filter_map(|i| zip.by_index(i).ok().map(|e| e.name().to_string()))
+            .collect();
+        assert!(
+            names.iter().any(|n| n.starts_with("ppt/media/") && n.ends_with(".jpg")),
+            "expected opaque photo encoded as .jpg, got entries: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.starts_with("ppt/media/") && n.ends_with(".png")),
+            "expected transparent image kept as .png, got entries: {names:?}"
+        );
+
+        let pdf_bytes = office_bytes_to_pdf(&pptx_bytes, OfficeFormat::Pptx, false).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"), "expected valid PDF rendered from optimized PPTX");
+    }
+
+    #[test]
+    fn test_docx_callout_preserves_zero_spacing_and_exact_spacer_line_height() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tblPr><w:tblBorders><w:top w:val="single" w:sz="6" w:color="6C6D70"/><w:left w:val="single" w:sz="6" w:color="6C6D70"/><w:bottom w:val="single" w:sz="6" w:color="6C6D70"/><w:right w:val="single" w:sz="6" w:color="6C6D70"/></w:tblBorders></w:tblPr>
+      <w:tr><w:tc>
+        <w:tcPr><w:tcBorders><w:top w:val="single" w:sz="6" w:color="6C6D70"/><w:left w:val="single" w:sz="6" w:color="6C6D70"/><w:bottom w:val="single" w:sz="6" w:color="6C6D70"/><w:right w:val="single" w:sz="6" w:color="6C6D70"/></w:tcBorders></w:tcPr>
+        <w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr><w:r><w:t>Tight box line</w:t></w:r></w:p>
+      </w:tc></w:tr>
+    </w:tbl>
+    <w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="60" w:lineRule="exact"/></w:pPr><w:r><w:t>Spacer</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("[Content_Types].xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#).unwrap();
+            zip.start_file("word/document.xml", opts).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let (html, _, _) = parse_docx_slice(&cursor.into_inner()).unwrap();
+        assert!(html.contains(r#"data-callout="true""#), "expected 1x1 callout box, got: {html}");
+        assert!(html.contains("margin-bottom:0pt"), "expected callout paragraph margin-bottom:0pt preserved, got: {html}");
+        assert!(html.contains("line-height:0.25"), "expected exact spacer line-height:0.25 preserved, got: {html}");
     }
 }

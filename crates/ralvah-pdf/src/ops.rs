@@ -306,6 +306,24 @@ fn save_doc_atomic(doc: &mut Document, output_path: &Path) -> PdfResult<PathBuf>
     Ok(output_path.to_path_buf())
 }
 
+fn write_bytes_atomic(output_path: &Path, bytes: &[u8]) -> PdfResult<PathBuf> {
+    ensure_parent_dir(output_path)?;
+    let tmp = temp_sibling_path(output_path, "pdf");
+
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(PdfError::Io(format!("Failed to write temp PDF: {e}")));
+    }
+    if let Err(e) = fs::rename(&tmp, output_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(PdfError::Io(format!(
+            "Failed to move temp PDF into {}: {e}",
+            output_path.display()
+        )));
+    }
+    Ok(output_path.to_path_buf())
+}
+
 fn save_doc_to_bytes(doc: &mut Document) -> PdfResult<Vec<u8>> {
     let mut buf = Vec::new();
     doc.save_to(&mut buf)
@@ -1819,21 +1837,31 @@ pub fn compress_pdf(
 ) -> PdfResult<CompressResult> {
     let path = path.as_ref();
     let output_path = output_path.as_ref();
-    let original_bytes = fs::metadata(path)
-        .map_err(|e| PdfError::Io(format!("Failed to stat '{}': {e}", path.display())))?
-        .len();
+    let original_data = fs::read(path)
+        .map_err(|e| PdfError::Io(format!("Failed to read '{}': {e}", path.display())))?;
+    let original_bytes = original_data.len() as u64;
     let mut doc = load_doc(path)?;
     compress_doc_images(&mut doc, quality, max_dpi);
-    save_doc_atomic(&mut doc, output_path)?;
+    let compressed_data = save_doc_to_bytes(&mut doc)?;
 
-    let compressed_bytes = fs::metadata(output_path)
-        .map(|m| m.len())
-        .unwrap_or(original_bytes);
+    let (final_bytes, kept_original) = if (compressed_data.len() as u64) >= original_bytes {
+        (&original_data[..], true)
+    } else {
+        (&compressed_data[..], false)
+    };
+    let same_path = kept_original
+        && match (fs::canonicalize(path), fs::canonicalize(output_path)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => path == output_path,
+        };
+    if !same_path {
+        write_bytes_atomic(output_path, final_bytes)?;
+    }
 
     Ok(CompressResult {
         output_path: output_path.to_string_lossy().to_string(),
         original_bytes,
-        compressed_bytes,
+        compressed_bytes: final_bytes.len() as u64,
     })
 }
 
@@ -1841,7 +1869,12 @@ pub fn compress_pdf(
 pub fn compress_pdf_bytes(bytes: &[u8], quality: u8, max_dpi: u32) -> PdfResult<Vec<u8>> {
     let mut doc = load_doc_mem(bytes)?;
     compress_doc_images(&mut doc, quality, max_dpi);
-    save_doc_to_bytes(&mut doc)
+    let compressed = save_doc_to_bytes(&mut doc)?;
+    if compressed.len() >= bytes.len() {
+        Ok(bytes.to_vec())
+    } else {
+        Ok(compressed)
+    }
 }
 
 pub fn redact_pdf(
@@ -2856,6 +2889,34 @@ mod tests {
         );
         let p2_after = after.pages().get(1).unwrap().text().unwrap().all();
         assert!(p2_after.contains("Untouched page two"));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_compress_pdf_is_monotonic() {
+        let d = temp_dir();
+        let src = d.join("already_small.pdf");
+        create_sample_pdf(&src, &["Compact text page one", "Compact text page two"]);
+        let orig = fs::read(&src).unwrap();
+
+        let comp_bytes = compress_pdf_bytes(&orig, 65, 150).unwrap();
+        assert!(
+            comp_bytes.len() <= orig.len(),
+            "compress_pdf_bytes grew {} -> {}",
+            orig.len(),
+            comp_bytes.len()
+        );
+
+        let out = d.join("already_small_compressed.pdf");
+        let res = compress_pdf(&src, &out, 65, 150).unwrap();
+        assert!(
+            res.compressed_bytes <= res.original_bytes,
+            "compress_pdf grew {} -> {}",
+            res.original_bytes,
+            res.compressed_bytes
+        );
+        assert_eq!(fs::metadata(&out).unwrap().len(), res.compressed_bytes);
 
         let _ = fs::remove_dir_all(&d);
     }

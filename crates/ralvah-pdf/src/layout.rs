@@ -281,9 +281,11 @@ struct PdfImageBlock {
 struct PageGeometry {
     width_pt: f32,
     height_pt: f32,
+    page_bg_hex: Option<String>,
     h_lines: Vec<HLine>,
     v_lines: Vec<VLine>,
     fills: Vec<PdfRectFill>,
+    white_fills: Vec<PdfRectFill>,
     strokes: Vec<PdfRectStroke>,
     spans: Vec<PdfTextSpan>,
     images: Vec<PdfImageBlock>,
@@ -318,7 +320,7 @@ fn rgb_to_hex(r: u8, g: u8, b: u8) -> String {
 }
 
 fn is_near_white(r: u8, g: u8, b: u8) -> bool {
-    r >= 246 && g >= 246 && b >= 246
+    r >= 251 && g >= 251 && b >= 251
 }
 
 fn escape_html(s: &str) -> String {
@@ -584,16 +586,20 @@ fn decompose_path_object(
         return;
     }
 
-    let fill_rgb = if is_filled {
-        path_obj.fill_color().ok().and_then(|c| {
-            if c.alpha() > 20 && !is_near_white(c.red(), c.green(), c.blue()) {
-                Some(rgb_to_hex(c.red(), c.green(), c.blue()))
-            } else {
-                None
+    let (fill_rgb, white_fill_hex) = if is_filled {
+        match path_obj.fill_color().ok() {
+            Some(c) if c.alpha() > 20 => {
+                let hex = rgb_to_hex(c.red(), c.green(), c.blue());
+                if is_near_white(c.red(), c.green(), c.blue()) {
+                    (None, Some(hex))
+                } else {
+                    (Some(hex), None)
+                }
             }
-        })
+            _ => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
 
     let stroke_rgb = if is_stroked {
@@ -608,7 +614,7 @@ fn decompose_path_object(
         None
     };
 
-    if fill_rgb.is_none() && stroke_rgb.is_none() {
+    if fill_rgb.is_none() && white_fill_hex.is_none() && stroke_rgb.is_none() {
         return;
     }
 
@@ -679,7 +685,11 @@ fn decompose_path_object(
     // Fallback to object bounding box if segment enumeration yielded nothing
     if subpaths.is_empty() {
         if let Some(bb) = transformed_object_box(obj, parent_matrix) {
-            if !is_full_page(&bb, geom.width_pt, geom.height_pt) {
+            if is_full_page(&bb, geom.width_pt, geom.height_pt) {
+                if let Some(ref fc) = fill_rgb {
+                    geom.page_bg_hex = Some(fc.clone());
+                }
+            } else {
                 if let Some(ref fc) = fill_rgb {
                     if bb.height() <= 3.2 && bb.width() >= 8.0 {
                         geom.h_lines.push(HLine {
@@ -707,6 +717,14 @@ fn decompose_path_object(
                             consumed: false,
                         });
                     }
+                } else if let Some(ref wf) = white_fill_hex {
+                    if bb.width() >= 10.0 && bb.height() >= 10.0 {
+                        geom.white_fills.push(PdfRectFill {
+                            bbox: bb,
+                            color_hex: wf.clone(),
+                            consumed: false,
+                        });
+                    }
                 }
             }
         }
@@ -716,6 +734,9 @@ fn decompose_path_object(
     for sp in &subpaths {
         let Some(bb) = sp.bbox() else { continue };
         if is_full_page(&bb, geom.width_pt, geom.height_pt) {
+            if let Some(ref fc) = fill_rgb {
+                geom.page_bg_hex = Some(fc.clone());
+            }
             continue;
         }
 
@@ -750,6 +771,14 @@ fn decompose_path_object(
                 geom.fills.push(PdfRectFill {
                     bbox: bb,
                     color_hex: fc.clone(),
+                    consumed: false,
+                });
+            }
+        } else if let Some(ref wf) = white_fill_hex {
+            if bb.width() >= 10.0 && bb.height() >= 10.0 {
+                geom.white_fills.push(PdfRectFill {
+                    bbox: bb,
+                    color_hex: wf.clone(),
                     consumed: false,
                 });
             }
@@ -1214,6 +1243,11 @@ fn normalize_geom_to_visible_crop(
     }
     geom.fills.retain(|f| in_page(&f.bbox));
 
+    for wf in &mut geom.white_fills {
+        shift_box(&mut wf.bbox);
+    }
+    geom.white_fills.retain(|wf| in_page(&wf.bbox));
+
     for st in &mut geom.strokes {
         shift_box(&mut st.bbox);
     }
@@ -1321,64 +1355,6 @@ fn attach_decorations_and_fills(geom: &mut PageGeometry) {
         }
     }
 
-    // 1b. Recover inline fill-in-the-blank lines (e.g. "1 ______ ______ (meet) a famous person.")
-    //     Convert non-overlapping HLines sitting on a text baseline into inline underlined NBSP blanks
-    //     so BOTH TipTap editor and Word/LibreOffice render crisp editable fill-in blanks!
-    let mut blank_spans: Vec<PdfTextSpan> = Vec::new();
-    for hl in &mut geom.h_lines {
-        if hl.consumed || hl.from_rect || hl.thickness > 2.2 {
-            continue;
-        }
-        let w = hl.width();
-        if w < 16.0 || w > geom.width_pt * 0.72 {
-            continue;
-        }
-        // Reject if it horizontally overlaps any existing text span (then it's a rule/border, not a blank)
-        let overlaps_text = geom.spans.iter().any(|s| {
-            let y_close = hl.y >= s.bbox.bottom - 5.5 && hl.y <= s.bbox.top + 2.0;
-            let x_ov = (hl.x1.min(s.bbox.right) - hl.x0.max(s.bbox.left)).max(0.0);
-            y_close && x_ov > 2.5
-        });
-        if overlaps_text {
-            continue;
-        }
-        // Must share the same horizontal band with at least one nearby text span on the left or right
-        let neighbor = geom.spans.iter().find(|s| {
-            let y_close = hl.y >= s.bbox.bottom - 5.5 && hl.y <= s.bbox.top + 2.0;
-            let near_x = (s.bbox.left - hl.x1).abs() <= 28.0
-                || (hl.x0 - s.bbox.right).abs() <= 28.0
-                || (s.bbox.left > hl.x0 - 4.0 && s.bbox.right < hl.x1 + 4.0);
-            y_close && near_x
-        });
-        if let Some(nb) = neighbor {
-            let ref_sz = nb.font_size.clamp(8.5, 14.0);
-            let n_chars = ((w / (ref_sz * 0.34)).round() as usize).clamp(4, 48);
-            let text = "\u{00A0}".repeat(n_chars);
-            blank_spans.push(PdfTextSpan {
-                text,
-                bbox: PdfBox::from_pts(hl.x0, hl.y, hl.x1, hl.y + ref_sz * 0.9),
-                baseline_y: hl.y,
-                font_size: ref_sz,
-                font_family: nb.font_family.clone(),
-                color_hex: hl.color_hex.clone(),
-                bg_color_hex: None,
-                bg_rect_idx: None,
-                stroke_rect_idx: None,
-                bold: false,
-                italic: false,
-                underline: true,
-                strikethrough: false,
-                sup: false,
-                sub: false,
-                ends_with_soft_hyphen: false,
-                consumed: false,
-            });
-            hl.consumed = true;
-        }
-    }
-    // Check if any blank sits on the same line as an adjacent blank (merge gap visually; keep separate underlined segments)
-    geom.spans.extend(blank_spans);
-
     // 2. Match enclosing non-white filled rectangle & stroked rectangle
     for span in &mut geom.spans {
         let cx = span.bbox.cx();
@@ -1415,6 +1391,107 @@ fn attach_decorations_and_fills(geom: &mut PageGeometry) {
             span.stroke_rect_idx = Some(idx);
         }
     }
+}
+
+/// Recover inline fill-in-the-blank lines AFTER table detection so table horizontal borders
+/// are never consumed as underlined NBSP blank spans.
+fn recover_inline_blanks(geom: &mut PageGeometry) {
+    let mut blank_spans: Vec<PdfTextSpan> = Vec::new();
+    for hl in &mut geom.h_lines {
+        if hl.consumed || hl.from_rect || hl.thickness > 2.2 {
+            continue;
+        }
+        let w = hl.width();
+        if w < 16.0 || w > geom.width_pt * 0.65 {
+            continue;
+        }
+        // Reject any horizontal rule that intersects an unconsumed vertical line (table border).
+        let hits_vline = geom.v_lines.iter().any(|v| {
+            !v.consumed
+                && v.x >= hl.x0 - 4.0
+                && v.x <= hl.x1 + 4.0
+                && hl.y >= v.y0 - 4.0
+                && hl.y <= v.y1 + 4.0
+        });
+        if hits_vline {
+            continue;
+        }
+        // Reject if it horizontally overlaps any existing text span (then it's a rule/border, not a blank).
+        let overlaps_text = geom.spans.iter().any(|s| {
+            let y_close = hl.y >= s.bbox.bottom - 5.5 && hl.y <= s.bbox.top + 2.0;
+            let x_ov = (hl.x1.min(s.bbox.right) - hl.x0.max(s.bbox.left)).max(0.0);
+            y_close && x_ov > 2.5
+        });
+        if overlaps_text {
+            continue;
+        }
+        // Must share the same horizontal band with a nearby text span immediately to its LEFT or RIGHT.
+        let neighbor = geom.spans.iter().find(|s| {
+            let y_close = hl.y >= s.bbox.bottom - 5.5 && hl.y <= s.bbox.top + 2.0;
+            let near_x = (s.bbox.left - hl.x1).abs() <= 28.0
+                || (hl.x0 - s.bbox.right).abs() <= 28.0;
+            y_close && near_x
+        });
+        if let Some(nb) = neighbor {
+            let ref_sz = nb.font_size.clamp(8.5, 14.0);
+            let n_chars = ((w / (ref_sz * 0.34)).round() as usize).clamp(4, 48);
+            let text = "\u{00A0}".repeat(n_chars);
+            let bbox = PdfBox::from_pts(hl.x0, hl.y, hl.x1, hl.y + ref_sz * 0.9);
+            let cx = bbox.cx();
+            let cy = bbox.cy();
+
+            let mut best_fill: Option<(usize, f32)> = None;
+            for (idx, rect) in geom.fills.iter().enumerate() {
+                if !rect.consumed
+                    && rect.bbox.height() >= ref_sz * 0.45
+                    && rect.bbox.contains_point(cx, cy, 1.5)
+                {
+                    let area = rect.bbox.area();
+                    if best_fill.map(|(_, a)| area < a).unwrap_or(true) {
+                        best_fill = Some((idx, area));
+                    }
+                }
+            }
+            let bg_rect_idx = best_fill.map(|(idx, _)| idx);
+            let bg_color_hex = bg_rect_idx.map(|idx| geom.fills[idx].color_hex.clone());
+
+            let mut best_stroke: Option<(usize, f32)> = None;
+            for (idx, rect) in geom.strokes.iter().enumerate() {
+                if !rect.consumed
+                    && rect.bbox.height() >= ref_sz * 0.6
+                    && rect.bbox.contains_point(cx, cy, 1.5)
+                {
+                    let area = rect.bbox.area();
+                    if best_stroke.map(|(_, a)| area < a).unwrap_or(true) {
+                        best_stroke = Some((idx, area));
+                    }
+                }
+            }
+            let stroke_rect_idx = best_stroke.map(|(idx, _)| idx);
+
+            blank_spans.push(PdfTextSpan {
+                text,
+                bbox,
+                baseline_y: hl.y,
+                font_size: ref_sz,
+                font_family: nb.font_family.clone(),
+                color_hex: hl.color_hex.clone(),
+                bg_color_hex,
+                bg_rect_idx,
+                stroke_rect_idx,
+                bold: false,
+                italic: false,
+                underline: true,
+                strikethrough: false,
+                sup: false,
+                sub: false,
+                ends_with_soft_hyphen: false,
+                consumed: false,
+            });
+            hl.consumed = true;
+        }
+    }
+    geom.spans.extend(blank_spans);
 }
 
 fn rasterize_complex_vector_clusters(
@@ -1684,10 +1761,43 @@ fn render_span_html(span: &PdfTextSpan, include_bg_mark: bool) -> String {
 }
 
 fn render_span_sequence_html(spans: &[PdfTextSpan], container_bg: Option<&str>) -> String {
+    if spans.is_empty() {
+        return String::new();
+    }
+    let mut coalesced: Vec<PdfTextSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(prev) = coalesced.last_mut() {
+            let same_line = (prev.bbox.cy() - span.bbox.cy()).abs()
+                <= prev.font_size.max(span.font_size) * 0.65;
+            let same_style = prev.color_hex.eq_ignore_ascii_case(&span.color_hex)
+                && prev.font_family == span.font_family
+                && (prev.font_size - span.font_size).abs() < 0.35
+                && prev.bold == span.bold
+                && prev.italic == span.italic
+                && prev.underline == span.underline
+                && prev.strikethrough == span.strikethrough
+                && prev.sup == span.sup
+                && prev.sub == span.sub
+                && prev.bg_color_hex == span.bg_color_hex;
+            if same_line && same_style {
+                let gap = span.bbox.left - prev.bbox.right;
+                let ref_sz = prev.font_size.min(span.font_size).max(6.0);
+                if gap > ref_sz * 0.18 && !prev.text.ends_with(' ') && !span.text.starts_with(' ') {
+                    prev.text.push(' ');
+                }
+                prev.text.push_str(&span.text);
+                prev.bbox = prev.bbox.union(&span.bbox);
+                prev.ends_with_soft_hyphen = span.ends_with_soft_hyphen;
+                continue;
+            }
+        }
+        coalesced.push(span.clone());
+    }
+
     let mut out = String::new();
-    for (i, span) in spans.iter().enumerate() {
+    for (i, span) in coalesced.iter().enumerate() {
         if i > 0 {
-            let prev = &spans[i - 1];
+            let prev = &coalesced[i - 1];
             let same_line = (prev.bbox.cy() - span.bbox.cy()).abs()
                 <= prev.font_size.max(span.font_size) * 0.65;
             if same_line {
@@ -1695,7 +1805,7 @@ fn render_span_sequence_html(spans: &[PdfTextSpan], container_bg: Option<&str>) 
                 let ref_sz = prev.font_size.min(span.font_size).max(6.0);
                 let prev_ends_ws = prev.text.ends_with(' ');
                 let cur_starts_ws = span.text.starts_with(' ');
-                if gap > ref_sz * 0.24 && !prev_ends_ws && !cur_starts_ws {
+                if gap > ref_sz * 0.18 && !prev_ends_ws && !cur_starts_ws {
                     out.push(' ');
                 }
             } else if !prev.ends_with_soft_hyphen {
@@ -1798,7 +1908,7 @@ fn plain_text_of_spans(spans: &[PdfTextSpan]) -> String {
             if same_line {
                 let gap = s.bbox.left - prev.bbox.right;
                 let ref_sz = prev.font_size.min(s.font_size).max(6.0);
-                if gap > ref_sz * 0.26 && !out.ends_with(' ') && !s.text.starts_with(' ') {
+                if gap > ref_sz * 0.18 && !out.ends_with(' ') && !s.text.starts_with(' ') {
                     out.push(' ');
                 }
             } else if !prev.ends_with_soft_hyphen && !out.ends_with(' ') {
@@ -2176,7 +2286,7 @@ fn detect_grid_tables(geom: &mut PageGeometry) -> Vec<(VerticalBlock, ExtractedT
         .filter(|(_, h)| !h.consumed && h.width() >= 40.0)
         .map(|(i, _)| i)
         .collect();
-    if v_indices.len() < 2 || h_indices.len() < 2 {
+    if v_indices.is_empty() || h_indices.len() < 2 {
         return results;
     }
 
@@ -2224,7 +2334,7 @@ fn detect_grid_tables(geom: &mut PageGeometry) -> Vec<(VerticalBlock, ExtractedT
                 }
             }
         }
-        if comp_v.len() < 2 || comp_h.len() < 2 {
+        if comp_v.is_empty() || comp_h.len() < 2 {
             continue;
         }
 
@@ -2236,6 +2346,51 @@ fn detect_grid_tables(geom: &mut PageGeometry) -> Vec<(VerticalBlock, ExtractedT
         let mut ys: Vec<f32> = comp_h.iter().map(|&hi| geom.h_lines[hi].y).collect();
         ys.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
         ys.dedup_by(|a, b| (*a - *b).abs() <= 4.0);
+
+        // Open-sided grid tables (e.g. HTML/Tailwind borders with insideV only and no outer left/right border):
+        // synthesize outer X boundaries from horizontal rules when spans or fills occupy the outer bands.
+        if ys.len() >= 2 && !xs.is_empty() {
+            let t_top = *ys.first().unwrap();
+            let t_bottom = *ys.last().unwrap();
+            let h_min_x = comp_h
+                .iter()
+                .map(|&hi| geom.h_lines[hi].x0)
+                .fold(f32::INFINITY, f32::min);
+            let h_max_x = comp_h
+                .iter()
+                .map(|&hi| geom.h_lines[hi].x1)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let first_x = xs[0];
+            if h_min_x < first_x - 12.0 {
+                let left_band = PdfBox::from_pts(h_min_x, t_bottom, first_x, t_top);
+                let has_content = geom
+                    .spans
+                    .iter()
+                    .any(|s| !s.consumed && left_band.contains_point(s.bbox.cx(), s.bbox.cy(), 2.0))
+                    || geom
+                        .fills
+                        .iter()
+                        .any(|f| !f.consumed && left_band.contains_point(f.bbox.cx(), f.bbox.cy(), 2.0));
+                if has_content {
+                    xs.insert(0, h_min_x);
+                }
+            }
+            let last_x = *xs.last().unwrap();
+            if h_max_x > last_x + 12.0 {
+                let right_band = PdfBox::from_pts(last_x, t_bottom, h_max_x, t_top);
+                let has_content = geom
+                    .spans
+                    .iter()
+                    .any(|s| !s.consumed && right_band.contains_point(s.bbox.cx(), s.bbox.cy(), 2.0))
+                    || geom
+                        .fills
+                        .iter()
+                        .any(|f| !f.consumed && right_band.contains_point(f.bbox.cx(), f.bbox.cy(), 2.0));
+                if has_content {
+                    xs.push(h_max_x);
+                }
+            }
+        }
 
         if xs.len() < 3 && ys.len() < 3 {
             // Single 1x1 stroked box -> let Callout Box stage handle it!
@@ -2553,6 +2708,25 @@ fn detect_horizontal_rule_tables(geom: &mut PageGeometry) -> Vec<(VerticalBlock,
         }
 
         let med_sz = compute_median_font_size(&inner_spans);
+        let line_bridges_gutter = |line: &VisualLine| -> bool {
+            let mut phrases: Vec<(f32, f32)> = Vec::new();
+            for s in &line.spans {
+                if let Some(last) = phrases.last_mut() {
+                    if s.bbox.left - last.1 <= med_sz * 0.55 {
+                        last.1 = last.1.max(s.bbox.right);
+                        continue;
+                    }
+                }
+                phrases.push((s.bbox.left, s.bbox.right));
+            }
+            phrases.iter().any(|&(pl, pr)| {
+                let touched = col_bounds
+                    .iter()
+                    .filter(|&&(cl, cr)| (pr.min(cr) - pl.max(cl)).max(0.0) > 6.0)
+                    .count();
+                touched >= 2
+            })
+        };
 
         // Optional unruled TOP header row immediately above top_rule
         let mut above_idxs: Vec<usize> = geom
@@ -2574,9 +2748,14 @@ fn detect_horizontal_rule_tables(geom: &mut PageGeometry) -> Vec<(VerticalBlock,
             // Only absorb the closest horizontal row band immediately above top_rule if it aligns multi-column
             if let Some(closest) = above_lines.last() {
                 let gap = closest.bottom - top_rule;
+                let closest_txt = plain_text_of_spans(&closest.spans);
                 let above_cols = assign_spans_to_columns(&closest.spans, &col_bounds);
                 let populated = above_cols.iter().filter(|c| !c.is_empty()).count();
-                if gap <= med_sz * 1.9 && populated >= 2 {
+                if gap <= med_sz * 1.9
+                    && populated >= 2
+                    && !label_re().is_match(&closest_txt)
+                    && !line_bridges_gutter(closest)
+                {
                     let chosen: Vec<usize> = above_idxs
                         .drain(..)
                         .filter(|&i| geom.spans[i].bbox.bottom >= closest.bottom - 3.0)
@@ -2587,8 +2766,13 @@ fn detect_horizontal_rule_tables(geom: &mut PageGeometry) -> Vec<(VerticalBlock,
                         if above_lines.len() >= 2 {
                             for extra in above_lines.iter().rev().skip(1) {
                                 let vgap = extra.bottom - closest.top;
+                                let extra_txt = plain_text_of_spans(&extra.spans);
                                 let extra_cols = assign_spans_to_columns(&extra.spans, &col_bounds);
-                                if vgap <= med_sz * 0.9 && extra_cols.iter().filter(|c| !c.is_empty()).count() >= 1 {
+                                if vgap <= med_sz * 0.9
+                                    && extra_cols.iter().filter(|c| !c.is_empty()).count() >= 1
+                                    && !label_re().is_match(&extra_txt)
+                                    && !line_bridges_gutter(extra)
+                                {
                                     for &si in &above_idxs {
                                         if geom.spans[si].bbox.cy() >= extra.bottom - 2.0
                                             && geom.spans[si].bbox.cy() <= extra.top + 2.0
@@ -3452,6 +3636,11 @@ fn is_ordered_prefix(text: &str) -> Option<String> {
     ordered_re().captures(text.trim()).map(|c| c[2].to_string())
 }
 
+fn standalone_ordered_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:\d+[\.\)]|[a-zA-Z]\))$").unwrap())
+}
+
 fn strip_leading_marker_from_spans(spans: &[PdfTextSpan], is_bullet: bool) -> Vec<PdfTextSpan> {
     let mut out = spans.to_vec();
     if out.is_empty() {
@@ -3464,6 +3653,10 @@ fn strip_leading_marker_from_spans(spans: &[PdfTextSpan], is_bullet: bool) -> Ve
             "•" | "●" | "○" | "▪" | "▫" | "‣" | "◦" | "\u{F0B7}" | "–" | "-" | "*"
         )
     {
+        out.remove(0);
+        return out;
+    }
+    if !is_bullet && standalone_ordered_re().is_match(&first_trim) {
         out.remove(0);
         return out;
     }
@@ -3494,7 +3687,24 @@ fn reflow_prose_region(
         return String::new();
     }
 
-    let region_w = (region_right - region_left).max(40.0);
+    let block_min_left = lines.iter().map(|l| l.left).fold(f32::INFINITY, f32::min);
+    let block_max_right = lines.iter().map(|l| l.right).fold(f32::NEG_INFINITY, f32::max);
+    let has_narrow_centered_container = lines.len() >= 2
+        && block_min_left > region_left + 32.0
+        && block_max_right < region_right - 32.0
+        && (block_max_right - block_min_left) >= 120.0
+        && ((block_min_left - region_left) - (region_right - block_max_right)).abs() <= 36.0;
+    let eff_left = if has_narrow_centered_container {
+        block_min_left
+    } else {
+        region_left
+    };
+    let eff_right = if has_narrow_centered_container {
+        block_max_right
+    } else {
+        region_right
+    };
+    let eff_w = (eff_right - eff_left).max(40.0);
     let mut steps = Vec::new();
     for pair in lines.windows(2) {
         let d = (pair[0].cy - pair[1].cy).abs();
@@ -3580,13 +3790,13 @@ fn reflow_prose_region(
             } else {
                 "h3"
             };
-            let align = detect_align_in_bounds(&line.spans, region_left, region_right);
+            let align = detect_align_in_bounds(&line.spans, eff_left, eff_right);
             let mut styles = Vec::new();
             if align != "left" {
                 styles.push(format!("text-align:{align}"));
             }
-            let indent = (line.left - region_left).max(0.0);
-            if align == "left" && indent >= 12.0 && indent <= region_w * 0.35 {
+            let indent = (line.left - eff_left).max(0.0);
+            if align == "left" && indent >= 12.0 && indent <= eff_w * 0.35 {
                 styles.push(format!("margin-left:{}pt", format_pt_num(indent)));
             }
             let style_attr = if styles.is_empty() {
@@ -3605,11 +3815,11 @@ fn reflow_prose_region(
         // Paragraph reflow: merge wrapped continuation lines
         let mut p_lines = vec![line];
         let mut j = i + 1;
-        let max_right_in_block = lines
-            .iter()
-            .map(|l| l.right)
-            .fold(region_right, f32::max)
-            .min(region_right + 12.0);
+        let max_right_in_block = if lines.len() >= 2 && block_max_right > line.left + 60.0 {
+            block_max_right.min(eff_right + 12.0)
+        } else {
+            eff_right
+        };
         let block_w = (max_right_in_block - line.left).max(60.0);
 
         while j < lines.len() {
@@ -3661,7 +3871,22 @@ fn reflow_prose_region(
             p_spans.extend(pl.spans.iter().cloned());
         }
 
-        let mut align = detect_align_in_bounds(&p_lines[0].spans, region_left, region_right);
+        let mut align = detect_align_in_bounds(&p_lines[0].spans, eff_left, eff_right);
+        if p_lines.len() >= 2 && align == "center" {
+            let first_l = p_lines[0].left;
+            let flush_left = p_lines.iter().all(|l| (l.left - first_l).abs() <= 4.5);
+            let min_w = p_lines
+                .iter()
+                .map(|l| l.right - l.left)
+                .fold(f32::INFINITY, f32::min);
+            let max_w = p_lines
+                .iter()
+                .map(|l| l.right - l.left)
+                .fold(0.0_f32, f32::max);
+            if flush_left && (max_w - min_w) > 10.0 {
+                align = "left";
+            }
+        }
         if p_lines.len() >= 3 && align == "left" {
             let non_last = &p_lines[..p_lines.len() - 1];
             let target_r = non_last
@@ -3676,7 +3901,7 @@ fn reflow_prose_region(
                 let wc = plain_text_of_spans(&l.spans).split_whitespace().count();
                 wc >= 6 && (l.left - target_l).abs() <= 5.0 && (target_r - l.right).abs() <= 5.0
             });
-            if flush_both && (target_r - target_l) >= region_w * 0.85 {
+            if flush_both && (target_r - target_l) >= eff_w * 0.85 {
                 align = "justify";
             }
         }
@@ -3685,8 +3910,8 @@ fn reflow_prose_region(
         if align != "left" {
             styles.push(format!("text-align:{align}"));
         }
-        let indent = (p_lines[0].left - region_left).max(0.0);
-        if (align == "left" || align == "justify") && indent >= 12.0 && indent <= region_w * 0.35 {
+        let indent = (p_lines[0].left - eff_left).max(0.0);
+        if (align == "left" || align == "justify") && indent >= 12.0 && indent <= eff_w * 0.35 {
             styles.push(format!("margin-left:{}pt", format_pt_num(indent)));
         }
         if j < lines.len() {
@@ -3778,9 +4003,11 @@ fn process_page(
     let mut geom = PageGeometry {
         width_pt: page_w,
         height_pt: page_h,
+        page_bg_hex: None,
         h_lines: Vec::new(),
         v_lines: Vec::new(),
         fills: Vec::new(),
+        white_fills: Vec::new(),
         strokes: Vec::new(),
         spans: Vec::new(),
         images: Vec::new(),
@@ -3852,6 +4079,9 @@ fn process_page(
         blocks.push(blk);
         tables.push(tbl);
     }
+
+    // Recover inline fill-in-the-blank lines AFTER table detection so table borders are never consumed.
+    recover_inline_blanks(&mut geom);
 
     // Stage 3: Callout boxes & 2-column prose
     blocks.extend(detect_callout_boxes(&mut geom, median_sz));
@@ -3944,10 +4174,33 @@ fn process_page(
     }
     breaks.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
 
+    // Compute page-wide prose container so single-line section headings between tables don't falsely center.
+    let (prose_left, prose_right) = if rem_spans.len() >= 4 {
+        let p_min_l = rem_spans
+            .iter()
+            .map(|s| s.bbox.left)
+            .fold(f32::INFINITY, f32::min);
+        let p_max_r = rem_spans
+            .iter()
+            .map(|s| s.bbox.right)
+            .fold(f32::NEG_INFINITY, f32::max);
+        if p_min_l > content_left + 32.0
+            && p_max_r < content_right - 32.0
+            && (p_max_r - p_min_l) >= 120.0
+            && ((p_min_l - content_left) - (content_right - p_max_r)).abs() <= 36.0
+        {
+            (p_min_l, p_max_r)
+        } else {
+            (content_left, content_right)
+        }
+    } else {
+        (content_left, content_right)
+    };
+
     if breaks.is_empty() {
         if !rem_spans.is_empty() {
             let top_y = rem_spans.first().unwrap().bbox.top;
-            let html = reflow_prose_region(rem_spans, content_left, content_right, median_sz, None);
+            let html = reflow_prose_region(rem_spans, prose_left, prose_right, median_sz, None);
             blocks.push(VerticalBlock { top_y, html });
         }
     } else {
@@ -3960,7 +4213,7 @@ fn process_page(
                 .collect();
             if !chunk.is_empty() {
                 let top_y = chunk.iter().map(|s| s.bbox.top).fold(f32::NEG_INFINITY, f32::max);
-                let html = reflow_prose_region(chunk, content_left, content_right, median_sz, None);
+                let html = reflow_prose_region(chunk, prose_left, prose_right, median_sz, None);
                 blocks.push(VerticalBlock { top_y, html });
             }
             cursor_top = brk_y;
@@ -3972,7 +4225,7 @@ fn process_page(
             .collect();
         if !tail.is_empty() {
             let top_y = tail.iter().map(|s| s.bbox.top).fold(f32::NEG_INFINITY, f32::max);
-            let html = reflow_prose_region(tail, content_left, content_right, median_sz, None);
+            let html = reflow_prose_region(tail, prose_left, prose_right, median_sz, None);
             blocks.push(VerticalBlock { top_y, html });
         }
     }
@@ -4091,36 +4344,86 @@ fn process_page(
 
 fn build_pptx_slide_from_geometry(page_index: usize, geom: &PageGeometry) -> PptxPageSlide {
     let mut elements = Vec::new();
+    let pw = geom.width_pt;
     let ph = geom.height_pt;
 
-    // 1. Colored background rectangles/banners first (z-order bottom)
-    for f in &geom.fills {
-        if f.bbox.width() < 6.0 || f.bbox.height() < 6.0 {
-            continue;
+    let clamp_rect = |b: &PdfBox| -> Option<(f32, f32, f32, f32)> {
+        let x0 = b.left.clamp(0.0, pw);
+        let x1 = b.right.clamp(0.0, pw);
+        let y0 = (ph - b.top).clamp(0.0, ph);
+        let y1 = (ph - b.bottom).clamp(0.0, ph);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w < 6.0 || h < 6.0 {
+            None
+        } else {
+            Some((x0, y0, w, h))
         }
+    };
+
+    // 0. Full-slide colored background (z-order bottom)
+    if let Some(ref bg) = geom.page_bg_hex {
         elements.push(PptxElement::Rect {
-            x_pt: f.bbox.left,
-            y_top_pt: (ph - f.bbox.top).max(0.0),
-            w_pt: f.bbox.width(),
-            h_pt: f.bbox.height(),
-            fill_hex: Some(f.color_hex.clone()),
+            x_pt: 0.0,
+            y_top_pt: 0.0,
+            w_pt: pw,
+            h_pt: ph,
+            fill_hex: Some(bg.clone()),
             stroke_hex: None,
             stroke_pt: 0.0,
         });
     }
-    for st in &geom.strokes {
-        if st.bbox.width() < 6.0 || st.bbox.height() < 6.0 {
+
+    // 1. Colored background rectangles/banners
+    for f in &geom.fills {
+        if let Some((x_pt, y_top_pt, w_pt, h_pt)) = clamp_rect(&f.bbox) {
+            elements.push(PptxElement::Rect {
+                x_pt,
+                y_top_pt,
+                w_pt,
+                h_pt,
+                fill_hex: Some(f.color_hex.clone()),
+                stroke_hex: None,
+                stroke_pt: 0.0,
+            });
+        }
+    }
+
+    // 1b. White foreground cards drawn on top of a dark slide background or colored container
+    for wf in &geom.white_fills {
+        let on_colored_backdrop = geom.page_bg_hex.is_some()
+            || geom.fills.iter().any(|f| {
+                f.bbox.contains_point(wf.bbox.cx(), wf.bbox.cy(), 2.0)
+                    && f.bbox.area() > wf.bbox.area() * 1.15
+            });
+        if !on_colored_backdrop {
             continue;
         }
-        elements.push(PptxElement::Rect {
-            x_pt: st.bbox.left,
-            y_top_pt: (ph - st.bbox.top).max(0.0),
-            w_pt: st.bbox.width(),
-            h_pt: st.bbox.height(),
-            fill_hex: None,
-            stroke_hex: Some(st.color_hex.clone()),
-            stroke_pt: st.thickness,
-        });
+        if let Some((x_pt, y_top_pt, w_pt, h_pt)) = clamp_rect(&wf.bbox) {
+            elements.push(PptxElement::Rect {
+                x_pt,
+                y_top_pt,
+                w_pt,
+                h_pt,
+                fill_hex: Some(wf.color_hex.clone()),
+                stroke_hex: None,
+                stroke_pt: 0.0,
+            });
+        }
+    }
+
+    for st in &geom.strokes {
+        if let Some((x_pt, y_top_pt, w_pt, h_pt)) = clamp_rect(&st.bbox) {
+            elements.push(PptxElement::Rect {
+                x_pt,
+                y_top_pt,
+                w_pt,
+                h_pt,
+                fill_hex: None,
+                stroke_hex: Some(st.color_hex.clone()),
+                stroke_pt: st.thickness,
+            });
+        }
     }
 
     // 2. Embedded & rasterized vector images
@@ -4270,9 +4573,11 @@ pub fn debug_dump_page_geometry(pdf_path: &str) -> String {
     let mut geom = PageGeometry {
         width_pt: page_w,
         height_pt: page_h,
+        page_bg_hex: None,
         h_lines: Vec::new(),
         v_lines: Vec::new(),
         fills: Vec::new(),
+        white_fills: Vec::new(),
         strokes: Vec::new(),
         spans: Vec::new(),
         images: Vec::new(),
@@ -4744,5 +5049,486 @@ mod tests {
         let out = clean_pdf_font_family("\u{212A}elvinFont-Bold");
         assert!(!out.is_empty());
         assert_eq!(clean_pdf_font_family("ABCDEF+Helvetica-Bold"), "Arial");
+    }
+
+    #[test]
+    fn test_open_sided_grid_table_preserves_outer_columns() {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let d = temp_dir();
+        let pdf = d.join("open_grid.pdf");
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let f_reg = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let f_bold = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => f_reg, "F2" => f_bold },
+        });
+        let mut ops = Vec::new();
+        let h = |x0: f32, x1: f32, y: f32| -> Vec<Operation> {
+            vec![
+                Operation::new("q", vec![]),
+                Operation::new("RG", vec![0.7.into(), 0.7.into(), 0.7.into()]),
+                Operation::new("w", vec![0.8.into()]),
+                Operation::new("m", vec![x0.into(), y.into()]),
+                Operation::new("l", vec![x1.into(), y.into()]),
+                Operation::new("S", vec![]),
+                Operation::new("Q", vec![]),
+            ]
+        };
+        let v = |x: f32, y0: f32, y1: f32| -> Vec<Operation> {
+            vec![
+                Operation::new("q", vec![]),
+                Operation::new("RG", vec![0.7.into(), 0.7.into(), 0.7.into()]),
+                Operation::new("w", vec![0.8.into()]),
+                Operation::new("m", vec![x.into(), y0.into()]),
+                Operation::new("l", vec![x.into(), y1.into()]),
+                Operation::new("S", vec![]),
+                Operation::new("Q", vec![]),
+            ]
+        };
+        let txt = |font: &str, x: f32, y: f32, s: &str| -> Vec<Operation> {
+            vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec![font.into(), 9.0.into()]),
+                Operation::new("Td", vec![x.into(), y.into()]),
+                Operation::new("Tj", vec![Object::string_literal(s)]),
+                Operation::new("ET", vec![]),
+            ]
+        };
+
+        // 5 columns with ONLY interior vertical lines (no outer left/right border!)
+        for &y in &[700.0, 675.0, 645.0, 615.0] {
+            ops.extend(h(50.0, 560.0, y));
+        }
+        for &x in &[150.0, 255.0, 360.0, 460.0] {
+            ops.extend(v(x, 615.0, 700.0));
+        }
+        ops.extend(txt("F2", 56.0, 684.0, "PATRONES"));
+        ops.extend(txt("F2", 156.0, 684.0, "SUBJETIVOS"));
+        ops.extend(txt("F2", 261.0, 684.0, "OBJETIVOS"));
+        ops.extend(txt("F2", 366.0, 684.0, "DOMINIO"));
+        ops.extend(txt("F2", 466.0, 684.0, "CLASE"));
+        ops.extend(txt("F1", 56.0, 656.0, "Patron 1"));
+        ops.extend(txt("F1", 156.0, 656.0, "Malestar"));
+        ops.extend(txt("F1", 261.0, 656.0, "Fiebre 39C"));
+        ops.extend(txt("F1", 366.0, 656.0, "Dominio 1"));
+        ops.extend(txt("F1", 466.0, 656.0, "Clase 2"));
+        ops.extend(txt("F1", 56.0, 626.0, "Patron 2"));
+        ops.extend(txt("F1", 156.0, 626.0, "Escalofrios"));
+        ops.extend(txt("F1", 261.0, 626.0, "Diaforesis"));
+        ops.extend(txt("F1", 366.0, 626.0, "Dominio 11"));
+        ops.extend(txt("F1", 466.0, 626.0, "Clase 6"));
+
+        let content_id = doc.add_object(Stream::new(dictionary! {}, Content { operations: ops }.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+        }));
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+        doc.compress();
+        doc.save(&pdf).unwrap();
+
+        let vis = extract_pdf_visual_document(&pdf).unwrap();
+        assert_eq!(vis.pages[0].tables.len(), 1, "expected 1 table, got html: {}", vis.html);
+        let tbl = &vis.pages[0].tables[0];
+        assert_eq!(tbl.rows.len(), 3);
+        assert_eq!(tbl.rows[0].len(), 5, "expected 5 columns, got html: {}", vis.html);
+        assert!(tbl.rows[0][0].text.contains("PATRONES"));
+        assert!(tbl.rows[0][4].text.contains("CLASE"));
+        assert!(tbl.rows[2][0].text.contains("Patron 2"));
+        assert!(tbl.rows[2][4].text.contains("Clase 6"));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_pptx_dark_slide_background_and_white_card() {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let d = temp_dir();
+        let pdf = d.join("dark_slide.pdf");
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let f_bold = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F2" => f_bold },
+        });
+        let ops = vec![
+            // Full-slide dark navy background (#143C63 approx)
+            Operation::new("q", vec![]),
+            Operation::new("rg", vec![0.0784.into(), 0.235.into(), 0.388.into()]),
+            Operation::new("re", vec![0.into(), 0.into(), 960.into(), 540.into()]),
+            Operation::new("f", vec![]),
+            Operation::new("Q", vec![]),
+            // White card on top of dark background
+            Operation::new("q", vec![]),
+            Operation::new("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]),
+            Operation::new("re", vec![70.into(), 295.into(), 200.into(), 55.into()]),
+            Operation::new("f", vec![]),
+            Operation::new("Q", vec![]),
+            // Black text on white card
+            Operation::new("BT", vec![]),
+            Operation::new("rg", vec![0.into(), 0.into(), 0.into()]),
+            Operation::new("Tf", vec!["F2".into(), 18.0.into()]),
+            Operation::new("Td", vec![90.into(), 316.into()]),
+            Operation::new("Tj", vec![Object::string_literal("INTRODUCCION")]),
+            Operation::new("ET", vec![]),
+            // White text on dark background
+            Operation::new("BT", vec![]),
+            Operation::new("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]),
+            Operation::new("Tf", vec!["F2".into(), 20.0.into()]),
+            Operation::new("Td", vec![90.into(), 180.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Sesion 14")]),
+            Operation::new("ET", vec![]),
+        ];
+
+        let content_id = doc.add_object(Stream::new(dictionary! {}, Content { operations: ops }.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 960.into(), 540.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+        }));
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+        doc.compress();
+        doc.save(&pdf).unwrap();
+
+        let slides = extract_pdf_slides_for_pptx(&pdf).unwrap();
+        assert_eq!(slides.len(), 1);
+        let els = &slides[0].elements;
+        match &els[0] {
+            PptxElement::Rect { fill_hex: Some(hex), w_pt, h_pt, .. } => {
+                assert_eq!(hex, "#143C63");
+                assert!(*w_pt >= 959.0 && *h_pt >= 539.0);
+            }
+            other => panic!("expected full-slide dark background rect at index 0, got {other:?}"),
+        }
+        let has_white_card = els.iter().any(|e| matches!(
+            e,
+            PptxElement::Rect { fill_hex: Some(hex), w_pt, .. } if hex == "#FFFFFF" && (*w_pt - 200.0).abs() < 2.0
+        ));
+        assert!(has_white_card, "expected white foreground card rect in slide elements");
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_narrow_prose_reflow_and_span_coalescing() {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let d = temp_dir();
+        let pdf = d.join("narrow_prose.pdf");
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let f_reg = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let f_bold = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => f_reg, "F2" => f_bold },
+        });
+        let mut ops = Vec::new();
+        // Centered heading above narrow column [160..452]
+        ops.extend(vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F2".into(), 12.0.into()]),
+            Operation::new("Td", vec![230.0.into(), 730.0.into()]),
+            Operation::new("Tj", vec![Object::string_literal("PROCESO CLINICO")]),
+            Operation::new("ET", vec![]),
+        ]);
+        // Per-character text objects on a 3-line paragraph spanning x=[160..452]
+        let lines = [
+            (700.0_f32, "Paciente varon ingresa con cuadro clinico de cuatro dias"),
+            (686.0_f32, "de evolucion caracterizado por fiebre, disnea y tos con"),
+            (672.0_f32, "expectoracion mucopurulenta espesa."),
+        ];
+        for (y, line) in lines {
+            let mut x = 160.0_f32;
+            for ch in line.chars() {
+                ops.extend(vec![
+                    Operation::new("BT", vec![]),
+                    Operation::new("Tf", vec!["F1".into(), 10.0.into()]),
+                    Operation::new("Td", vec![x.into(), y.into()]),
+                    Operation::new("Tj", vec![Object::string_literal(ch.to_string())]),
+                    Operation::new("ET", vec![]),
+                ]);
+                x += 5.2;
+            }
+        }
+        // Wide horizontal rule below to force page margins [36..576] while prose stays narrow [160..452]
+        ops.extend(vec![
+            Operation::new("q", vec![]),
+            Operation::new("RG", vec![0.7.into(), 0.7.into(), 0.7.into()]),
+            Operation::new("w", vec![0.8.into()]),
+            Operation::new("m", vec![36.0.into(), 640.0.into()]),
+            Operation::new("l", vec![576.0.into(), 640.0.into()]),
+            Operation::new("S", vec![]),
+            Operation::new("Q", vec![]),
+        ]);
+
+        let content_id = doc.add_object(Stream::new(dictionary! {}, Content { operations: ops }.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+        }));
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+        doc.compress();
+        doc.save(&pdf).unwrap();
+
+        let vis = extract_pdf_visual_document(&pdf).unwrap();
+        let p_count = vis.html.matches("<p").count();
+        assert_eq!(p_count, 1, "expected 3 lines merged into 1 <p>, got html: {}", vis.html);
+        assert!(
+            !vis.html.contains(r#"<p style="text-align:center"#),
+            "expected non-centered body paragraph, got html: {}",
+            vis.html
+        );
+        let span_count = vis.html.matches("<span").count();
+        assert!(
+            span_count <= 4,
+            "expected coalesced spans (<= 4), got {span_count} in html: {}",
+            vis.html
+        );
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_table_border_not_eaten_as_inline_blank() {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let d = temp_dir();
+        let pdf = d.join("grid_thin_borders.pdf");
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let f_reg = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let f_bold = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => f_reg, "F2" => f_bold },
+        });
+        let mut ops = Vec::new();
+        let hline = |x0: f32, x1: f32, y: f32| -> Vec<Operation> {
+            vec![
+                Operation::new("q", vec![]),
+                Operation::new("RG", vec![0.85.into(), 0.86.into(), 0.88.into()]),
+                Operation::new("w", vec![0.5.into()]),
+                Operation::new("m", vec![x0.into(), y.into()]),
+                Operation::new("l", vec![x1.into(), y.into()]),
+                Operation::new("S", vec![]),
+                Operation::new("Q", vec![]),
+            ]
+        };
+        let vline = |x: f32, y0: f32, y1: f32| -> Vec<Operation> {
+            vec![
+                Operation::new("q", vec![]),
+                Operation::new("RG", vec![0.85.into(), 0.86.into(), 0.88.into()]),
+                Operation::new("w", vec![0.5.into()]),
+                Operation::new("m", vec![x.into(), y0.into()]),
+                Operation::new("l", vec![x.into(), y1.into()]),
+                Operation::new("S", vec![]),
+                Operation::new("Q", vec![]),
+            ]
+        };
+        let txt = |font: &str, x: f32, y: f32, s: &str| -> Vec<Operation> {
+            vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec![font.into(), 9.0.into()]),
+                Operation::new("Td", vec![x.into(), y.into()]),
+                Operation::new("Tj", vec![Object::string_literal(s)]),
+                Operation::new("ET", vec![]),
+            ]
+        };
+
+        // 402pt wide open-sided grid table with 4 rows (like PAE page 2)
+        for &y in &[740.0, 718.0, 690.0, 662.0, 634.0] {
+            ops.extend(hline(105.0, 507.0, y));
+        }
+        for &x in &[205.0, 305.0, 405.0] {
+            ops.extend(vline(x, 634.0, 740.0));
+        }
+        ops.extend(txt("F2", 110.0, 726.0, "PATRONES"));
+        ops.extend(txt("F2", 210.0, 726.0, "SUBJ"));
+        ops.extend(txt("F2", 310.0, 726.0, "OBJ"));
+        ops.extend(txt("F2", 410.0, 726.0, "CLASE"));
+        for (idx, &y) in [700.0, 672.0, 644.0].iter().enumerate() {
+            ops.extend(txt("F1", 110.0, y, &format!("Patron {}", idx + 8)));
+            ops.extend(txt("F1", 210.0, y, "Sin cambios"));
+            ops.extend(txt("F1", 310.0, y, "Observado"));
+            ops.extend(txt("F1", 410.0, y, "Clase 2"));
+        }
+
+        let content_id = doc.add_object(Stream::new(dictionary! {}, Content { operations: ops }.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+        }));
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+        doc.compress();
+        doc.save(&pdf).unwrap();
+
+        let vis = extract_pdf_visual_document(&pdf).unwrap();
+        assert_eq!(vis.pages[0].tables.len(), 1, "expected 1 table, got html: {}", vis.html);
+        assert_eq!(vis.pages[0].tables[0].rows.len(), 4, "expected 4 distinct rows (no merged rows), got html: {}", vis.html);
+        assert!(!vis.html.contains("\u{00A0}\u{00A0}\u{00A0}\u{00A0}"), "table border must not become NBSP blank run");
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_horizontal_table_does_not_absorb_caption_and_strips_standalone_ordered_marker() {
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let d = temp_dir();
+        let pdf = d.join("exam_caption.pdf");
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let f_reg = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let f_bold = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica-Bold",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => f_reg, "F2" => f_bold },
+        });
+        let mut ops = Vec::new();
+        let hline = |x0: f32, x1: f32, y: f32| -> Vec<Operation> {
+            vec![
+                Operation::new("q", vec![]),
+                Operation::new("RG", vec![0.75.into(), 0.78.into(), 0.82.into()]),
+                Operation::new("w", vec![0.8.into()]),
+                Operation::new("m", vec![x0.into(), y.into()]),
+                Operation::new("l", vec![x1.into(), y.into()]),
+                Operation::new("S", vec![]),
+                Operation::new("Q", vec![]),
+            ]
+        };
+        let txt = |font: &str, sz: f32, x: f32, y: f32, s: &str| -> Vec<Operation> {
+            vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec![font.into(), sz.into()]),
+                Operation::new("Td", vec![x.into(), y.into()]),
+                Operation::new("Tj", vec![Object::string_literal(s)]),
+                Operation::new("ET", vec![]),
+            ]
+        };
+
+        // Standalone ordered list marker ("1." separated from question text starting with '¿', matching EXAMEN FINAL.pdf)
+        ops.extend(txt("F2", 10.0, 56.0, 740.0, "1."));
+        ops.extend(txt("F2", 10.0, 70.0, 740.0, "¿Pregunta uno sobre alimentacion?"));
+
+        // Caption immediately above top_rule
+        ops.extend(txt("F2", 9.0, 120.0, 696.0, "Tabla 1. Progresion de alimentacion complementaria con alimentos"));
+        ops.extend(hline(56.0, 556.0, 686.0));
+        ops.extend(txt("F2", 8.5, 58.0, 672.0, "Grupo"));
+        ops.extend(txt("F2", 8.5, 140.0, 672.0, "Consistencia"));
+        ops.extend(txt("F2", 8.5, 248.0, 672.0, "Cantidad"));
+        ops.extend(txt("F2", 8.5, 348.0, 672.0, "Frecuencia"));
+        ops.extend(txt("F2", 8.5, 448.0, 672.0, "Ejemplos"));
+        ops.extend(hline(56.0, 556.0, 662.0));
+        ops.extend(txt("F1", 8.5, 58.0, 646.0, "6-8 m"));
+        ops.extend(txt("F1", 8.5, 140.0, 646.0, "Pures"));
+        ops.extend(txt("F1", 8.5, 248.0, 646.0, "2-3 cdas"));
+        ops.extend(txt("F1", 8.5, 348.0, 646.0, "2 comidas"));
+        ops.extend(txt("F1", 8.5, 448.0, 646.0, "Camote"));
+        ops.extend(hline(56.0, 556.0, 634.0));
+
+        let content_id = doc.add_object(Stream::new(dictionary! {}, Content { operations: ops }.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+        }));
+        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat);
+        doc.compress();
+        doc.save(&pdf).unwrap();
+
+        let vis = extract_pdf_visual_document(&pdf).unwrap();
+        assert_eq!(vis.pages[0].tables.len(), 1);
+        let tbl = &vis.pages[0].tables[0];
+        assert_eq!(tbl.rows.len(), 2, "caption must NOT be absorbed as row 0; got html: {}", vis.html);
+        assert_eq!(tbl.rows[0].len(), 5, "expected 5 columns preserved, got html: {}", vis.html);
+        assert!(tbl.rows[0][0].text.contains("Grupo"));
+        assert!(vis.html.contains("<ol>"), "expected ordered list, got html: {}", vis.html);
+        assert!(
+            !vis.html.contains(">1.</span>") && !vis.html.contains(">1. Pregunta"),
+            "standalone ordered marker must be stripped inside <li>, got html: {}",
+            vis.html
+        );
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_narrow_inter_space_gap_preserved() {
+        let mk = |txt: &str, left: f32, right: f32| PdfTextSpan {
+            text: txt.to_string(),
+            bbox: PdfBox::from_pts(left, 100.0, right, 112.0),
+            baseline_y: 100.0,
+            font_size: 12.0,
+            font_family: "Inter".to_string(),
+            color_hex: "#000000".to_string(),
+            bg_color_hex: None,
+            bg_rect_idx: None,
+            stroke_rect_idx: None,
+            bold: true,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            sup: false,
+            sub: false,
+            ends_with_soft_hyphen: false,
+            consumed: false,
+        };
+        // Gap = 2.64pt = 0.22 * 12pt (typical Inter space width, < 0.26 old threshold)
+        let spans = vec![mk("PATRONES", 10.0, 70.0), mk("FUNCIONALES", 72.64, 150.0)];
+        let html = render_span_sequence_html(&spans, None);
+        assert!(html.contains("PATRONES FUNCIONALES"), "expected space preserved, got: {html}");
+        assert_eq!(plain_text_of_spans(&spans), "PATRONES FUNCIONALES");
     }
 }

@@ -4,7 +4,7 @@ Native Rust multilingual **PP-OCRv5** OCR engine extracted from **RAlvah** (no P
 
 ## Features
 - 4 language profiles: `latin` (32 languages incl. Spanish `ñ`, `¿`, `¡`, accents), `multi` (CJK + Japanese + Latin), `cyrillic`, and `auto` (Latin → CJK fallback)
-- Optional **DirectML GPU** acceleration (`directml` feature enabled by default; `--no-default-features` for CPU-only)
+- Optional **DirectML GPU** acceleration (`directml` opt-in feature; default builds are CPU-safe on all OSes)
 - Pure-Rust preprocessing: adaptive shadow/illumination normalization, auto-deskew (`±12°`), oriented text-line crops via 2D central moments
 - Multi-image PDF page separation (`--- Imagen N ---`) + recursive 2D XY-Cut reading order
 - Smart post-processing: de-hyphenation, URL/decimal protection, Spanish/multilingual punctuation spacing
@@ -20,15 +20,15 @@ Native Rust multilingual **PP-OCRv5** OCR engine extracted from **RAlvah** (no P
 
 For autonomous image-only OCR (CPU, zero PDF deps):
 ```toml
-ralvah-ocr = { version = "0.1.0", default-features = false }
+ralvah-ocr = { version = "0.1.1", default-features = false }
 ```
 For Windows with DirectML GPU + PDF support:
 ```toml
-ralvah-ocr = { version = "0.1.0", features = ["directml"] }
+ralvah-ocr = { version = "0.1.1", features = ["directml"] }
 ```
 For Linux servers with CUDA + dynamic ONNX Runtime:
 ```toml
-ralvah-ocr = { version = "0.1.0", features = ["cuda", "load-dynamic"] }
+ralvah-ocr = { version = "0.1.1", features = ["cuda", "load-dynamic"] }
 ```
 
 ## Quick Start

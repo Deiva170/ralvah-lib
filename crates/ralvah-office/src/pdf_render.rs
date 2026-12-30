@@ -1152,7 +1152,7 @@ fn draw_layout_line(
     }
 }
 
-fn measure_blocks_height(blocks: &[DocxBlock], avail_w: f32) -> Result<f32, String> {
+fn measure_blocks_height_styled(blocks: &[DocxBlock], avail_w: f32, in_box: bool) -> Result<f32, String> {
     let mut total = 0.0f32;
     for block in blocks {
         match block {
@@ -1169,33 +1169,57 @@ fn measure_blocks_height(blocks: &[DocxBlock], avail_w: f32) -> Result<f32, Stri
                 ..
             } => {
                 if *is_divider {
-                    total += 8.0 + margin_top_pt.unwrap_or(2.0) + margin_bottom_pt.unwrap_or(2.0);
+                    total += if in_box {
+                        6.0
+                    } else {
+                        8.0 + margin_top_pt.unwrap_or(2.0) + margin_bottom_pt.unwrap_or(2.0)
+                    };
                     continue;
                 }
                 let (def_sz, def_b, def_mt, def_mb) = heading_defaults(*style);
-                let indent = margin_left_pt.unwrap_or(0.0) + if ordered.is_some() { 16.0 } else { 0.0 };
-                let lines = layout_runs(runs, (avail_w - indent).max(20.0), def_sz, def_b, line_height.unwrap_or(1.22))?;
+                let li_ind = if ordered.is_some() {
+                    if in_box { 14.0 } else { 16.0 }
+                } else {
+                    0.0
+                };
+                let indent = margin_left_pt.unwrap_or(0.0) + li_ind;
+                let default_lh = if in_box { 1.18 } else { 1.22 };
+                let lines = layout_runs(
+                    runs,
+                    (avail_w - indent).max(if in_box { 16.0 } else { 20.0 }),
+                    def_sz,
+                    def_b,
+                    line_height.unwrap_or(default_lh),
+                )?;
                 let h = if lines.is_empty() {
-                    def_sz * 0.85
+                    def_sz * line_height.unwrap_or(if in_box { 0.65 } else { 0.8 })
                 } else {
                     lines.iter().map(|l| l.height_pt).sum()
                 };
-                total += margin_top_pt.unwrap_or(def_mt) + h + margin_bottom_pt.unwrap_or(def_mb);
+                let mt = margin_top_pt.unwrap_or(if in_box { def_mt * 0.6 } else { def_mt });
+                let mb = margin_bottom_pt.unwrap_or(if in_box { def_mb * 0.6 } else { def_mb });
+                total += mt + h + mb;
             }
             DocxBlock::Callout { inner_html, .. } => {
                 let inner_blocks = parse_html_to_docx_blocks(inner_html);
-                let inner_h = measure_blocks_height(&inner_blocks, (avail_w - 20.0).max(20.0))?;
-                total += inner_h + 10.0 + 6.0;
+                let pad_x = if in_box { 14.0 } else { 20.0 };
+                let inner_h = measure_blocks_height_styled(&inner_blocks, (avail_w - pad_x).max(16.0), true)?;
+                total += inner_h + if in_box { 14.0 } else { 12.0 + 6.0 };
             }
             DocxBlock::Table(tbl) => {
                 let col_widths = compute_table_col_widths(tbl, avail_w);
                 let grid = build_table_grid(tbl, col_widths.len());
                 let row_heights = compute_table_row_heights(&grid, &col_widths)?;
-                total += row_heights.iter().sum::<f32>() + 10.0;
+                total += row_heights.iter().sum::<f32>() + if in_box { 4.0 } else { 10.0 };
             }
         }
     }
     Ok(total)
+}
+
+#[allow(dead_code)]
+fn measure_blocks_height(blocks: &[DocxBlock], avail_w: f32) -> Result<f32, String> {
+    measure_blocks_height_styled(blocks, avail_w, false)
 }
 
 #[derive(Clone)]
@@ -1269,7 +1293,7 @@ fn measure_cell_height(cell: &DocxCell, cell_w: f32) -> Result<f32, String> {
     let inner_w = (cell_w - pad_x * 2.0).max(16.0);
     let content_h = if let Some(ref html) = cell.inner_html {
         let blocks = parse_html_to_docx_blocks(html);
-        measure_blocks_height(&blocks, inner_w)?
+        measure_blocks_height_styled(&blocks, inner_w, true)?
     } else {
         let lines = layout_runs(&cell.runs, inner_w, 9.5, cell.is_header, 1.18)?;
         if lines.is_empty() {
@@ -1493,7 +1517,7 @@ impl RichTextRenderer {
 
                     cursor_y += mt;
                     if lines.is_empty() {
-                        let empty_h = def_sz * 0.8;
+                        let empty_h = def_sz * line_height.unwrap_or(0.8);
                         if cursor_y + empty_h > bottom_limit && cursor_y > self.margin_t + 1.0 {
                             new_page!();
                         }
@@ -1547,7 +1571,7 @@ impl RichTextRenderer {
                     let pad_x = 10.0;
                     let pad_y = 6.0;
                     let inner_w = (content_w - pad_x * 2.0).max(30.0);
-                    let inner_h = (measure_blocks_height(&inner_blocks, inner_w)? - 2.0).max(12.0);
+                    let inner_h = measure_blocks_height_styled(&inner_blocks, inner_w, true)?.max(12.0);
                     let box_h = inner_h + pad_y * 2.0;
 
                     if cursor_y + box_h > bottom_limit && cursor_y > self.margin_t + 1.0 && box_h < (bottom_limit - self.margin_t) {
@@ -1763,14 +1787,14 @@ fn render_blocks_in_box(
                     y += line.height_pt;
                 }
                 if lines.is_empty() {
-                    y += def_sz * 0.65;
+                    y += def_sz * line_height.unwrap_or(0.65);
                 }
                 y += margin_bottom_pt.unwrap_or(def_mb * 0.6);
             }
             DocxBlock::Callout { bg_color, border_color, border_width_pt, inner_html } => {
                 let inner_blocks = parse_html_to_docx_blocks(inner_html);
                 let inner_w = (avail_w - 14.0).max(16.0);
-                let ih = measure_blocks_height(&inner_blocks, inner_w)?;
+                let ih = measure_blocks_height_styled(&inner_blocks, inner_w, true)?;
                 fill_rounded_rect(
                     surface,
                     x,
@@ -2813,9 +2837,10 @@ fn render_presentation_to_pdf(pres: &VisualPresentation, pdfa_2b: bool, title: O
                         let def_sz = para.runs[0].font_size_pt;
                         let bullet_indent = if para.bullet.is_some() { 14.0 } else { 0.0 };
                         let mut wrap_w = (inner_w - bullet_indent).max(16.0);
-                        // Avoid spurious 1-word wrap on single-line bare textboxes when substituted
-                        // font metrics (e.g. Arial vs Helvetica) are slightly wider than box width.
+                        // Avoid spurious wrap on single-line bare textboxes when substituted
+                        // font metrics (e.g. Arial vs Roboto/Helvetica) are wider than box width.
                         if is_bare_textbox && paras.len() == 1 && !para.runs.iter().any(|r| r.text.contains('\n')) {
+                            let is_single_line_box = *h_pt <= def_sz * 1.65;
                             let nat_w: f32 = para
                                 .runs
                                 .iter()
@@ -2825,8 +2850,9 @@ fn render_presentation_to_pdf(pres: &VisualPresentation, pdfa_2b: bool, title: O
                                         .unwrap_or(0.0)
                                 })
                                 .sum();
-                            if nat_w > wrap_w && nat_w <= wrap_w * 1.25 {
-                                wrap_w = nat_w.min((pres.width_pt - inner_x - bullet_indent - 6.0).max(wrap_w));
+                            let max_factor = if is_single_line_box { 1.50 } else { 1.25 };
+                            if nat_w + 8.0 > wrap_w && nat_w <= wrap_w * max_factor {
+                                wrap_w = (nat_w + 8.0).min((pres.width_pt - inner_x - bullet_indent - 6.0).max(wrap_w));
                             }
                         }
                         let lines = layout_runs(&runs, wrap_w, def_sz, false, 1.18)?;
