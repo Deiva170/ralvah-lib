@@ -2081,6 +2081,48 @@ fn run_pages_with_profile(
     Ok((data, backend, profile.profile_id().to_string()))
 }
 
+fn auto_latin_needs_fallback(
+    pages: &[PageOcrData],
+    latin_conf: f32,
+    latin_kept: usize,
+    latin_raw: usize,
+) -> bool {
+    if latin_raw == 0 {
+        return false;
+    }
+    let mut non_ws = 0usize;
+    let mut alpha = 0usize;
+    for p in pages {
+        for c in p.full_text.chars() {
+            if !c.is_whitespace() {
+                non_ws += 1;
+                if c.is_alphabetic() {
+                    alpha += 1;
+                }
+            }
+        }
+    }
+    let alpha_ratio = if non_ws > 0 {
+        alpha as f32 / non_ws as f32
+    } else {
+        0.0
+    };
+    let avg_chars_per_box = non_ws as f32 / latin_raw.max(1) as f32;
+
+    latin_conf < 0.76
+        || (latin_kept * 10) < (latin_raw * 7)
+        || (latin_raw >= 4 && (alpha_ratio < 0.55 || avg_chars_per_box < 6.0))
+}
+
+fn auto_candidate_score(pages: &[PageOcrData], mean_conf: f32) -> f32 {
+    let meaningful: usize = pages
+        .iter()
+        .flat_map(|p| p.full_text.chars())
+        .filter(|c| c.is_alphabetic() || c.is_numeric())
+        .count();
+    meaningful as f32 * mean_conf
+}
+
 fn run_pages_auto_fallback(
     pages: &[PreparedPage],
     options: &OcrOptions,
@@ -2104,30 +2146,30 @@ fn run_pages_auto_fallback(
     )?;
     let (latin_conf, latin_kept, latin_raw) = score_pages_quality(&latin_pages);
 
-    let needs_fallback =
-        latin_raw >= 1 && (latin_conf < 0.68 || (latin_kept * 10) < (latin_raw * 6));
-    if !needs_fallback {
-        return Ok((latin_pages, latin_backend, latin_profile));
+    let mut best = (latin_pages, latin_backend, latin_profile);
+    if !auto_latin_needs_fallback(&best.0, latin_conf, latin_kept, latin_raw) {
+        return Ok(best);
     }
 
-    if let Ok((multi_pages, multi_backend, multi_profile)) = run_pages_with_profile(
-        pages,
-        options.mode,
-        options.gpu_mode,
-        OcrLangProfile::Multi,
-        options.intra_threads,
-    ) {
-        let latin_chars: usize = latin_pages.iter().map(|p| p.full_text.chars().count()).sum();
-        let multi_chars: usize = multi_pages.iter().map(|p| p.full_text.chars().count()).sum();
-        let (multi_conf, _, _) = score_pages_quality(&multi_pages);
-        let latin_score = latin_chars as f32 * latin_conf;
-        let multi_score = multi_chars as f32 * multi_conf;
-        if multi_score > latin_score {
-            return Ok((multi_pages, multi_backend, multi_profile));
+    let mut best_score = auto_candidate_score(&best.0, latin_conf);
+    for profile in [OcrLangProfile::Multi, OcrLangProfile::Cyrillic] {
+        if let Ok((cand_pages, cand_backend, cand_profile)) = run_pages_with_profile(
+            pages,
+            options.mode,
+            options.gpu_mode,
+            profile,
+            options.intra_threads,
+        ) {
+            let (cand_conf, _, _) = score_pages_quality(&cand_pages);
+            let cand_score = auto_candidate_score(&cand_pages, cand_conf);
+            if cand_score > best_score {
+                best = (cand_pages, cand_backend, cand_profile);
+                best_score = cand_score;
+            }
         }
     }
 
-    Ok((latin_pages, latin_backend, latin_profile))
+    Ok(best)
 }
 
 /// Runs OCR on an image or PDF file using the Latin language pack.
@@ -3355,6 +3397,50 @@ mod tests {
         assert!(
             updated_fonts.has(added.as_bytes()),
             "Indirect /Font dict must contain newly inserted OCR font"
+        );
+    }
+
+    fn dummy_page_data(text: &str) -> PageOcrData {
+        PageOcrData {
+            width: 1000,
+            height: 1400,
+            boxes: Vec::new(),
+            full_text: text.to_string(),
+            raw_box_count: 0,
+            mean_confidence: 0.9,
+        }
+    }
+
+    #[test]
+    fn test_auto_latin_fallback_triggers_on_multilingual_scraps_only() {
+        let clean_latin = vec![dummy_page_data(
+            "Patient admitted with community acquired pneumonia and dyspnea on exertion.",
+        )];
+        assert!(
+            !auto_latin_needs_fallback(&clean_latin, 0.94, 4, 4),
+            "clean Latin prose must not trigger unnecessary fallback models"
+        );
+
+        let cjk_scraps = vec![dummy_page_data("24/// 6、 < 39.0 -")];
+        assert!(
+            auto_latin_needs_fallback(&cjk_scraps, 0.85, 5, 5),
+            "high-conf digit/punctuation scraps must trigger multilingual fallback"
+        );
+
+        let cyrillic_scraps = vec![dummy_page_data("a b c d e")];
+        assert!(
+            auto_latin_needs_fallback(&cyrillic_scraps, 0.82, 5, 5),
+            "tiny fragmented boxes must trigger multilingual fallback"
+        );
+    }
+
+    #[test]
+    fn test_auto_candidate_score_ignores_punctuation_noise() {
+        let punct_noise = vec![dummy_page_data("///、、、<<<---:::;;;")];
+        let real_cjk = vec![dummy_page_data("社区获得性肺炎患者营养护理评估")];
+        assert!(
+            auto_candidate_score(&real_cjk, 0.88) > auto_candidate_score(&punct_noise, 0.95),
+            "meaningful CJK characters must outscore punctuation noise"
         );
     }
 }

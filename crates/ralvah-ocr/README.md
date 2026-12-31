@@ -20,15 +20,15 @@ Native Rust multilingual **PP-OCRv5** OCR engine extracted from **RAlvah** (no P
 
 For autonomous image-only OCR (CPU, zero PDF deps):
 ```toml
-ralvah-ocr = { version = "0.1.1", default-features = false }
+ralvah-ocr = { version = "0.1.2", default-features = false }
 ```
 For Windows with DirectML GPU + PDF support:
 ```toml
-ralvah-ocr = { version = "0.1.1", features = ["directml"] }
+ralvah-ocr = { version = "0.1.2", features = ["directml"] }
 ```
 For Linux servers with CUDA + dynamic ONNX Runtime:
 ```toml
-ralvah-ocr = { version = "0.1.1", features = ["cuda", "load-dynamic"] }
+ralvah-ocr = { version = "0.1.2", features = ["cuda", "load-dynamic"] }
 ```
 
 ## Quick Start

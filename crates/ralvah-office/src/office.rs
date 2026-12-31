@@ -1500,6 +1500,15 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                 };
             }
         }
+        b"bidi" => {
+            let val = attr_value_by_local(e, b"val").unwrap_or_default();
+            if !val.eq_ignore_ascii_case("0")
+                && !val.eq_ignore_ascii_case("false")
+                && p.align.is_none()
+            {
+                p.align = Some("right".to_string());
+            }
+        }
         b"shd" => {
             if let Some(val) = attr_value_by_local(e, b"fill") {
                 if let Some(hex) = normalize_css_color_hex(&val) {
@@ -6816,5 +6825,35 @@ mod tests {
         assert!(html.contains(r#"data-callout="true""#), "expected 1x1 callout box, got: {html}");
         assert!(html.contains("margin-bottom:0pt"), "expected callout paragraph margin-bottom:0pt preserved, got: {html}");
         assert!(html.contains("line-height:0.25"), "expected exact spacer line-height:0.25 preserved, got: {html}");
+    }
+
+    #[test]
+    fn test_docx_bidi_defaults_right_align_without_overriding_jc() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:bidi/></w:pPr><w:r><w:t>تقييم التمريض</w:t></w:r></w:p>
+    <w:p><w:pPr><w:bidi/><w:jc w:val="center"/></w:pPr><w:r><w:t>عنوان</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("[Content_Types].xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#).unwrap();
+            zip.start_file("word/document.xml", opts).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let (html, _, _) = parse_docx_slice(&cursor.into_inner()).unwrap();
+        assert!(
+            html.contains("text-align:right"),
+            "expected <w:bidi/> to default paragraph alignment to right, got: {html}"
+        );
+        assert!(
+            html.contains("text-align:center"),
+            "expected explicit <w:jc w:val=\"center\"/> to override <w:bidi/>, got: {html}"
+        );
     }
 }

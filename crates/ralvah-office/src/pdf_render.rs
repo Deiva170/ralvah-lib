@@ -295,6 +295,34 @@ impl FontRegistry {
         None
     }
 
+    fn is_preferred_fallback_family(name: &str) -> bool {
+        [
+            "microsoft yahei",
+            "yahei",
+            "yu gothic",
+            "yugoth",
+            "malgun",
+            "meiryo",
+            "simsun",
+            "simhei",
+            "mingliu",
+            "pingfang",
+            "hiragino",
+            "source han",
+            "wenquanyi",
+            "tahoma",
+            "nirmala",
+            "arial unicode",
+            "noto",
+            "dejavu",
+            "segoe ui",
+            "arial",
+            "symbol",
+        ]
+        .iter()
+        .any(|kw| name.contains(kw))
+    }
+
     fn find_fallback_for_char(&mut self, ch: char, bold: bool, italic: bool) -> Option<Arc<CachedFont>> {
         let key = (ch, bold, italic);
         if let Some(&cached_id) = self.fallback_cache.get(&key) {
@@ -303,6 +331,51 @@ impl FontRegistry {
 
         let want_bold = if bold { 700u16 } else { 400u16 };
         let want_italic = if italic { Style::Italic } else { Style::Normal };
+        let is_emoji_ch = ('\u{1F000}'..='\u{1FAFF}').contains(&ch);
+
+        // Pass 1: probe already-loaded fonts in memory before touching disk.
+        let mut best_cached: Option<(i32, FontId)> = None;
+        for (&id, cached) in &self.cache {
+            let Some(face_info) = self.db.face(id) else {
+                continue;
+            };
+            let name = face_info
+                .families
+                .first()
+                .map(|(n, _)| n.to_lowercase())
+                .unwrap_or_default();
+            if name.contains("emoji") && !is_emoji_ch {
+                continue;
+            }
+            let has_glyph = Face::parse(&cached.bytes, cached.face_index)
+                .ok()
+                .is_some_and(|face| face.glyph_index(ch).is_some());
+            if has_glyph {
+                let mut score = 0i32;
+                if Self::is_preferred_fallback_family(&name) {
+                    score += 50;
+                }
+                if face_info.style == want_italic {
+                    score += 20;
+                }
+                let w_diff = (face_info.weight.0 as i32 - want_bold as i32).abs();
+                score -= w_diff / 100;
+                if best_cached.map(|(bs, _)| score > bs).unwrap_or(true) {
+                    best_cached = Some((score, id));
+                }
+            }
+        }
+        if let Some((score, id)) = best_cached {
+            let good_style_weight = self.db.face(id).is_some_and(|f| {
+                f.style == want_italic && (f.weight.0 as i32 - want_bold as i32).abs() <= 300
+            });
+            if score >= 55 || good_style_weight {
+                self.fallback_cache.insert(key, Some(id));
+                return self.cache.get(&id).cloned();
+            }
+        }
+
+        // Pass 2: full font database scan with early exit on preferred families.
         let mut best: Option<(i32, FontId)> = None;
 
         let ids: Vec<(FontId, u16, Style, String)> = self
@@ -319,7 +392,7 @@ impl FontRegistry {
             .collect();
 
         for (id, w, st, name) in ids {
-            if name.contains("emoji") && !('\u{1F000}'..='\u{1FAFF}').contains(&ch) {
+            if name.contains("emoji") && !is_emoji_ch {
                 continue;
             }
             // Probe glyph coverage without copying/loading the entire font into RAM.
@@ -333,7 +406,7 @@ impl FontRegistry {
                 .unwrap_or(false);
             if has_glyph {
                 let mut score = 0i32;
-                if name.contains("segoe ui") || name.contains("arial") || name.contains("noto") || name.contains("dejavu") || name.contains("symbol") {
+                if Self::is_preferred_fallback_family(&name) {
                     score += 50;
                 }
                 if st == want_italic {
@@ -647,6 +720,42 @@ fn draw_line(surface: &mut Surface<'_>, x1: f32, y1: f32, x2: f32, y2: f32, rgb_
     }
 }
 
+fn draw_text_line_dir(
+    surface: &mut Surface<'_>,
+    x: f32,
+    baseline_y: f32,
+    font: &Arc<CachedFont>,
+    font_size_pt: f32,
+    text: &str,
+    rgb_col: (u8, u8, u8),
+    bold: bool,
+    italic: bool,
+    dir: TextDirection,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    surface.set_fill(Some(make_fill(rgb_col, 1.0)));
+    surface.set_stroke(None);
+    let mut segments = split_by_glyph_support(text, font, bold, italic);
+    if dir == TextDirection::RightToLeft {
+        segments.reverse();
+    }
+    let mut cur_x = x;
+    for (seg_font, seg_text) in segments {
+        surface.draw_text(
+            Point::from_xy(cur_x, baseline_y),
+            seg_font.krilla_font.clone(),
+            font_size_pt,
+            &seg_text,
+            false,
+            dir,
+        );
+        cur_x += measure_text_single_font(&seg_font, &seg_text, font_size_pt);
+    }
+    cur_x - x
+}
+
 fn draw_text_line(
     surface: &mut Surface<'_>,
     x: f32,
@@ -658,24 +767,18 @@ fn draw_text_line(
     bold: bool,
     italic: bool,
 ) -> f32 {
-    if text.is_empty() {
-        return 0.0;
-    }
-    surface.set_fill(Some(make_fill(rgb_col, 1.0)));
-    surface.set_stroke(None);
-    let mut cur_x = x;
-    for (seg_font, seg_text) in split_by_glyph_support(text, font, bold, italic) {
-        surface.draw_text(
-            Point::from_xy(cur_x, baseline_y),
-            seg_font.krilla_font.clone(),
-            font_size_pt,
-            &seg_text,
-            false,
-            TextDirection::Auto,
-        );
-        cur_x += measure_text_single_font(&seg_font, &seg_text, font_size_pt);
-    }
-    cur_x - x
+    draw_text_line_dir(
+        surface,
+        x,
+        baseline_y,
+        font,
+        font_size_pt,
+        text,
+        rgb_col,
+        bold,
+        italic,
+        TextDirection::Auto,
+    )
 }
 
 fn decode_data_url(url: &str) -> Option<Vec<u8>> {
@@ -812,6 +915,34 @@ fn heading_defaults(style: Option<&str>) -> (f32, bool, f32, f32) {
     }
 }
 
+fn is_rtl_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0590}'..='\u{05FF}'
+            | '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+    )
+}
+
+fn is_arabic_indic_digit(c: char) -> bool {
+    matches!(c, '\u{0660}'..='\u{0669}' | '\u{06F0}'..='\u{06F9}')
+}
+
+fn is_ltr_strong_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || is_arabic_indic_digit(c)
+        || ('\u{00C0}'..='\u{024F}').contains(&c)
+        || ('\u{0370}'..='\u{03FF}').contains(&c)
+        || ('\u{0400}'..='\u{04FF}').contains(&c)
+}
+
+fn is_glued_unit_token(tok: &str) -> bool {
+    tok.starts_with("°C") || tok.starts_with("°F") || tok.starts_with('%')
+}
+
 fn tokenize_run_text(text: &str) -> Vec<(String, bool)> {
     // Returns (token, is_whitespace)
     let mut out = Vec::new();
@@ -847,7 +978,150 @@ fn tokenize_run_text(text: &str) -> Vec<(String, bool)> {
     if !buf.is_empty() {
         out.push((buf, cur_ws.unwrap_or(false)));
     }
-    out
+
+    // Keep short measurement units attached to the preceding number (e.g. "39.0 °C.").
+    let mut glued: Vec<(String, bool)> = Vec::with_capacity(out.len());
+    let mut i = 0;
+    while i < out.len() {
+        if i + 2 < out.len()
+            && !out[i].1
+            && out[i + 1].1
+            && !out[i + 2].1
+            && out[i]
+                .0
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_digit() || is_arabic_indic_digit(c))
+            && is_glued_unit_token(&out[i + 2].0)
+        {
+            let mut combined = out[i].0.clone();
+            combined.push_str(&out[i + 1].0);
+            combined.push_str(&out[i + 2].0);
+            glued.push((combined, false));
+            i += 3;
+            continue;
+        }
+        glued.push(out[i].clone());
+        i += 1;
+    }
+    glued
+}
+
+fn first_strong_is_rtl_in_items(items: &[LineItem]) -> Option<bool> {
+    for item in items {
+        if let LineItem::Text { text, .. } = item {
+            for ch in text.chars() {
+                if ch.is_alphabetic() && is_rtl_char(ch) {
+                    return Some(true);
+                }
+                if ch.is_alphabetic() && is_ltr_strong_char(ch) {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn paragraph_is_rtl(lines: &[LayoutLine]) -> bool {
+    for line in lines {
+        if let Some(is_rtl) = first_strong_is_rtl_in_items(&line.items) {
+            return is_rtl;
+        }
+    }
+    false
+}
+
+fn order_line_items_bidi(
+    items: &[LineItem],
+    force_rtl: Option<bool>,
+) -> (bool, Vec<(usize, TextDirection)>) {
+    let is_rtl = force_rtl.unwrap_or_else(|| first_strong_is_rtl_in_items(items) == Some(true));
+
+    if !is_rtl {
+        let visual = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let dir = match item {
+                    LineItem::Text { text, .. }
+                        if text.chars().any(is_arabic_indic_digit)
+                            && !text.chars().any(|c| c.is_alphabetic() && is_rtl_char(c)) =>
+                    {
+                        TextDirection::LeftToRight
+                    }
+                    _ => TextDirection::Auto,
+                };
+                (i, dir)
+            })
+            .collect();
+        return (false, visual);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BidiClass {
+        Rtl,
+        Ltr,
+        Weak,
+    }
+    let classes: Vec<BidiClass> = items
+        .iter()
+        .map(|item| match item {
+            LineItem::InlineImage { .. } => BidiClass::Weak,
+            LineItem::Text { text, is_space, .. } => {
+                if *is_space {
+                    BidiClass::Weak
+                } else {
+                    let has_rtl = text.chars().any(|c| c.is_alphabetic() && is_rtl_char(c));
+                    let has_ltr = text.chars().any(is_ltr_strong_char);
+                    if has_rtl && !has_ltr {
+                        BidiClass::Rtl
+                    } else if has_ltr && !has_rtl {
+                        BidiClass::Ltr
+                    } else if has_rtl {
+                        BidiClass::Rtl
+                    } else {
+                        BidiClass::Weak
+                    }
+                }
+            }
+        })
+        .collect();
+
+    let mut runs: Vec<(Vec<usize>, TextDirection)> = Vec::new();
+    let mut i = 0;
+    while i < classes.len() {
+        if classes[i] == BidiClass::Ltr {
+            let start = i;
+            let mut last_ltr = i;
+            i += 1;
+            while i < classes.len() {
+                if classes[i] == BidiClass::Ltr {
+                    last_ltr = i;
+                    i += 1;
+                } else if classes[i] == BidiClass::Weak {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let end = last_ltr + 1;
+            runs.push(((start..end).collect(), TextDirection::LeftToRight));
+            i = end;
+        } else {
+            runs.push((vec![i], TextDirection::RightToLeft));
+            i += 1;
+        }
+    }
+
+    runs.reverse();
+    let mut visual = Vec::with_capacity(items.len());
+    for (indices, dir) in runs {
+        for idx in indices {
+            visual.push((idx, dir));
+        }
+    }
+    (true, visual)
 }
 
 fn layout_runs(
@@ -1062,8 +1336,14 @@ fn draw_layout_line(
     avail_w: f32,
     top_y: f32,
     align: Option<&str>,
+    para_rtl: bool,
 ) {
-    let al = align.unwrap_or("left").to_lowercase();
+    let (is_rtl_line, visual_order) = order_line_items_bidi(&line.items, Some(para_rtl));
+    let al = match align {
+        Some(a) => a.to_lowercase(),
+        None if is_rtl_line => "right".to_string(),
+        None => "left".to_string(),
+    };
     let extra = (avail_w - line.width_pt).max(0.0);
     let mut x = match al.as_str() {
         "center" => x_start + extra * 0.5,
@@ -1087,7 +1367,8 @@ fn draw_layout_line(
 
     let baseline_y = top_y + line.ascent_pt;
 
-    for item in &line.items {
+    for (idx, dir) in visual_order {
+        let item = &line.items[idx];
         match item {
             LineItem::InlineImage { image, w_pt, h_pt } => {
                 draw_image_at(surface, image.clone(), x, baseline_y - *h_pt, *w_pt, *h_pt);
@@ -1122,7 +1403,18 @@ fn draw_layout_line(
                     );
                 }
                 if !is_space || *underline || *strike {
-                    draw_text_line(surface, x, item_base, font, *font_size_pt, text, *color, *bold, *italic);
+                    draw_text_line_dir(
+                        surface,
+                        x,
+                        item_base,
+                        font,
+                        *font_size_pt,
+                        text,
+                        *color,
+                        *bold,
+                        *italic,
+                        dir,
+                    );
                 }
                 if *underline {
                     draw_line(
@@ -1525,6 +1817,7 @@ impl RichTextRenderer {
                         continue;
                     }
 
+                    let para_rtl = paragraph_is_rtl(&lines);
                     let bg_rgb = bg_color.as_deref().and_then(parse_hex_rgb);
                     for (li, line) in lines.iter().enumerate() {
                         if cursor_y + line.height_pt > bottom_limit && cursor_y > self.margin_t + 1.0 {
@@ -1555,7 +1848,7 @@ impl RichTextRenderer {
                                 }
                             }
                         }
-                        draw_layout_line(&mut surface, line, p_x, p_w, cursor_y, align.as_deref());
+                        draw_layout_line(&mut surface, line, p_x, p_w, cursor_y, align.as_deref(), para_rtl);
                         cursor_y += line.height_pt;
                     }
                     cursor_y += mb;
@@ -1706,9 +1999,10 @@ fn draw_table_row(
                 render_blocks_in_box(surface, &inner_blocks, x + pad_x, row_y + pad_y, inner_w)?;
             } else {
                 let lines = layout_runs(&pc.cell.runs, inner_w, 9.5, pc.cell.is_header, 1.18)?;
+                let para_rtl = paragraph_is_rtl(&lines);
                 let mut cy = row_y + pad_y;
                 for line in &lines {
-                    draw_layout_line(surface, line, x + pad_x, inner_w, cy, pc.cell.align.as_deref());
+                    draw_layout_line(surface, line, x + pad_x, inner_w, cy, pc.cell.align.as_deref(), para_rtl);
                     cy += line.height_pt;
                 }
             }
@@ -1770,6 +2064,7 @@ fn render_blocks_in_box(
                 let li_ind = if ordered.is_some() { 14.0 } else { 0.0 };
                 let lines = layout_runs(runs, (avail_w - ml - li_ind).max(16.0), def_sz, def_b, line_height.unwrap_or(1.18))?;
                 y += margin_top_pt.unwrap_or(def_mt * 0.6);
+                let para_rtl = paragraph_is_rtl(&lines);
                 let bg_rgb = bg_color.as_deref().and_then(parse_hex_rgb);
                 for (li, line) in lines.iter().enumerate() {
                     if let Some(bg) = bg_rgb {
@@ -1783,7 +2078,7 @@ fn render_blocks_in_box(
                             }
                         }
                     }
-                    draw_layout_line(surface, line, x + ml + li_ind, (avail_w - ml - li_ind).max(16.0), y, align.as_deref());
+                    draw_layout_line(surface, line, x + ml + li_ind, (avail_w - ml - li_ind).max(16.0), y, align.as_deref(), para_rtl);
                     y += line.height_pt;
                 }
                 if lines.is_empty() {
@@ -1961,9 +2256,10 @@ fn render_spreadsheet_to_pdf(sheets: &[SheetData], pdfa_2b: bool, title: Option<
                 let text = row.get(ci).map(|s| s.trim()).unwrap_or("");
                 let is_num = !is_header && !text.is_empty() && text.replace([',', '$', '%', ' '], "").parse::<f64>().is_ok();
                 let align = if is_num { Some("right") } else { Some("left") };
+                let para_rtl = paragraph_is_rtl(&cell_lines[ci]);
                 let mut cy = y + 3.0;
                 for line in &cell_lines[ci] {
-                    draw_layout_line(surface, line, x + 4.0, (cw - 8.0).max(12.0), cy, align);
+                    draw_layout_line(surface, line, x + 4.0, (cw - 8.0).max(12.0), cy, align, para_rtl);
                     cy += line.height_pt;
                 }
                 x += cw;
@@ -2856,6 +3152,7 @@ fn render_presentation_to_pdf(pres: &VisualPresentation, pdfa_2b: bool, title: O
                             }
                         }
                         let lines = layout_runs(&runs, wrap_w, def_sz, false, 1.18)?;
+                        let para_rtl = paragraph_is_rtl(&lines);
                         for (li, line) in lines.iter().enumerate() {
                             if li == 0 {
                                 if let Some(ref b) = para.bullet {
@@ -2864,7 +3161,7 @@ fn render_presentation_to_pdf(pres: &VisualPresentation, pdfa_2b: bool, title: O
                                     }
                                 }
                             }
-                            draw_layout_line(&mut surface, line, inner_x + bullet_indent, wrap_w, cy, Some(&para.align));
+                            draw_layout_line(&mut surface, line, inner_x + bullet_indent, wrap_w, cy, Some(&para.align), para_rtl);
                             cy += line.height_pt;
                         }
                         cy += 4.0;
@@ -3137,5 +3434,142 @@ mod tests {
 
         let dirs = split_font_dirs(raw);
         assert_eq!(dirs.len(), 3, "Expected 3 font dirs, got {dirs:?}");
+    }
+
+    #[test]
+    fn test_tokenize_glues_temperature_unit() {
+        let toks = tokenize_run_text("الحرارة 39.0 °C. اليوم");
+        let texts: Vec<&str> = toks.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(
+            texts.contains(&"39.0 °C."),
+            "expected temperature and unit glued together, got: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn test_order_line_items_bidi_preserves_embedded_ltr() {
+        let font = resolve_font(None, false, false).expect("system font");
+        let mk_item = |s: &str, is_space: bool| LineItem::Text {
+            text: s.to_string(),
+            font: Arc::clone(&font),
+            font_size_pt: 10.0,
+            width_pt: 10.0,
+            baseline_offset_pt: 0.0,
+            color: (0, 0, 0),
+            bg_color: None,
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            is_space,
+        };
+        // Logical: ["ضغط", " ", "118/74", " ", "mmHg", " ", "و", " ", "SpO2", " ", "90%"]
+        let items = vec![
+            mk_item("ضغط", false),
+            mk_item(" ", true),
+            mk_item("118/74", false),
+            mk_item(" ", true),
+            mk_item("mmHg", false),
+            mk_item(" ", true),
+            mk_item("و", false),
+            mk_item(" ", true),
+            mk_item("SpO2", false),
+            mk_item(" ", true),
+            mk_item("90%", false),
+        ];
+        let (is_rtl, visual) = order_line_items_bidi(&items, None);
+        assert!(is_rtl, "expected RTL base direction");
+        let rendered: String = visual
+            .iter()
+            .map(|(idx, _)| match &items[*idx] {
+                LineItem::Text { text, .. } => text.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(rendered, "SpO2 90% و 118/74 mmHg ضغط");
+        let spo2_dir = visual.iter().find(|(idx, _)| *idx == 8).unwrap().1;
+        let ar_dir = visual.iter().find(|(idx, _)| *idx == 0).unwrap().1;
+        assert_eq!(spo2_dir, TextDirection::LeftToRight);
+        assert_eq!(ar_dir, TextDirection::RightToLeft);
+
+        // Trailing Arabic comma (،) must not flip embedded LTR measurement tokens to RTL.
+        let with_ar_comma = vec![
+            mk_item("ضغط", false),
+            mk_item(" ", true),
+            mk_item("118/74", false),
+            mk_item(" ", true),
+            mk_item("mmHg،", false),
+            mk_item(" ", true),
+            mk_item("39.0 °C،", false),
+        ];
+        let (_, vis_comma) = order_line_items_bidi(&with_ar_comma, None);
+        let mmhg_dir = vis_comma.iter().find(|(idx, _)| *idx == 4).unwrap().1;
+        let temp_dir = vis_comma.iter().find(|(idx, _)| *idx == 6).unwrap().1;
+        assert_eq!(mmhg_dir, TextDirection::LeftToRight);
+        assert_eq!(temp_dir, TextDirection::LeftToRight);
+
+        // Arabic-Indic digits (٣٨٫٦, ١٢٢/٧٨) must also stay LTR inside an RTL line.
+        let with_ar_digits = vec![
+            mk_item("الأرقام:", false),
+            mk_item(" ", true),
+            mk_item("٣٨٫٦", false),
+            mk_item(" ", true),
+            mk_item("درجة،", false),
+            mk_item(" ", true),
+            mk_item("١٢٢/٧٨", false),
+        ];
+        let (is_rtl_digits, vis_digits) = order_line_items_bidi(&with_ar_digits, None);
+        assert!(is_rtl_digits);
+        assert_eq!(
+            vis_digits.iter().find(|(idx, _)| *idx == 2).unwrap().1,
+            TextDirection::LeftToRight
+        );
+        assert_eq!(
+            vis_digits.iter().find(|(idx, _)| *idx == 6).unwrap().1,
+            TextDirection::LeftToRight
+        );
+
+        // Wrapped Arabic paragraph whose line 2 starts with LTR "38.6 °C،"
+        let line1 = LayoutLine {
+            items: vec![mk_item("المريضة", false), mk_item(" ", true), mk_item("درجة", false)],
+            width_pt: 50.0,
+            ascent_pt: 8.0,
+            height_pt: 12.0,
+            is_last_in_para: false,
+        };
+        let line2_items = vec![
+            mk_item("38.6 °C،", false),
+            mk_item(" ", true),
+            mk_item("الأرقام", false),
+            mk_item(" ", true),
+            mk_item("الهندية:", false),
+            mk_item(" ", true),
+            mk_item("٣٨٫٦", false),
+            mk_item(" ", true),
+            mk_item("درجة،", false),
+            mk_item(" ", true),
+            mk_item("١٢٢/٧٨.", false),
+        ];
+        let line2 = LayoutLine {
+            items: line2_items.clone(),
+            width_pt: 120.0,
+            ascent_pt: 8.0,
+            height_pt: 12.0,
+            is_last_in_para: true,
+        };
+        let para_lines = vec![line1, line2];
+        let para_rtl = paragraph_is_rtl(&para_lines);
+        assert!(para_rtl, "wrapped paragraph starting with Arabic must be RTL");
+        let (is_rtl_l2, vis_l2) = order_line_items_bidi(&line2_items, Some(para_rtl));
+        assert!(is_rtl_l2);
+        // Line 2 visually places "38.6 °C،" on the RIGHT (last item) and "١٢٢/٧٨." on the LEFT (first item)
+        assert_eq!(vis_l2.last().unwrap().0, 0);
+        assert_eq!(vis_l2.last().unwrap().1, TextDirection::LeftToRight);
+        assert_eq!(vis_l2.first().unwrap().0, 10);
+        assert_eq!(vis_l2.first().unwrap().1, TextDirection::LeftToRight);
+        assert_eq!(
+            vis_l2.iter().find(|(idx, _)| *idx == 6).unwrap().1,
+            TextDirection::LeftToRight
+        );
     }
 }

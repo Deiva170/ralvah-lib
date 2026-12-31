@@ -449,6 +449,20 @@ pub fn clean_pdf_font_family(raw_name: &str) -> String {
         "Times New Roman".to_string()
     } else if key.starts_with("liberationmono") || key.starts_with("dejavusansmono") {
         "Courier New".to_string()
+    } else if key.starts_with("microsoftyahei") || key.starts_with("msyh") {
+        "Microsoft YaHei".to_string()
+    } else if key.starts_with("yugothic") || key.starts_with("yugoth") {
+        "Yu Gothic".to_string()
+    } else if key.starts_with("malgungothic") || key.starts_with("malgun") {
+        "Malgun Gothic".to_string()
+    } else if key.starts_with("meiryo") {
+        "Meiryo".to_string()
+    } else if key.starts_with("simsun") || key.starts_with("nsimsun") {
+        "SimSun".to_string()
+    } else if key.starts_with("simhei") {
+        "SimHei".to_string()
+    } else if key.starts_with("notosanscjk") {
+        "Noto Sans CJK".to_string()
     } else {
         name.replace(['"', '\''], "").trim().to_string()
     }
@@ -570,6 +584,44 @@ impl SubPath {
             corners += 1;
         }
         corners >= 4
+    }
+
+    fn is_rounded_rect(&self) -> bool {
+        if !self.closed || !self.has_curve || self.has_diagonal {
+            return false;
+        }
+        let Some(bb) = self.bbox() else {
+            return false;
+        };
+        if bb.width() < 24.0 || bb.height() < 16.0 {
+            return false;
+        }
+        let corner_r = (bb.width().min(bb.height()) * 0.35).min(24.0);
+        let (mut has_l, mut has_r, mut has_b, mut has_t) = (false, false, false, false);
+        for &(x, y) in &self.pts {
+            let dl = (x - bb.left).abs();
+            let dr = (x - bb.right).abs();
+            let db = (y - bb.bottom).abs();
+            let dt = (y - bb.top).abs();
+            if dl <= 1.8 {
+                has_l = true;
+            }
+            if dr <= 1.8 {
+                has_r = true;
+            }
+            if db <= 1.8 {
+                has_b = true;
+            }
+            if dt <= 1.8 {
+                has_t = true;
+            }
+            let near_edge = dl <= 1.8 || dr <= 1.8 || db <= 1.8 || dt <= 1.8;
+            let in_corner = (dl <= corner_r || dr <= corner_r) && (db <= corner_r || dt <= corner_r);
+            if !near_edge && !in_corner {
+                return false;
+            }
+        }
+        has_l && has_r && has_b && has_t
     }
 }
 
@@ -741,7 +793,8 @@ fn decompose_path_object(
         }
 
         // Complex vector (curves or diagonal segments) -> track for rasterization
-        if (sp.has_curve || sp.has_diagonal) && (bb.width() >= 6.0 || bb.height() >= 6.0) {
+        let is_rounded = sp.is_rounded_rect();
+        if (sp.has_curve || sp.has_diagonal) && !is_rounded && (bb.width() >= 6.0 || bb.height() >= 6.0) {
             geom.complex_vectors.push(bb);
             continue;
         }
@@ -786,7 +839,7 @@ fn decompose_path_object(
 
         // Process strokes
         if let Some(ref sc) = stroke_rgb {
-            let is_rect = sp.is_axis_aligned_rect();
+            let is_rect = sp.is_axis_aligned_rect() || is_rounded;
             if is_rect && bb.width() >= 4.0 && bb.height() >= 4.0 {
                 geom.strokes.push(PdfRectStroke {
                     bbox: bb,
@@ -1029,7 +1082,20 @@ fn extract_text_spans(
                             cur_text.clear();
                         } else if !cur_text.is_empty()
                             && !cur_text.ends_with(' ')
-                            && (prev_was_ws || (b.left - prev_r) > font_size * 0.28)
+                            && (prev_was_ws || {
+                                let gap_mult = match cur_text.chars().last() {
+                                    Some(p)
+                                        if is_cjk_ideograph_or_kana(p)
+                                            && is_cjk_ideograph_or_kana(c_raw) =>
+                                    {
+                                        0.60
+                                    }
+                                    Some(p) if is_hangul(p) && is_hangul(c_raw) => 0.50,
+                                    Some(p) if is_rtl_script(p) && is_rtl_script(c_raw) => 0.45,
+                                    _ => 0.28,
+                                };
+                                (b.left - prev_r) > font_size * gap_mult
+                            })
                         {
                             cur_text.push(' ');
                         }
@@ -1760,12 +1826,186 @@ fn render_span_html(span: &PdfTextSpan, include_bg_mark: bool) -> String {
     out
 }
 
+fn is_cjk_ideograph_or_kana(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3000}'..='\u{303F}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
+    )
+}
+
+fn is_hangul(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{AC00}'..='\u{D7AF}'
+    )
+}
+
+fn is_rtl_script(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0590}'..='\u{05FF}'
+            | '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+    )
+}
+
+fn should_insert_inter_span_space(prev_text: &str, next_text: &str, gap: f32, ref_sz: f32) -> bool {
+    if prev_text.ends_with(' ') || next_text.starts_with(' ') {
+        return false;
+    }
+    let last_ch = prev_text.chars().rev().find(|c| !c.is_whitespace());
+    let first_ch = next_text.chars().find(|c| !c.is_whitespace());
+    let threshold_mult = match (last_ch, first_ch) {
+        (Some(p), Some(n)) if is_cjk_ideograph_or_kana(p) && is_cjk_ideograph_or_kana(n) => 0.55,
+        (Some(p), Some(n)) if is_hangul(p) && is_hangul(n) => 0.32,
+        (Some(p), Some(n)) if is_rtl_script(p) && is_rtl_script(n) => 0.32,
+        _ => 0.18,
+    };
+    gap > ref_sz * threshold_mult
+}
+
+fn span_horizontal_gap(prev: &PdfTextSpan, next: &PdfTextSpan) -> f32 {
+    if prev.bbox.left > next.bbox.left {
+        prev.bbox.left - next.bbox.right
+    } else {
+        next.bbox.left - prev.bbox.right
+    }
+}
+
+fn is_arabic_indic_digit(c: char) -> bool {
+    matches!(c, '\u{0660}'..='\u{0669}' | '\u{06F0}'..='\u{06F9}')
+}
+
+fn reorder_visual_line_spans_if_rtl(line_spans: &[PdfTextSpan]) -> Vec<PdfTextSpan> {
+    if line_spans.len() <= 1 {
+        return line_spans.to_vec();
+    }
+    let mut rtl_chars = 0usize;
+    let mut ltr_chars = 0usize;
+    for s in line_spans {
+        for c in s.text.chars() {
+            if c.is_alphabetic() && is_rtl_script(c) {
+                rtl_chars += 1;
+            } else if c.is_alphanumeric() {
+                ltr_chars += 1;
+            }
+        }
+    }
+    if rtl_chars <= ltr_chars {
+        return line_spans.to_vec();
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DirClass {
+        Rtl,
+        Ltr,
+        Neutral,
+    }
+    let classes: Vec<DirClass> = line_spans
+        .iter()
+        .map(|s| {
+            let has_rtl = s.text.chars().any(|c| c.is_alphabetic() && is_rtl_script(c));
+            let has_ltr = s
+                .text
+                .chars()
+                .any(|c| (!is_rtl_script(c) || is_arabic_indic_digit(c)) && c.is_alphanumeric());
+            if has_rtl && !has_ltr {
+                DirClass::Rtl
+            } else if has_ltr && !has_rtl {
+                DirClass::Ltr
+            } else if has_rtl {
+                DirClass::Rtl
+            } else {
+                DirClass::Neutral
+            }
+        })
+        .collect();
+
+    // Sort spans left-to-right visually before grouping LTR runs and reversing runs for logical RTL order.
+    let mut vis: Vec<(usize, DirClass)> = classes.into_iter().enumerate().collect();
+    vis.sort_by(|a, b| {
+        line_spans[a.0]
+            .bbox
+            .left
+            .partial_cmp(&line_spans[b.0].bbox.left)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut i = 0;
+    while i < vis.len() {
+        if vis[i].1 == DirClass::Ltr {
+            let start = i;
+            let mut last_ltr = i;
+            i += 1;
+            while i < vis.len() {
+                if vis[i].1 == DirClass::Ltr {
+                    last_ltr = i;
+                    i += 1;
+                } else if vis[i].1 == DirClass::Neutral {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let end = last_ltr + 1;
+            runs.push(vis[start..end].iter().map(|&(idx, _)| idx).collect());
+            i = end;
+        } else {
+            runs.push(vec![vis[i].0]);
+            i += 1;
+        }
+    }
+
+    runs.reverse();
+    let mut out = Vec::with_capacity(line_spans.len());
+    for run in runs {
+        for idx in run {
+            out.push(line_spans[idx].clone());
+        }
+    }
+    out
+}
+
+fn reorder_spans_by_visual_line_if_rtl(spans: &[PdfTextSpan]) -> Vec<PdfTextSpan> {
+    if spans.len() <= 1 {
+        return spans.to_vec();
+    }
+    let mut out = Vec::with_capacity(spans.len());
+    let mut start = 0;
+    while start < spans.len() {
+        let mut end = start + 1;
+        while end < spans.len() {
+            let prev = &spans[end - 1];
+            let cur = &spans[end];
+            let same_line = (prev.bbox.cy() - cur.bbox.cy()).abs()
+                <= prev.font_size.max(cur.font_size) * 0.65;
+            if !same_line {
+                break;
+            }
+            end += 1;
+        }
+        out.extend(reorder_visual_line_spans_if_rtl(&spans[start..end]));
+        start = end;
+    }
+    out
+}
+
 fn render_span_sequence_html(spans: &[PdfTextSpan], container_bg: Option<&str>) -> String {
     if spans.is_empty() {
         return String::new();
     }
-    let mut coalesced: Vec<PdfTextSpan> = Vec::with_capacity(spans.len());
-    for span in spans {
+    let ordered = reorder_spans_by_visual_line_if_rtl(spans);
+    let mut coalesced: Vec<PdfTextSpan> = Vec::with_capacity(ordered.len());
+    for span in &ordered {
         if let Some(prev) = coalesced.last_mut() {
             let same_line = (prev.bbox.cy() - span.bbox.cy()).abs()
                 <= prev.font_size.max(span.font_size) * 0.65;
@@ -1780,9 +2020,9 @@ fn render_span_sequence_html(spans: &[PdfTextSpan], container_bg: Option<&str>) 
                 && prev.sub == span.sub
                 && prev.bg_color_hex == span.bg_color_hex;
             if same_line && same_style {
-                let gap = span.bbox.left - prev.bbox.right;
+                let gap = span_horizontal_gap(prev, span);
                 let ref_sz = prev.font_size.min(span.font_size).max(6.0);
-                if gap > ref_sz * 0.18 && !prev.text.ends_with(' ') && !span.text.starts_with(' ') {
+                if should_insert_inter_span_space(&prev.text, &span.text, gap, ref_sz) {
                     prev.text.push(' ');
                 }
                 prev.text.push_str(&span.text);
@@ -1801,11 +2041,9 @@ fn render_span_sequence_html(spans: &[PdfTextSpan], container_bg: Option<&str>) 
             let same_line = (prev.bbox.cy() - span.bbox.cy()).abs()
                 <= prev.font_size.max(span.font_size) * 0.65;
             if same_line {
-                let gap = span.bbox.left - prev.bbox.right;
+                let gap = span_horizontal_gap(prev, span);
                 let ref_sz = prev.font_size.min(span.font_size).max(6.0);
-                let prev_ends_ws = prev.text.ends_with(' ');
-                let cur_starts_ws = span.text.starts_with(' ');
-                if gap > ref_sz * 0.18 && !prev_ends_ws && !cur_starts_ws {
+                if should_insert_inter_span_space(&prev.text, &span.text, gap, ref_sz) {
                     out.push(' ');
                 }
             } else if !prev.ends_with_soft_hyphen {
@@ -1899,16 +2137,17 @@ fn group_spans_into_lines(mut spans: Vec<PdfTextSpan>) -> Vec<VisualLine> {
 }
 
 fn plain_text_of_spans(spans: &[PdfTextSpan]) -> String {
+    let ordered = reorder_spans_by_visual_line_if_rtl(spans);
     let mut out = String::new();
-    for (i, s) in spans.iter().enumerate() {
+    for (i, s) in ordered.iter().enumerate() {
         if i > 0 {
-            let prev = &spans[i - 1];
+            let prev = &ordered[i - 1];
             let same_line = (prev.bbox.cy() - s.bbox.cy()).abs()
                 <= prev.font_size.max(s.font_size) * 0.65;
             if same_line {
-                let gap = s.bbox.left - prev.bbox.right;
+                let gap = span_horizontal_gap(prev, s);
                 let ref_sz = prev.font_size.min(s.font_size).max(6.0);
-                if gap > ref_sz * 0.18 && !out.ends_with(' ') && !s.text.starts_with(' ') {
+                if should_insert_inter_span_space(&out, &s.text, gap, ref_sz) {
                     out.push(' ');
                 }
             } else if !prev.ends_with_soft_hyphen && !out.ends_with(' ') {
@@ -4437,28 +4676,102 @@ fn build_pptx_slide_from_geometry(page_index: usize, geom: &PageGeometry) -> Ppt
         });
     }
 
-    // 3. Positioned text boxes grouped per line
+    // 3. Positioned text boxes grouped per line, split across card boundaries and wide horizontal gaps
+    let mut card_rects: Vec<PdfBox> = Vec::new();
+    for f in &geom.fills {
+        if f.bbox.width() >= 30.0 && f.bbox.height() >= 14.0 && f.bbox.width() < pw * 0.94 {
+            card_rects.push(f.bbox);
+        }
+    }
+    for wf in &geom.white_fills {
+        let on_colored_backdrop = geom.page_bg_hex.is_some()
+            || geom.fills.iter().any(|f| {
+                f.bbox.contains_point(wf.bbox.cx(), wf.bbox.cy(), 2.0)
+                    && f.bbox.area() > wf.bbox.area() * 1.15
+            });
+        if on_colored_backdrop
+            && wf.bbox.width() >= 30.0
+            && wf.bbox.height() >= 14.0
+            && wf.bbox.width() < pw * 0.94
+        {
+            card_rects.push(wf.bbox);
+        }
+    }
+    for st in &geom.strokes {
+        if st.bbox.width() >= 30.0 && st.bbox.height() >= 14.0 && st.bbox.width() < pw * 0.94 {
+            card_rects.push(st.bbox);
+        }
+    }
+    let enclosing_card = |span: &PdfTextSpan| -> Option<usize> {
+        card_rects
+            .iter()
+            .enumerate()
+            .filter(|(_, bb)| bb.contains_point(span.bbox.cx(), span.bbox.cy(), 2.0))
+            .min_by(|(_, a), (_, b)| {
+                a.area()
+                    .partial_cmp(&b.area())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+    };
+
     let lines = group_spans_into_lines(geom.spans.clone());
     for line in lines {
-        let txt = plain_text_of_spans(&line.spans);
-        if txt.is_empty() {
-            continue;
+        let gap_split = (line.max_font_size * 2.0).max(24.0);
+        let mut chunks: Vec<Vec<&PdfTextSpan>> = Vec::new();
+        for span in &line.spans {
+            let split = match chunks.last().and_then(|c| c.last()) {
+                None => true,
+                Some(prev) => {
+                    span.bbox.left - prev.bbox.right > gap_split
+                        || enclosing_card(span) != enclosing_card(prev)
+                }
+            };
+            if split {
+                chunks.push(vec![span]);
+            } else if let Some(c) = chunks.last_mut() {
+                c.push(span);
+            }
         }
-        let first = &line.spans[0];
-        let align = detect_align_in_bounds(&line.spans, 0.0, geom.width_pt);
-        elements.push(PptxElement::TextBox {
-            x_pt: line.left.max(0.0),
-            y_top_pt: (ph - line.top).max(0.0),
-            w_pt: (line.right - line.left + 8.0).max(24.0),
-            h_pt: (line.top - line.bottom + 4.0).max(line.max_font_size * 1.25),
-            text: txt,
-            font_size_pt: line.max_font_size,
-            font_family: first.font_family.clone(),
-            color_hex: first.color_hex.clone(),
-            bold: line.spans.iter().all(|s| s.bold),
-            italic: line.spans.iter().all(|s| s.italic),
-            align: align.to_string(),
-        });
+        for chunk in chunks {
+            let owned: Vec<PdfTextSpan> = chunk.iter().map(|s| (*s).clone()).collect();
+            let txt = plain_text_of_spans(&owned);
+            if txt.is_empty() {
+                continue;
+            }
+            let c_left = owned.iter().map(|s| s.bbox.left).fold(f32::INFINITY, f32::min);
+            let c_right = owned.iter().map(|s| s.bbox.right).fold(f32::NEG_INFINITY, f32::max);
+            let c_top = owned.iter().map(|s| s.bbox.top).fold(f32::NEG_INFINITY, f32::max);
+            let c_bottom = owned.iter().map(|s| s.bbox.bottom).fold(f32::INFINITY, f32::min);
+            let c_max_sz = owned.iter().map(|s| s.font_size).fold(6.0f32, f32::max);
+            let card_idx = enclosing_card(&owned[0]);
+            let (bound_l, bound_r) = match card_idx {
+                Some(idx) => (card_rects[idx].left, card_rects[idx].right),
+                None => (0.0, geom.width_pt),
+            };
+            let first = &owned[0];
+            let align = detect_align_in_bounds(&owned, bound_l, bound_r);
+            let x_pt = c_left.max(0.0);
+            let raw_w = (c_right - c_left + 8.0).max(24.0);
+            let w_pt = if card_idx.is_some() {
+                raw_w.min((bound_r - x_pt).max(24.0))
+            } else {
+                raw_w
+            };
+            elements.push(PptxElement::TextBox {
+                x_pt,
+                y_top_pt: (ph - c_top).max(0.0),
+                w_pt,
+                h_pt: (c_top - c_bottom + 4.0).max(c_max_sz * 1.25),
+                text: txt,
+                font_size_pt: c_max_sz,
+                font_family: first.font_family.clone(),
+                color_hex: first.color_hex.clone(),
+                bold: owned.iter().all(|s| s.bold),
+                italic: owned.iter().all(|s| s.italic),
+                align: align.to_string(),
+            });
+        }
     }
 
     PptxPageSlide {
@@ -5530,5 +5843,142 @@ mod tests {
         let html = render_span_sequence_html(&spans, None);
         assert!(html.contains("PATRONES FUNCIONALES"), "expected space preserved, got: {html}");
         assert_eq!(plain_text_of_spans(&spans), "PATRONES FUNCIONALES");
+    }
+
+    #[test]
+    fn test_multilingual_inter_span_spacing_and_rtl_order() {
+        let mk = |txt: &str, left: f32, right: f32| PdfTextSpan {
+            text: txt.to_string(),
+            bbox: PdfBox::from_pts(left, 100.0, right, 112.0),
+            baseline_y: 100.0,
+            font_size: 12.0,
+            font_family: "Arial".to_string(),
+            color_hex: "#000000".to_string(),
+            bg_color_hex: None,
+            bg_rect_idx: None,
+            stroke_rect_idx: None,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            sup: false,
+            sub: false,
+            ends_with_soft_hyphen: false,
+            consumed: false,
+        };
+        // CJK gap = 4.0pt = 0.33 * 12pt (< 0.55) -> no spurious space
+        let cjk = vec![mk("添", 10.0, 22.0), mk("加", 26.0, 38.0)];
+        assert_eq!(plain_text_of_spans(&cjk), "添加");
+        assert!(!render_span_sequence_html(&cjk, None).contains("添 加"));
+
+        // Hangul & Arabic gap = 3.0pt = 0.25 * 12pt (< 0.32) -> no spurious space
+        let hangul = vec![mk("입", 10.0, 20.0), mk("니", 23.0, 33.0)];
+        assert_eq!(plain_text_of_spans(&hangul), "입니");
+        let ar_word = vec![mk("المري", 10.0, 35.0), mk("ضة", 38.0, 50.0)];
+        assert_eq!(plain_text_of_spans(&ar_word), "ضةالمري");
+
+        // RTL visual line with embedded LTR measurement ("118/74 mmHg")
+        let rtl_line = vec![
+            mk("ضغط", 260.0, 290.0),
+            mk("118/74", 160.0, 200.0),
+            mk("mmHg", 205.0, 245.0),
+            mk("المريض", 80.0, 140.0),
+        ];
+        assert_eq!(plain_text_of_spans(&rtl_line), "ضغط 118/74 mmHg المريض");
+    }
+
+    #[test]
+    fn test_subpath_is_rounded_rect_vs_complex_curve() {
+        let mut rounded = SubPath::new(14.0, 100.0);
+        rounded.closed = true;
+        rounded.has_curve = true;
+        rounded.pts.extend([
+            (206.0, 100.0),
+            (210.0, 98.0),
+            (210.0, 94.0),
+            (210.0, 46.0),
+            (208.0, 42.0),
+            (206.0, 40.0),
+            (14.0, 40.0),
+            (10.0, 42.0),
+            (10.0, 46.0),
+            (10.0, 94.0),
+            (12.0, 98.0),
+            (14.0, 100.0),
+        ]);
+        assert!(rounded.is_rounded_rect(), "rounded callout box must be recognized");
+
+        let mut open_wave = SubPath::new(10.0, 50.0);
+        open_wave.closed = false;
+        open_wave.has_curve = true;
+        open_wave.pts.extend([(50.0, 80.0), (100.0, 20.0), (150.0, 60.0)]);
+        assert!(!open_wave.is_rounded_rect(), "open curve must remain complex vector");
+
+        let mut triangle = SubPath::new(10.0, 10.0);
+        triangle.closed = true;
+        triangle.has_diagonal = true;
+        triangle.has_curve = true;
+        triangle.pts.extend([(110.0, 10.0), (60.0, 80.0), (10.0, 10.0)]);
+        assert!(!triangle.is_rounded_rect(), "diagonal shape must remain complex vector");
+    }
+
+    #[test]
+    fn test_pptx_splits_side_by_side_card_lines() {
+        let mk_span = |txt: &str, left: f32, right: f32, card_idx: usize| PdfTextSpan {
+            text: txt.to_string(),
+            bbox: PdfBox::from_pts(left, 300.0, right, 314.0),
+            baseline_y: 300.0,
+            font_size: 14.0,
+            font_family: "Arial".to_string(),
+            color_hex: "#111827".to_string(),
+            bg_color_hex: None,
+            bg_rect_idx: Some(card_idx),
+            stroke_rect_idx: None,
+            bold: true,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            sup: false,
+            sub: false,
+            ends_with_soft_hyphen: false,
+            consumed: false,
+        };
+        let geom = PageGeometry {
+            width_pt: 960.0,
+            height_pt: 540.0,
+            page_bg_hex: Some("#0F172A".to_string()),
+            fills: Vec::new(),
+            white_fills: vec![
+                PdfRectFill {
+                    bbox: PdfBox::from_pts(40.0, 120.0, 460.0, 380.0),
+                    color_hex: "#FFFFFF".to_string(),
+                    consumed: false,
+                },
+                PdfRectFill {
+                    bbox: PdfBox::from_pts(500.0, 120.0, 920.0, 380.0),
+                    color_hex: "#FFFFFF".to_string(),
+                    consumed: false,
+                },
+            ],
+            strokes: Vec::new(),
+            h_lines: Vec::new(),
+            v_lines: Vec::new(),
+            images: Vec::new(),
+            spans: vec![
+                mk_span("Русский", 70.0, 140.0, 0),
+                mk_span("Українська", 530.0, 620.0, 1),
+            ],
+            complex_vectors: Vec::new(),
+        };
+        let slide = build_pptx_slide_from_geometry(1, &geom);
+        let boxes: Vec<&str> = slide
+            .elements
+            .iter()
+            .filter_map(|e| match e {
+                PptxElement::TextBox { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(boxes, vec!["Русский", "Українська"]);
     }
 }
