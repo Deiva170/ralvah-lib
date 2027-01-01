@@ -22,8 +22,11 @@ jobs:
         run: cargo check --workspace --examples
       - name: Check decoupled feature matrix
         run: |
+          cargo check -p ralvah-pdf --no-default-features
+          cargo check -p ralvah-pdf --no-default-features --features render-pure
           cargo check -p ralvah-ocr --no-default-features
           cargo check -p ralvah-ocr --no-default-features --features pdf
+          cargo check -p ralvah-ocr --no-default-features --features pdf-pure
           cargo check -p ralvah-office --no-default-features
           cargo check -p ralvah-office --no-default-features --features pdf-export
           cargo check -p ralvah-office --no-default-features --features pdf-import
@@ -39,6 +42,8 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
       - name: Run asset-free pure-Rust unit & doc tests
         run: |
+          cargo test -p ralvah-pdf --no-default-features
+          cargo test -p ralvah-pdf --no-default-features --features render-pure
           cargo test -p ralvah-pdf --lib platform::tests
           cargo test -p ralvah-pdf --lib ops::tests::test_merge_split_rotate_organize_crop
           cargo test -p ralvah-pdf --lib ops::tests::test_protect_and_unlock_pdf

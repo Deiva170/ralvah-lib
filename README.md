@@ -14,10 +14,11 @@ Native Rust PDF, multilingual OCR (**PP-OCRv5** + DirectML), and 100% pure-Rust 
 
 | Crate | Default features | Optional features | Minimal standalone usage |
 |---|---|---|---|
-| `ralvah-ocr` | `pdf` *(CPU-safe on Linux/macOS)* | `directml` (Windows), `cuda`, `openvino`, `coreml` (macOS), `load-dynamic` | `default-features = false` → CPU + image-only OCR (no `ralvah-pdf`, `pdfium-render`, or `lopdf`) |
+| `ralvah-pdf` | `pdfium` | `auto-pdfium` (downloads `chromium/7881`), `render-pure` (pure-Rust `hayro`) | `default-features = false` → pure-Rust `lopdf` ops (zero C/C++ binaries) |
+| `ralvah-ocr` | `pdf` *(CPU-safe on Linux/macOS)* | `pdf-pure` (`hayro`), `directml` (Windows), `cuda`, `openvino`, `coreml` (macOS), `load-dynamic` | `default-features = false` → CPU + image-only OCR (no `ralvah-pdf`, `pdfium-render`, or `lopdf`) |
 | `ralvah-office` | `pdf-import`, `pdf-export` | — | `default-features = false` → Office read/write only (no `ralvah-pdf`, `krilla`, `fontdb`, or `ttf-parser`) |
 
-You can also mix individual features, e.g. `ralvah-ocr` with `["directml"]` (Windows GPU), `ralvah-ocr` with `["cuda", "load-dynamic"]` (Linux server), or `ralvah-office` with `["pdf-export"]` (Office/HTML → PDF without PDFium).
+You can also mix individual features, e.g. `ralvah-pdf` with `["auto-pdfium"]` (zero-setup PDFium download/cache), `ralvah-pdf` with `default-features = false, features = ["render-pure"]` (pure-Rust rasterization via `hayro`), `ralvah-ocr` with `["pdf-pure"]` (PDF OCR without PDFium), `ralvah-ocr` with `["directml"]` (Windows GPU), `ralvah-ocr` with `["cuda", "load-dynamic"]` (Linux server), or `ralvah-office` with `["pdf-export"]` (Office/HTML → PDF without PDFium).
 
 ## Linux / Headless Server Setup
 
@@ -33,8 +34,8 @@ External runtime libraries and optional ONNX models keep their own open-source l
 
 ## Runtime Setup
 
-1. **PDFium** (required for rendering, layout reconstruction, PDF OCR, and PDF → PDF/A-2b):
-   Set `RALVAH_PDFIUM_PATH` (or call `ralvah_pdf::set_pdfium_path(...)`).
+1. **PDFium** (required for `pdfium`-backed rendering, layout reconstruction, `redact_pdf`, `compare_pdfs`, and PDF → PDF/A-2b):
+   Set `RALVAH_PDFIUM_PATH` (or call `ralvah_pdf::set_pdfium_path(...)`), enable `auto-pdfium` to automatically download and cache `chromium/7881`, or use `default-features = false, features = ["render-pure"]` (`hayro`) for pure-Rust PDF rendering without C/C++ binaries.
 2. **PP-OCRv5 ONNX models** (required for `ralvah-ocr`):
    ```powershell
    .\scripts\download_models.ps1
