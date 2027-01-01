@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["pdf-import", "pdf-export"]
 pdf-import = ["dep:ralvah-pdf"]
-pdf-export = ["dep:krilla", "dep:fontdb", "dep:ttf-parser"]
+pdf-export = ["dep:krilla", "dep:fontdb", "dep:ttf-parser", "dep:unicode-bidi"]
 
 [dependencies]
 base64 = "0.22"
@@ -33,6 +33,7 @@ regex = "1"
 rust_xlsxwriter = "0.107"
 serde = { version = "1", features = ["derive"] }
 ttf-parser = { version = "0.25", optional = true }
+unicode-bidi = { version = "0.3", optional = true }
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 

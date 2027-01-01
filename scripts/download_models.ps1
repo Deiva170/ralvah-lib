@@ -1,5 +1,6 @@
 param(
-  [string]$OutDir = "resources\models"
+  [string]$OutDir = "resources\models",
+  [switch]$IncludeExtraPacks
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,6 +16,17 @@ $v5Files = @(
   "eslav_PP-OCRv5_rec_mobile_infer.onnx",
   "ppocrv5_eslav_dict.txt"
 )
+
+if ($IncludeExtraPacks) {
+  $v5Files += @(
+    "korean_PP-OCRv5_rec_mobile_infer.onnx",
+    "ppocrv5_korean_dict.txt",
+    "arabic_PP-OCRv5_rec_mobile_infer.onnx",
+    "ppocrv5_arabic_dict.txt",
+    "devanagari_PP-OCRv5_rec_mobile_infer.onnx",
+    "ppocrv5_devanagari_dict.txt"
+  )
+}
 
 foreach ($f in $v5Files) {
   $dest = Join-Path $OutDir $f

@@ -1,18 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-OUT_DIR="${1:-resources/models}"
+OUT_DIR="resources/models"
+INCLUDE_EXTRA=0
+for arg in "$@"; do
+  if [ "$arg" = "--extra" ]; then
+    INCLUDE_EXTRA=1
+  else
+    OUT_DIR="$arg"
+  fi
+done
 mkdir -p "$OUT_DIR"
 
 V5_BASE="https://huggingface.co/ogkalu/ppocr-v5-onnx/resolve/main"
-for f in \
-  ch_PP-OCRv5_mobile_det.onnx \
-  latin_PP-OCRv5_rec_mobile_infer.onnx \
-  ppocrv5_latin_dict.txt \
-  ch_PP-OCRv5_rec_mobile_infer.onnx \
-  ppocrv5_dict.txt \
-  eslav_PP-OCRv5_rec_mobile_infer.onnx \
+FILES=(
+  ch_PP-OCRv5_mobile_det.onnx
+  latin_PP-OCRv5_rec_mobile_infer.onnx
+  ppocrv5_latin_dict.txt
+  ch_PP-OCRv5_rec_mobile_infer.onnx
+  ppocrv5_dict.txt
+  eslav_PP-OCRv5_rec_mobile_infer.onnx
   ppocrv5_eslav_dict.txt
+)
+if [ "$INCLUDE_EXTRA" -eq 1 ]; then
+  FILES+=(
+    korean_PP-OCRv5_rec_mobile_infer.onnx
+    ppocrv5_korean_dict.txt
+    arabic_PP-OCRv5_rec_mobile_infer.onnx
+    ppocrv5_arabic_dict.txt
+    devanagari_PP-OCRv5_rec_mobile_infer.onnx
+    ppocrv5_devanagari_dict.txt
+  )
+fi
+for f in "${FILES[@]}"
 do
   echo "Downloading $f ..."
   curl -fsSL --retry 3 --retry-delay 2 -o "$OUT_DIR/$f" "$V5_BASE/$f"

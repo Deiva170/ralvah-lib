@@ -4229,6 +4229,16 @@ enum ExtractTarget {
     PptxOnly,
 }
 
+fn should_skip_full_page_overlay(
+    visible_chars: usize,
+    img_w: f32,
+    img_h: f32,
+    page_w: f32,
+    page_h: f32,
+) -> bool {
+    visible_chars >= 30 && img_w >= page_w * 0.75 && img_h >= page_h * 0.75
+}
+
 fn process_page(
     doc: &PdfDocument<'_>,
     page: &pdfium_render::prelude::PdfPage<'_>,
@@ -4482,8 +4492,23 @@ fn process_page(
     }
 
     // Add remaining standalone embedded & rasterized images with exact PDF dimensions
+    let visible_chars: usize = geom
+        .spans
+        .iter()
+        .map(|s| s.text.chars().filter(|c| !c.is_whitespace()).count())
+        .sum();
     for (img_i, im) in geom.images.iter().enumerate() {
         if paired_img_idxs.contains(&img_i) {
+            continue;
+        }
+        // Skip full-page overlay/annotation images on pages that already carry real vector text.
+        if should_skip_full_page_overlay(
+            visible_chars,
+            im.bbox.width(),
+            im.bbox.height(),
+            geom.width_pt,
+            geom.height_pt,
+        ) {
             continue;
         }
         let align = detect_align_in_bounds(
@@ -4754,7 +4779,9 @@ fn build_pptx_slide_from_geometry(page_index: usize, geom: &PageGeometry) -> Ppt
             let x_pt = c_left.max(0.0);
             let raw_w = (c_right - c_left + 8.0).max(24.0);
             let w_pt = if card_idx.is_some() {
-                raw_w.min((bound_r - x_pt).max(24.0))
+                raw_w
+                    .min((bound_r - x_pt + 8.0).max(24.0))
+                    .min((pw - x_pt).max(24.0))
             } else {
                 raw_w
             };
@@ -4836,12 +4863,7 @@ pub fn extract_pdf_visual_document_bytes(bytes: &[u8]) -> PdfResult<PdfVisualDoc
     extract_visual_from_doc(&doc)
 }
 
-pub fn extract_pdf_tables_for_xlsx(pdf_path: impl AsRef<Path>) -> PdfResult<Vec<XlsxPageTables>> {
-    let pdf_path = pdf_path.as_ref();
-    let pdfium = bind_pdfium()?;
-    let doc = pdfium
-        .load_pdf_from_file(pdf_path, None)
-        .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF '{}': {e}", pdf_path.display())))?;
+fn extract_xlsx_tables_from_doc(doc: &PdfDocument<'_>) -> PdfResult<Vec<XlsxPageTables>> {
     let count = doc.pages().len();
     let mut out = Vec::with_capacity(count as usize);
     for idx in 0..count {
@@ -4849,8 +4871,40 @@ pub fn extract_pdf_tables_for_xlsx(pdf_path: impl AsRef<Path>) -> PdfResult<Vec<
             .pages()
             .get(idx)
             .map_err(|e| PdfError::Pdfium(format!("Failed to read page {}: {e}", idx + 1)))?;
-        let (_, _, _, xlsx_page) = process_page(&doc, &page, idx as usize, ExtractTarget::XlsxOnly);
+        let (_, _, _, xlsx_page) = process_page(doc, &page, idx as usize, ExtractTarget::XlsxOnly);
         out.push(xlsx_page);
+    }
+    Ok(out)
+}
+
+pub fn extract_pdf_tables_for_xlsx(pdf_path: impl AsRef<Path>) -> PdfResult<Vec<XlsxPageTables>> {
+    let pdf_path = pdf_path.as_ref();
+    let pdfium = bind_pdfium()?;
+    let doc = pdfium
+        .load_pdf_from_file(pdf_path, None)
+        .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF '{}': {e}", pdf_path.display())))?;
+    extract_xlsx_tables_from_doc(&doc)
+}
+
+/// Extract PDF tables for XLSX directly from an in-memory PDF byte slice.
+pub fn extract_pdf_tables_for_xlsx_bytes(bytes: &[u8]) -> PdfResult<Vec<XlsxPageTables>> {
+    let pdfium = bind_pdfium()?;
+    let doc = pdfium
+        .load_pdf_from_byte_slice(bytes, None)
+        .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF bytes: {e}")))?;
+    extract_xlsx_tables_from_doc(&doc)
+}
+
+fn extract_pptx_slides_from_doc(doc: &PdfDocument<'_>) -> PdfResult<Vec<PptxPageSlide>> {
+    let count = doc.pages().len();
+    let mut out = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let page = doc
+            .pages()
+            .get(idx)
+            .map_err(|e| PdfError::Pdfium(format!("Failed to read page {}: {e}", idx + 1)))?;
+        let (_, _, slide, _) = process_page(doc, &page, idx as usize, ExtractTarget::PptxOnly);
+        out.push(slide);
     }
     Ok(out)
 }
@@ -4861,17 +4915,16 @@ pub fn extract_pdf_slides_for_pptx(pdf_path: impl AsRef<Path>) -> PdfResult<Vec<
     let doc = pdfium
         .load_pdf_from_file(pdf_path, None)
         .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF '{}': {e}", pdf_path.display())))?;
-    let count = doc.pages().len();
-    let mut out = Vec::with_capacity(count as usize);
-    for idx in 0..count {
-        let page = doc
-            .pages()
-            .get(idx)
-            .map_err(|e| PdfError::Pdfium(format!("Failed to read page {}: {e}", idx + 1)))?;
-        let (_, _, slide, _) = process_page(&doc, &page, idx as usize, ExtractTarget::PptxOnly);
-        out.push(slide);
-    }
-    Ok(out)
+    extract_pptx_slides_from_doc(&doc)
+}
+
+/// Extract PDF slides for PPTX directly from an in-memory PDF byte slice.
+pub fn extract_pdf_slides_for_pptx_bytes(bytes: &[u8]) -> PdfResult<Vec<PptxPageSlide>> {
+    let pdfium = bind_pdfium()?;
+    let doc = pdfium
+        .load_pdf_from_byte_slice(bytes, None)
+        .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF bytes: {e}")))?;
+    extract_pptx_slides_from_doc(&doc)
 }
 
 #[cfg(test)]
@@ -5980,5 +6033,31 @@ mod tests {
             })
             .collect();
         assert_eq!(boxes, vec!["Русский", "Українська"]);
+    }
+
+    #[test]
+    fn test_full_page_overlay_guard_and_bytes_extractors() {
+        // Hybrid/annotated page with real vector text skips full-page overlay image.
+        assert!(should_skip_full_page_overlay(120, 560.0, 760.0, 612.0, 792.0));
+        // Scanned page with little/no vector text keeps its full-page image.
+        assert!(!should_skip_full_page_overlay(5, 580.0, 780.0, 612.0, 792.0));
+        // Small embedded photo on a text-rich page is kept.
+        assert!(!should_skip_full_page_overlay(200, 180.0, 120.0, 612.0, 792.0));
+
+        let d = temp_dir();
+        let pdf = d.join("sample.pdf");
+        crate::ops::create_sample_pdf(&pdf, &["Header Row\nData Value 42"]);
+        let bytes = fs::read(&pdf).unwrap();
+
+        let xlsx = extract_pdf_tables_for_xlsx_bytes(&bytes).unwrap();
+        assert_eq!(xlsx.len(), 1);
+        let pptx = extract_pdf_slides_for_pptx_bytes(&bytes).unwrap();
+        assert_eq!(pptx.len(), 1);
+        assert!(
+            pptx[0].elements.iter().any(|e| matches!(e, PptxElement::TextBox { .. })),
+            "expected extracted PPTX text box from bytes"
+        );
+
+        let _ = fs::remove_dir_all(&d);
     }
 }

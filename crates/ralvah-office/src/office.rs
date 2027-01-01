@@ -3,8 +3,10 @@ use crate::error::{OfficeError, OfficeResult};
 use ralvah_pdf::bind_pdfium;
 #[cfg(feature = "pdf-import")]
 use ralvah_pdf::layout::{
-    extract_pdf_slides_for_pptx, extract_pdf_tables_for_xlsx, extract_pdf_visual_document,
-    PptxElement, PptxPageSlide, TableBorderStyle,
+    extract_pdf_slides_for_pptx, extract_pdf_slides_for_pptx_bytes, extract_pdf_tables_for_xlsx,
+    extract_pdf_tables_for_xlsx_bytes, extract_pdf_visual_document,
+    extract_pdf_visual_document_bytes, PptxElement, PptxPageSlide, TableBorderStyle,
+    XlsxPageTables,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -648,6 +650,7 @@ struct InlineStyle {
     line_height: Option<f32>,
     border_color: Option<String>,
     border_width_pt: Option<f32>,
+    border_dashed: bool,
 }
 
 fn parse_len_pt(raw: &str) -> Option<f32> {
@@ -734,7 +737,10 @@ fn parse_inline_style(style_attr: &str) -> InlineStyle {
                 let vl = val.to_lowercase();
                 if vl != "none" && !vl.starts_with("0 ") && !vl.starts_with("0pt") && !vl.starts_with("0px") {
                     for tok in val.split_whitespace() {
-                        if let Some(hex) = normalize_css_color_hex(tok) {
+                        let tl = tok.to_lowercase();
+                        if tl == "dashed" || tl == "dotted" {
+                            out.border_dashed = true;
+                        } else if let Some(hex) = normalize_css_color_hex(tok) {
                             out.border_color = Some(hex);
                         } else if let Some(pt) = parse_len_pt(tok) {
                             if pt > 0.0 && pt <= 8.0 {
@@ -742,6 +748,12 @@ fn parse_inline_style(style_attr: &str) -> InlineStyle {
                             }
                         }
                     }
+                }
+            }
+            "border-style" => {
+                let vl = val.to_lowercase();
+                if vl.contains("dashed") || vl.contains("dotted") {
+                    out.border_dashed = true;
                 }
             }
             "font-family" => {
@@ -2216,6 +2228,7 @@ pub(crate) enum DocxBlock {
         bg_color: Option<String>,
         border_color: Option<String>,
         border_width_pt: f32,
+        border_dashed: bool,
         inner_html: String,
     },
     PageBreak,
@@ -2260,6 +2273,7 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
     let mut callout_bg: Option<String> = None;
     let mut callout_bc: Option<String> = None;
     let mut callout_bw: f32 = 1.0;
+    let mut callout_dashed = false;
     let mut callout_inner = String::new();
     let mut capture_cell_inner = false;
     let mut cell_depth = 0usize;
@@ -2385,8 +2399,10 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                                 bg_color: callout_bg.take(),
                                 border_color: callout_bc.take(),
                                 border_width_pt: callout_bw,
+                                border_dashed: callout_dashed,
                                 inner_html: std::mem::take(&mut callout_inner),
                             });
+                            callout_dashed = false;
                             in_callout = false;
                             continue;
                         }
@@ -2516,6 +2532,7 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                 callout_bg = inline.bg_color;
                 callout_bc = inline.border_color;
                 callout_bw = inline.border_width_pt.unwrap_or(1.0);
+                callout_dashed = inline.border_dashed;
                 callout_inner.clear();
             }
             (false, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
@@ -3129,8 +3146,10 @@ fn render_docx_blocks(
                 bg_color,
                 border_color,
                 border_width_pt,
+                border_dashed,
                 inner_html,
             } => {
+                let bval = if border_dashed { "dashed" } else { "single" };
                 let shd = bg_color
                     .as_deref()
                     .map(|c| format!(r#"<w:shd w:val="clear" w:color="auto" w:fill="{c}"/>"#))
@@ -3138,7 +3157,7 @@ fn render_docx_blocks(
                 let borders = if let Some(ref bc) = border_color {
                     let sz = (border_width_pt * 8.0).round().clamp(6.0, 24.0) as u32;
                     format!(
-                        r#"<w:tcBorders><w:top w:val="single" w:sz="{sz}" w:color="{bc}"/><w:left w:val="single" w:sz="{sz}" w:color="{bc}"/><w:bottom w:val="single" w:sz="{sz}" w:color="{bc}"/><w:right w:val="single" w:sz="{sz}" w:color="{bc}"/></w:tcBorders>"#
+                        r#"<w:tcBorders><w:top w:val="{bval}" w:sz="{sz}" w:color="{bc}"/><w:left w:val="{bval}" w:sz="{sz}" w:color="{bc}"/><w:bottom w:val="{bval}" w:sz="{sz}" w:color="{bc}"/><w:right w:val="{bval}" w:sz="{sz}" w:color="{bc}"/></w:tcBorders>"#
                     )
                 } else {
                     r#"<w:tcBorders><w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/></w:tcBorders>"#
@@ -3154,7 +3173,7 @@ fn render_docx_blocks(
                 let tbl_bdr = if let Some(ref bc) = border_color {
                     let sz = (border_width_pt * 8.0).round().clamp(6.0, 24.0) as u32;
                     format!(
-                        r#"<w:tblBorders><w:top w:val="single" w:sz="{sz}" w:color="{bc}"/><w:left w:val="single" w:sz="{sz}" w:color="{bc}"/><w:bottom w:val="single" w:sz="{sz}" w:color="{bc}"/><w:right w:val="single" w:sz="{sz}" w:color="{bc}"/><w:insideH w:val="none"/><w:insideV w:val="none"/></w:tblBorders>"#
+                        r#"<w:tblBorders><w:top w:val="{bval}" w:sz="{sz}" w:color="{bc}"/><w:left w:val="{bval}" w:sz="{sz}" w:color="{bc}"/><w:bottom w:val="{bval}" w:sz="{sz}" w:color="{bc}"/><w:right w:val="{bval}" w:sz="{sz}" w:color="{bc}"/><w:insideH w:val="none"/><w:insideV w:val="none"/></w:tblBorders>"#
                     )
                 } else {
                     r#"<w:tblBorders><w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/></w:tblBorders>"#.to_string()
@@ -5113,12 +5132,40 @@ pub fn office_bytes_to_pdf(
     crate::pdf_render::office_bytes_to_pdf_native(bytes, format, pdfa_2b)
 }
 
+/// Convert an existing PDF byte slice to archival PDF/A-2b in memory.
+#[cfg(all(feature = "pdf-import", feature = "pdf-export"))]
+pub fn pdf_bytes_to_pdfa(pdf_bytes: &[u8]) -> OfficeResult<Vec<u8>> {
+    crate::pdf_render::render_pdf_slice_to_pdfa(pdf_bytes, None)
+}
+
 #[cfg(feature = "pdf-import")]
 fn extract_pdf_page_texts(pdf_path: &Path) -> OfficeResult<Vec<String>> {
     let pdfium = bind_pdfium()?;
     let doc = pdfium
         .load_pdf_from_file(pdf_path, None)
         .map_err(|e| OfficeError::Pdf(format!("Failed to open PDF '{}': {e}", pdf_path.display())))?;
+    let count = doc.pages().len();
+    let mut pages = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let page = doc
+            .pages()
+            .get(i)
+            .map_err(|e| OfficeError::Pdf(format!("Failed to read page {}: {e}", i + 1)))?;
+        let text = page
+            .text()
+            .map(|t| t.all().replace("\r\n", "\n"))
+            .unwrap_or_default();
+        pages.push(text);
+    }
+    Ok(pages)
+}
+
+#[cfg(feature = "pdf-import")]
+fn extract_pdf_page_texts_bytes(pdf_bytes: &[u8]) -> OfficeResult<Vec<String>> {
+    let pdfium = bind_pdfium()?;
+    let doc = pdfium
+        .load_pdf_from_byte_slice(pdf_bytes, None)
+        .map_err(|e| OfficeError::Pdf(format!("Failed to open PDF bytes: {e}")))?;
     let count = doc.pages().len();
     let mut pages = Vec::with_capacity(count as usize);
     for i in 0..count {
@@ -5152,6 +5199,11 @@ fn hex_to_xl_color(hex: &str) -> Option<XlColor> {
 #[cfg(feature = "pdf-import")]
 fn build_visual_xlsx_bytes(pdf_path: &Path) -> OfficeResult<Vec<u8>> {
     let pages = extract_pdf_tables_for_xlsx(pdf_path)?;
+    build_visual_xlsx_bytes_from_pages(pages)
+}
+
+#[cfg(feature = "pdf-import")]
+fn build_visual_xlsx_bytes_from_pages(pages: Vec<XlsxPageTables>) -> OfficeResult<Vec<u8>> {
     let mut wb = Workbook::new();
 
     for page in pages {
@@ -5542,8 +5594,73 @@ fn build_visual_pptx_bytes(slides: &[PptxPageSlide]) -> Result<Vec<u8>, String> 
 }
 
 #[cfg(feature = "pdf-import")]
+fn wrap_visual_pdf_html(vis: &ralvah_pdf::layout::PdfVisualDocument) -> String {
+    let pw = vis.page_meta.width_pt;
+    let ml = vis.page_meta.margin_left_pt;
+    let mr = vis.page_meta.margin_right_pt;
+    let mt = vis.page_meta.margin_top_pt;
+    let mb = vis.page_meta.margin_bottom_pt;
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"es\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Converted PDF</title><style>body{{font-family:Arial,sans-serif;line-height:1.42;color:#111;background:#e2e8f0;margin:0;padding:24px;}}.page{{max-width:{pw:.1}pt;margin:0 auto;background:#fff;padding:{mt:.1}pt {mr:.1}pt {mb:.1}pt {ml:.1}pt;box-shadow:0 8px 30px rgba(0,0,0,.14);border-radius:4px;}}table{{border-collapse:collapse;width:100%;margin:8pt 0;table-layout:fixed;}}th,td{{padding:4pt 6pt;vertical-align:top;}}table[data-border-style=\"grid\"] th,table[data-border-style=\"grid\"] td{{border:1px solid var(--tbl-border,#cbd5e1);}}table[data-border-style=\"horizontal\"]{{border-top:1px solid var(--tbl-border,#cbd5e1);border-bottom:1px solid var(--tbl-border,#cbd5e1);}}table[data-border-style=\"horizontal\"] tr{{border-bottom:1px solid var(--tbl-border,#cbd5e1);}}table[data-border-style=\"horizontal\"] th,table[data-border-style=\"horizontal\"] td{{border:none;}}table[data-border-style=\"none\"] th,table[data-border-style=\"none\"] td{{border:none;}}[data-callout=\"true\"]{{border-radius:4pt;margin:8pt 0;}}hr[data-page-break=\"true\"]{{border:0;border-top:2px dashed #94a3b8;margin:24px 0;page-break-after:always;}}img{{max-width:100%;height:auto;}}</style></head>\n<body><div class=\"page\">\n{}\n</div></body>\n</html>\n",
+        vis.html
+    )
+}
+
+#[cfg(feature = "pdf-import")]
 pub fn extract_pdf_visual_html(pdf_path: impl AsRef<Path>) -> OfficeResult<String> {
     Ok(extract_pdf_visual_document(pdf_path.as_ref())?.html)
+}
+
+/// Extract reconstructed visual HTML directly from an in-memory PDF byte slice.
+#[cfg(feature = "pdf-import")]
+pub fn extract_pdf_visual_html_bytes(pdf_bytes: &[u8]) -> OfficeResult<String> {
+    Ok(extract_pdf_visual_document_bytes(pdf_bytes)?.html)
+}
+
+/// Convert an in-memory PDF byte slice into any editable Office/text format with zero temp files.
+#[cfg(feature = "pdf-import")]
+pub fn convert_pdf_bytes_for_edit(
+    pdf_bytes: &[u8],
+    target: PdfExportTarget,
+) -> OfficeResult<Vec<u8>> {
+    match target {
+        PdfExportTarget::Txt => {
+            let pages = extract_pdf_page_texts_bytes(pdf_bytes)?;
+            Ok(pages.join("\n\n--- Page Break ---\n\n").into_bytes())
+        }
+        PdfExportTarget::Markdown => {
+            let pages = extract_pdf_page_texts_bytes(pdf_bytes)?;
+            let md = pages
+                .iter()
+                .enumerate()
+                .map(|(i, t)| format!("## Page {}\n\n{}", i + 1, t.trim()))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            Ok(md.into_bytes())
+        }
+        PdfExportTarget::Html => {
+            let vis = extract_pdf_visual_document_bytes(pdf_bytes)?;
+            Ok(wrap_visual_pdf_html(&vis).into_bytes())
+        }
+        PdfExportTarget::Docx => {
+            let vis = extract_pdf_visual_document_bytes(pdf_bytes)?;
+            let meta: PageLayoutMeta = vis.page_meta.into();
+            build_docx_bytes(&vis.html, Some(&meta)).map_err(OfficeError::Serialize)
+        }
+        PdfExportTarget::Odt => {
+            let vis = extract_pdf_visual_document_bytes(pdf_bytes)?;
+            let meta: PageLayoutMeta = vis.page_meta.into();
+            build_odt_bytes(&vis.html, Some(&meta)).map_err(OfficeError::Serialize)
+        }
+        PdfExportTarget::Xlsx => {
+            let pages = extract_pdf_tables_for_xlsx_bytes(pdf_bytes)?;
+            build_visual_xlsx_bytes_from_pages(pages)
+        }
+        PdfExportTarget::Pptx => {
+            let slides = extract_pdf_slides_for_pptx_bytes(pdf_bytes)?;
+            build_visual_pptx_bytes(&slides).map_err(OfficeError::Serialize)
+        }
+    }
 }
 
 #[cfg(feature = "pdf-import")]
@@ -5575,16 +5692,7 @@ pub fn convert_pdf_for_edit(
         }
         PdfExportTarget::Html => {
             let vis = extract_pdf_visual_document(pdf_path)?;
-            let pw = vis.page_meta.width_pt;
-            let ml = vis.page_meta.margin_left_pt;
-            let mr = vis.page_meta.margin_right_pt;
-            let mt = vis.page_meta.margin_top_pt;
-            let mb = vis.page_meta.margin_bottom_pt;
-            let doc_html = format!(
-                "<!DOCTYPE html>\n<html lang=\"es\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Converted PDF</title><style>body{{font-family:Arial,sans-serif;line-height:1.42;color:#111;background:#e2e8f0;margin:0;padding:24px;}}.page{{max-width:{pw:.1}pt;margin:0 auto;background:#fff;padding:{mt:.1}pt {mr:.1}pt {mb:.1}pt {ml:.1}pt;box-shadow:0 8px 30px rgba(0,0,0,.14);border-radius:4px;}}table{{border-collapse:collapse;width:100%;margin:8pt 0;table-layout:fixed;}}th,td{{padding:4pt 6pt;vertical-align:top;}}table[data-border-style=\"grid\"] th,table[data-border-style=\"grid\"] td{{border:1px solid var(--tbl-border,#cbd5e1);}}table[data-border-style=\"horizontal\"]{{border-top:1px solid var(--tbl-border,#cbd5e1);border-bottom:1px solid var(--tbl-border,#cbd5e1);}}table[data-border-style=\"horizontal\"] tr{{border-bottom:1px solid var(--tbl-border,#cbd5e1);}}table[data-border-style=\"horizontal\"] th,table[data-border-style=\"horizontal\"] td{{border:none;}}table[data-border-style=\"none\"] th,table[data-border-style=\"none\"] td{{border:none;}}[data-callout=\"true\"]{{border-radius:4pt;margin:8pt 0;}}hr[data-page-break=\"true\"]{{border:0;border-top:2px dashed #94a3b8;margin:24px 0;page-break-after:always;}}img{{max-width:100%;height:auto;}}</style></head>\n<body><div class=\"page\">\n{}\n</div></body>\n</html>\n",
-                vis.html
-            );
-            write_bytes_atomic(&out, doc_html.as_bytes())
+            write_bytes_atomic(&out, wrap_visual_pdf_html(&vis).as_bytes())
         }
         PdfExportTarget::Docx => {
             let vis = extract_pdf_visual_document(pdf_path)?;
@@ -6855,5 +6963,35 @@ mod tests {
             html.contains("text-align:center"),
             "expected explicit <w:jc w:val=\"center\"/> to override <w:bidi/>, got: {html}"
         );
+    }
+
+    #[cfg(feature = "pdf-import")]
+    #[test]
+    fn test_convert_pdf_bytes_for_edit_headless_all_targets() {
+        let d = temp_dir();
+        let pdf_path = d.join("headless.pdf");
+        create_sample_pdf(&pdf_path, &["Heading\nRow A 10\nRow B 20"]);
+        let pdf_bytes = fs::read(&pdf_path).unwrap();
+
+        let html = extract_pdf_visual_html_bytes(&pdf_bytes).unwrap();
+        assert!(html.contains("Heading"));
+        for target in [
+            PdfExportTarget::Txt,
+            PdfExportTarget::Markdown,
+            PdfExportTarget::Html,
+            PdfExportTarget::Docx,
+            PdfExportTarget::Odt,
+            PdfExportTarget::Xlsx,
+            PdfExportTarget::Pptx,
+        ] {
+            let out = convert_pdf_bytes_for_edit(&pdf_bytes, target).unwrap();
+            assert!(!out.is_empty(), "empty output for target {target:?}");
+        }
+        #[cfg(feature = "pdf-export")]
+        {
+            let pdfa = pdf_bytes_to_pdfa(&pdf_bytes).unwrap();
+            assert!(pdfa.starts_with(b"%PDF-"));
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 }

@@ -853,6 +853,54 @@ fn ensure_standard_font(
     Ok(())
 }
 
+fn is_win_ansi_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0000}'..='\u{007F}'
+            | '\u{00A0}'..='\u{00FF}'
+            | '€'
+            | '‚'
+            | 'ƒ'
+            | '„'
+            | '…'
+            | '†'
+            | '‡'
+            | 'ˆ'
+            | '‰'
+            | 'Š'
+            | '‹'
+            | 'Œ'
+            | 'Ž'
+            | '‘'
+            | '’'
+            | '“'
+            | '”'
+            | '•'
+            | '–'
+            | '—'
+            | '˜'
+            | '™'
+            | 'š'
+            | '›'
+            | 'œ'
+            | 'ž'
+            | 'Ÿ'
+    )
+}
+
+fn needs_unicode_actual_text(s: &str) -> bool {
+    s.chars().any(|ch| !is_win_ansi_char(ch))
+}
+
+fn encode_utf16be_with_bom(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + s.len() * 2);
+    out.extend_from_slice(&[0xFE, 0xFF]);
+    for u in s.encode_utf16() {
+        out.extend_from_slice(&u.to_be_bytes());
+    }
+    out
+}
+
 /// Converts UTF-8 text to Windows-1252 bytes suitable for WinAnsiEncoding PDF Type1 fonts.
 fn to_win_ansi_bytes(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
@@ -2460,12 +2508,7 @@ pub fn pdf_to_images(
     Ok(outputs)
 }
 
-pub fn build_searchable_pdf_from_page_texts(
-    pdf_path: impl AsRef<Path>,
-    output_path: impl AsRef<Path>,
-    page_texts: &[String],
-) -> PdfResult<PathBuf> {
-    let mut doc = load_doc(pdf_path.as_ref())?;
+fn apply_searchable_page_texts(doc: &mut Document, page_texts: &[String]) -> PdfResult<()> {
     let pages: Vec<(u32, ObjectId)> = doc.get_pages().into_iter().collect();
 
     for (idx, (_pnum, page_id)) in pages.into_iter().enumerate() {
@@ -2481,7 +2524,7 @@ pub fn build_searchable_pdf_from_page_texts(
             continue;
         }
 
-        let [x0, y0, _x1, y1] = get_page_box(&doc, page_id);
+        let [x0, y0, _x1, y1] = get_page_box(doc, page_id);
         let h = (y1 - y0).max(1.0);
         let margin_x = 24.0_f32;
         let margin_y = 24.0_f32;
@@ -2489,12 +2532,18 @@ pub fn build_searchable_pdf_from_page_texts(
         let step_y = (usable_h / lines.len() as f32).clamp(6.0, 22.0);
         let fsize = (step_y * 0.72).clamp(5.0, 14.0);
 
-        ensure_standard_font(&mut doc, page_id, b"FAlvahOCR", b"Helvetica")?;
+        ensure_standard_font(doc, page_id, b"FAlvahOCR", b"Helvetica")?;
 
         let mut ops = vec![
             Operation::new("BT", vec![]),
             Operation::new("Tr", vec![Object::Integer(3)]), // Invisible selectable/searchable text
-            Operation::new("Tf", vec![Object::Name(b"FAlvahOCR".to_vec()), Object::Real(fsize as f64)]),
+            Operation::new(
+                "Tf",
+                vec![
+                    Object::Name(b"FAlvahOCR".to_vec()),
+                    Object::Real(fsize as f64),
+                ],
+            ),
         ];
 
         for (li, line) in lines.iter().enumerate() {
@@ -2513,21 +2562,62 @@ pub fn build_searchable_pdf_from_page_texts(
                     Object::Real(y as f64),
                 ],
             ));
-            ops.push(Operation::new(
-                "Tj",
-                vec![Object::String(to_win_ansi_bytes(line), StringFormat::Literal)],
-            ));
+            if needs_unicode_actual_text(line) {
+                let mut span_dict = Dictionary::new();
+                span_dict.set(
+                    b"ActualText",
+                    Object::String(encode_utf16be_with_bom(line), StringFormat::Hexadecimal),
+                );
+                ops.push(Operation::new(
+                    "BDC",
+                    vec![
+                        Object::Name(b"Span".to_vec()),
+                        Object::Dictionary(span_dict),
+                    ],
+                ));
+                ops.push(Operation::new(
+                    "Tj",
+                    vec![Object::String(vec![b'X'], StringFormat::Literal)],
+                ));
+                ops.push(Operation::new("EMC", vec![]));
+            } else {
+                ops.push(Operation::new(
+                    "Tj",
+                    vec![Object::String(to_win_ansi_bytes(line), StringFormat::Literal)],
+                ));
+            }
         }
         ops.push(Operation::new("ET", vec![]));
 
         let content_bytes = Content { operations: ops }
             .encode()
             .map_err(|e| PdfError::PdfParse(format!("Failed to encode OCR text layer: {e}")))?;
-        append_isolated_overlay(&mut doc, page_id, content_bytes)?;
+        append_isolated_overlay(doc, page_id, content_bytes)?;
     }
 
     doc.compress();
+    Ok(())
+}
+
+/// Overlay invisible searchable text layers (WinAnsi or UTF-16BE `/ActualText` for Unicode) onto a PDF file.
+pub fn build_searchable_pdf_from_page_texts(
+    pdf_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    page_texts: &[String],
+) -> PdfResult<PathBuf> {
+    let mut doc = load_doc(pdf_path.as_ref())?;
+    apply_searchable_page_texts(&mut doc, page_texts)?;
     save_doc_atomic(&mut doc, output_path.as_ref())
+}
+
+/// Overlay invisible searchable text layers (WinAnsi or UTF-16BE `/ActualText` for Unicode) onto in-memory PDF bytes.
+pub fn build_searchable_pdf_from_page_texts_bytes(
+    pdf_bytes: &[u8],
+    page_texts: &[String],
+) -> PdfResult<Vec<u8>> {
+    let mut doc = load_doc_mem(pdf_bytes)?;
+    apply_searchable_page_texts(&mut doc, page_texts)?;
+    save_doc_to_bytes(&mut doc)
 }
 
 // ---------------------------------------------------------------------------
@@ -2917,6 +3007,40 @@ mod tests {
             res.compressed_bytes
         );
         assert_eq!(fs::metadata(&out).unwrap().len(), res.compressed_bytes);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_searchable_pdf_unicode_actual_text_extracted_by_pdfium() {
+        let d = temp_dir();
+        let src = d.join("uni_src.pdf");
+        create_sample_pdf(&src, &[""]);
+        let orig = fs::read(&src).unwrap();
+
+        let text = "Niño español\nПневмония Ґрунтовна\n营养平衡 補完食 폐렴\nالتوازن المائي".to_string();
+        let out_bytes = build_searchable_pdf_from_page_texts_bytes(&orig, &[text]).unwrap();
+
+        let pdfium = bind_pdfium().unwrap();
+        let doc = pdfium.load_pdf_from_byte_slice(&out_bytes, None).unwrap();
+        let extracted = doc.pages().get(0).unwrap().text().unwrap().all();
+
+        for expected in [
+            "Niño",
+            "Пневмония",
+            "Ґрунтовна",
+            "营养平衡",
+            "補完食",
+            "폐렴",
+            "التوازن",
+            "المائي",
+        ] {
+            let rev: String = expected.chars().rev().collect();
+            assert!(
+                extracted.contains(expected) || extracted.contains(&rev),
+                "expected '{expected}' extracted from Unicode searchable PDF, got: {extracted:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&d);
     }

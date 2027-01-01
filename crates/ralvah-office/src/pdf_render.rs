@@ -15,7 +15,7 @@ use krilla::image::Image;
 use krilla::metadata::{DateTime, Metadata};
 use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
-use krilla::paint::{Fill, FillRule, Stroke};
+use krilla::paint::{Fill, FillRule, Stroke, StrokeDash};
 use krilla::surface::Surface;
 use krilla::text::{Font, TextDirection};
 use krilla::{Data, SerializeSettings};
@@ -31,6 +31,7 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use ttf_parser::Face;
+use unicode_bidi::{BidiInfo, Level};
 use uuid::Uuid;
 use zip::ZipArchive;
 
@@ -632,6 +633,17 @@ fn make_stroke(rgb_col: (u8, u8, u8), width: f32) -> Stroke {
     }
 }
 
+fn make_stroke_styled(rgb_col: (u8, u8, u8), width: f32, dashed: bool) -> Stroke {
+    let mut st = make_stroke(rgb_col, width);
+    if dashed {
+        st.dash = Some(StrokeDash {
+            array: vec![4.0, 2.5],
+            offset: 0.0,
+        });
+    }
+    st
+}
+
 fn rect_path(x: f32, y: f32, w: f32, h: f32) -> Option<krilla::geom::Path> {
     if w <= 0.0 || h <= 0.0 {
         return None;
@@ -681,7 +693,7 @@ fn stroke_rect(surface: &mut Surface<'_>, x: f32, y: f32, w: f32, h: f32, rgb_co
     }
 }
 
-fn fill_rounded_rect(
+fn fill_rounded_rect_styled(
     surface: &mut Surface<'_>,
     x: f32,
     y: f32,
@@ -691,6 +703,7 @@ fn fill_rounded_rect(
     fill_rgb: Option<(u8, u8, u8)>,
     border_rgb: Option<(u8, u8, u8)>,
     border_w: f32,
+    dashed: bool,
 ) {
     let Some(path) = rounded_rect_path(x, y, w, h, radius) else {
         return;
@@ -703,7 +716,7 @@ fn fill_rounded_rect(
     if let Some(brgb) = border_rgb {
         if border_w > 0.05 {
             surface.set_fill(None);
-            surface.set_stroke(Some(make_stroke(brgb, border_w)));
+            surface.set_stroke(Some(make_stroke_styled(brgb, border_w, dashed)));
             surface.draw_path(&path);
         }
     }
@@ -1058,67 +1071,108 @@ fn order_line_items_bidi(
         return (false, visual);
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum BidiClass {
-        Rtl,
-        Ltr,
-        Weak,
+    // Build full line string and byte ranges for Unicode UAX #9 BiDi resolution.
+    let mut line_str = String::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+    for item in items {
+        let start = line_str.len();
+        match item {
+            LineItem::Text { text, .. } => line_str.push_str(text),
+            LineItem::InlineImage { .. } => line_str.push('\u{FFFC}'),
+        }
+        ranges.push((start, line_str.len()));
     }
-    let classes: Vec<BidiClass> = items
-        .iter()
-        .map(|item| match item {
-            LineItem::InlineImage { .. } => BidiClass::Weak,
-            LineItem::Text { text, is_space, .. } => {
-                if *is_space {
-                    BidiClass::Weak
-                } else {
-                    let has_rtl = text.chars().any(|c| c.is_alphabetic() && is_rtl_char(c));
-                    let has_ltr = text.chars().any(is_ltr_strong_char);
-                    if has_rtl && !has_ltr {
-                        BidiClass::Rtl
-                    } else if has_ltr && !has_rtl {
-                        BidiClass::Ltr
-                    } else if has_rtl {
-                        BidiClass::Rtl
-                    } else {
-                        BidiClass::Weak
+    if line_str.is_empty() {
+        return (true, Vec::new());
+    }
+
+    let bidi = BidiInfo::new(&line_str, Some(Level::rtl()));
+    let para = &bidi.paragraphs[0];
+    let (levels, vis_runs) = bidi.visual_runs(para, 0..line_str.len());
+
+    // Assign each item index to a single owning visual run so no item is duplicated or dropped.
+    let mut item_run: Vec<Option<(usize, bool)>> = vec![None; items.len()];
+    for (run_ord, range) in vis_runs.iter().enumerate() {
+        let run_is_rtl = levels
+            .get(range.start)
+            .is_some_and(|lvl| lvl.is_rtl());
+        for (idx, &(s, e)) in ranges.iter().enumerate() {
+            if s >= e {
+                continue;
+            }
+            let ov_start = s.max(range.start);
+            let ov_end = e.min(range.end);
+            if ov_start >= ov_end {
+                continue;
+            }
+            let slice = &line_str[ov_start..ov_end];
+            let has_strong_alnum = slice.chars().any(|c| {
+                (c.is_alphabetic() && is_rtl_char(c)) || is_ltr_strong_char(c)
+            });
+            match item_run[idx] {
+                None => item_run[idx] = Some((run_ord, run_is_rtl)),
+                Some((_, _)) if has_strong_alnum => {
+                    // Prefer the run containing strong alphanumeric characters over trailing punctuation (e.g. "39.0 °C،").
+                    if let LineItem::Text { text, .. } = &items[idx] {
+                        let prev_is_ltr = item_run[idx].is_some_and(|(_, r)| !r);
+                        if !prev_is_ltr && !run_is_rtl {
+                            item_run[idx] = Some((run_ord, false));
+                        } else if !text.chars().any(|c| c.is_alphabetic() && is_rtl_char(c)) && !run_is_rtl {
+                            item_run[idx] = Some((run_ord, false));
+                        }
                     }
                 }
+                _ => {}
             }
-        })
-        .collect();
-
-    let mut runs: Vec<(Vec<usize>, TextDirection)> = Vec::new();
-    let mut i = 0;
-    while i < classes.len() {
-        if classes[i] == BidiClass::Ltr {
-            let start = i;
-            let mut last_ltr = i;
-            i += 1;
-            while i < classes.len() {
-                if classes[i] == BidiClass::Ltr {
-                    last_ltr = i;
-                    i += 1;
-                } else if classes[i] == BidiClass::Weak {
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            let end = last_ltr + 1;
-            runs.push(((start..end).collect(), TextDirection::LeftToRight));
-            i = end;
-        } else {
-            runs.push((vec![i], TextDirection::RightToLeft));
-            i += 1;
         }
     }
 
-    runs.reverse();
+    let mut buckets: Vec<(bool, Vec<usize>)> = vis_runs
+        .iter()
+        .map(|r| (levels.get(r.start).is_some_and(|lvl| lvl.is_rtl()), Vec::new()))
+        .collect();
+    for (idx, entry) in item_run.into_iter().enumerate() {
+        let (run_ord, _) = entry.unwrap_or((0, true));
+        if let Some((_, list)) = buckets.get_mut(run_ord) {
+            list.push(idx);
+        }
+    }
+    buckets.retain(|(_, idxs)| !idxs.is_empty());
+
+    // Keep logically adjacent LTR number + space + unit (e.g. "118/74 mmHg") in LTR order
+    // even when UAX #9 resolves the preceding number as AN after Arabic text.
+    let mut b = 0;
+    while b + 2 < buckets.len() {
+        let is_ws_only = buckets[b + 1].1.iter().all(|&idx| {
+            matches!(&items[idx], LineItem::Text { is_space: true, .. })
+        });
+        if !buckets[b].0 && buckets[b + 1].0 && is_ws_only && !buckets[b + 2].0 {
+            let right_first = buckets[b].1[0];
+            let ws_first = buckets[b + 1].1[0];
+            let ws_last = *buckets[b + 1].1.last().unwrap();
+            let left_last = *buckets[b + 2].1.last().unwrap();
+            let logically_adjacent = left_last + 1 == ws_first && ws_last + 1 == right_first;
+            if logically_adjacent {
+                buckets.swap(b, b + 2);
+                buckets[b + 1].0 = false;
+                b += 3;
+                continue;
+            }
+        }
+        b += 1;
+    }
+
     let mut visual = Vec::with_capacity(items.len());
-    for (indices, dir) in runs {
-        for idx in indices {
-            visual.push((idx, dir));
+    for (run_is_rtl, mut idxs) in buckets {
+        if run_is_rtl {
+            idxs.reverse();
+            for idx in idxs {
+                visual.push((idx, TextDirection::RightToLeft));
+            }
+        } else {
+            for idx in idxs {
+                visual.push((idx, TextDirection::LeftToRight));
+            }
         }
     }
     (true, visual)
@@ -1645,26 +1699,30 @@ fn draw_header_footer(
     margin_r: f32,
     header_text: Option<&str>,
     footer_text: Option<&str>,
+    page_num: usize,
 ) {
     let Ok(font) = resolve_font(Some("Arial"), false, false) else {
         return;
     };
     let gray = (100, 116, 139);
     let avail_w = (page_w - margin_l - margin_r).max(60.0);
+    let page_str = page_num.to_string();
 
     if let Some(ht) = header_text {
         let trimmed = ht.trim();
         if !trimmed.is_empty() {
-            draw_text_line(surface, margin_l, 24.0, &font, 8.5, trimmed, gray, false, false);
+            let resolved = trimmed.replace("{PAGE}", &page_str);
+            draw_text_line(surface, margin_l, 24.0, &font, 8.5, &resolved, gray, false, false);
             draw_line(surface, margin_l, 29.0, margin_l + avail_w, 29.0, (226, 232, 240), 0.5);
         }
     }
     if let Some(ft) = footer_text {
         let trimmed = ft.trim();
         if !trimmed.is_empty() {
+            let resolved = trimmed.replace("{PAGE}", &page_str);
             let y = page_h - 18.0;
             draw_line(surface, margin_l, y - 9.0, margin_l + avail_w, y - 9.0, (226, 232, 240), 0.5);
-            draw_text_line(surface, margin_l, y, &font, 8.5, trimmed, gray, false, false);
+            draw_text_line(surface, margin_l, y, &font, 8.5, &resolved, gray, false, false);
         }
     }
 }
@@ -1729,6 +1787,7 @@ impl RichTextRenderer {
             .ok_or_else(|| "Invalid page dimensions".to_string())?;
 
         // Build per-page drawing commands by tracking cursor & flushing pages explicitly
+        let mut page_num: usize = 1;
         let mut page = self.doc.start_page_with(settings.clone());
         let mut surface = page.surface();
         draw_header_footer(
@@ -1739,6 +1798,7 @@ impl RichTextRenderer {
             self.margin_r,
             self.header_text.as_deref(),
             self.footer_text.as_deref(),
+            page_num,
         );
         let mut cursor_y = self.margin_t;
 
@@ -1747,6 +1807,7 @@ impl RichTextRenderer {
             () => {{
                 surface.finish();
                 page.finish();
+                page_num += 1;
                 page = self.doc.start_page_with(settings.clone());
                 surface = page.surface();
                 draw_header_footer(
@@ -1757,6 +1818,7 @@ impl RichTextRenderer {
                     self.margin_r,
                     self.header_text.as_deref(),
                     self.footer_text.as_deref(),
+                    page_num,
                 );
                 cursor_y = self.margin_t;
             }};
@@ -1857,6 +1919,7 @@ impl RichTextRenderer {
                     bg_color,
                     border_color,
                     border_width_pt,
+                    border_dashed,
                     inner_html,
                 } => {
                     self.ordered_counter = 0;
@@ -1873,7 +1936,7 @@ impl RichTextRenderer {
 
                     let fill_rgb = bg_color.as_deref().and_then(parse_hex_rgb);
                     let stroke_rgb = border_color.as_deref().and_then(parse_hex_rgb);
-                    fill_rounded_rect(
+                    fill_rounded_rect_styled(
                         &mut surface,
                         content_x,
                         cursor_y,
@@ -1883,6 +1946,7 @@ impl RichTextRenderer {
                         fill_rgb,
                         stroke_rgb,
                         *border_width_pt,
+                        *border_dashed,
                     );
                     render_blocks_in_box(
                         &mut surface,
@@ -2086,11 +2150,11 @@ fn render_blocks_in_box(
                 }
                 y += margin_bottom_pt.unwrap_or(def_mb * 0.6);
             }
-            DocxBlock::Callout { bg_color, border_color, border_width_pt, inner_html } => {
+            DocxBlock::Callout { bg_color, border_color, border_width_pt, border_dashed, inner_html } => {
                 let inner_blocks = parse_html_to_docx_blocks(inner_html);
                 let inner_w = (avail_w - 14.0).max(16.0);
                 let ih = measure_blocks_height_styled(&inner_blocks, inner_w, true)?;
-                fill_rounded_rect(
+                fill_rounded_rect_styled(
                     surface,
                     x,
                     y,
@@ -2100,6 +2164,7 @@ fn render_blocks_in_box(
                     bg_color.as_deref().and_then(parse_hex_rgb),
                     border_color.as_deref().and_then(parse_hex_rgb),
                     *border_width_pt,
+                    *border_dashed,
                 );
                 render_blocks_in_box(surface, &inner_blocks, x + 7.0, y + 5.0, inner_w)?;
                 y += ih + 14.0;
@@ -2133,18 +2198,118 @@ fn extract_docx_header_footer_slice(bytes: &[u8]) -> (Option<String>, Option<Str
         let mut buf = Vec::new();
         let mut out = String::new();
         let mut in_t = false;
+        let mut in_instr = false;
+        let mut in_field_result = false;
+        let mut instr_buf = String::new();
+        let mut field_is_page = false;
         loop {
             match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) if local_name(e.name().as_ref()) == b"t" => in_t = true,
-                Ok(Event::End(e)) if local_name(e.name().as_ref()) == b"t" => in_t = false,
-                Ok(Event::End(e)) if local_name(e.name().as_ref()) == b"p" => {
-                    if !out.ends_with(' ') && !out.is_empty() {
-                        out.push(' ');
+                Ok(Event::Start(e)) => {
+                    let name = e.name();
+                    let ln = local_name(name.as_ref());
+                    match ln {
+                        b"t" => in_t = true,
+                        b"instrText" => {
+                            in_instr = true;
+                            instr_buf.clear();
+                        }
+                        b"fldSimple" => {
+                            if let Some(instr) = attr_value_by_local(&e, b"instr") {
+                                let up = instr.to_ascii_uppercase();
+                                if up.contains("PAGE") && !up.contains("NUMPAGES") {
+                                    out.push_str("{PAGE}");
+                                    in_field_result = true;
+                                }
+                            }
+                        }
+                        b"fldChar" => {
+                            let ft = attr_value_by_local(&e, b"fldCharType")
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            match ft.as_str() {
+                                "begin" => {
+                                    field_is_page = false;
+                                    in_field_result = false;
+                                }
+                                "separate" => {
+                                    if field_is_page {
+                                        out.push_str("{PAGE}");
+                                        in_field_result = true;
+                                    }
+                                }
+                                "end" => {
+                                    field_is_page = false;
+                                    in_field_result = false;
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                Ok(Event::Text(e)) if in_t => {
-                    if let Ok(t) = e.unescape() {
-                        out.push_str(&t);
+                Ok(Event::Empty(e)) => {
+                    let name = e.name();
+                    let ln = local_name(name.as_ref());
+                    if ln == b"fldChar" {
+                        let ft = attr_value_by_local(&e, b"fldCharType")
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        match ft.as_str() {
+                            "begin" => {
+                                field_is_page = false;
+                                in_field_result = false;
+                            }
+                            "separate" => {
+                                if field_is_page {
+                                    out.push_str("{PAGE}");
+                                    in_field_result = true;
+                                }
+                            }
+                            "end" => {
+                                field_is_page = false;
+                                in_field_result = false;
+                            }
+                            _ => {}
+                        }
+                    } else if ln == b"fldSimple" {
+                        if let Some(instr) = attr_value_by_local(&e, b"instr") {
+                            let up = instr.to_ascii_uppercase();
+                            if up.contains("PAGE") && !up.contains("NUMPAGES") {
+                                out.push_str("{PAGE}");
+                            }
+                        }
+                    }
+                }
+                Ok(Event::End(e)) => {
+                    let name = e.name();
+                    let ln = local_name(name.as_ref());
+                    match ln {
+                        b"t" => in_t = false,
+                        b"instrText" => {
+                            in_instr = false;
+                            let up = instr_buf.to_ascii_uppercase();
+                            if up.contains("PAGE") && !up.contains("NUMPAGES") {
+                                field_is_page = true;
+                            }
+                        }
+                        b"fldSimple" => in_field_result = false,
+                        b"p" => {
+                            if !out.ends_with(' ') && !out.is_empty() {
+                                out.push(' ');
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Event::Text(e)) => {
+                    if in_instr {
+                        if let Ok(t) = e.unescape() {
+                            instr_buf.push_str(&t);
+                        }
+                    } else if in_t && !in_field_result {
+                        if let Ok(t) = e.unescape() {
+                            out.push_str(&t);
+                        }
                     }
                 }
                 Ok(Event::Eof) | Err(_) => break,
@@ -3192,6 +3357,17 @@ impl Drop for TempDirGuard {
 }
 
 #[cfg(feature = "pdf-import")]
+pub(crate) fn render_pdf_slice_to_pdfa(pdf_bytes: &[u8], title: Option<&str>) -> OfficeResult<Vec<u8>> {
+    let tmp_guard = TempDirGuard(std::env::temp_dir().join(format!("ralvah_pdfa_src_{}", Uuid::new_v4())));
+    fs::create_dir_all(&tmp_guard.0)
+        .map_err(|e| OfficeError::Io(format!("Failed to create temp dir: {e}")))?;
+    let src_pdf = tmp_guard.0.join("input.pdf");
+    fs::write(&src_pdf, pdf_bytes)
+        .map_err(|e| OfficeError::Io(format!("Failed to write temp PDF: {e}")))?;
+    render_pdf_bytes_to_pdfa(&src_pdf, title)
+}
+
+#[cfg(feature = "pdf-import")]
 fn render_pdf_bytes_to_pdfa(input_pdf_path: &Path, title: Option<&str>) -> OfficeResult<Vec<u8>> {
     let pdfium = bind_pdfium()?;
     let src_doc = pdfium
@@ -3571,5 +3747,92 @@ mod tests {
             vis_l2.iter().find(|(idx, _)| *idx == 6).unwrap().1,
             TextDirection::LeftToRight
         );
+
+        // Parenthetical English + numbers inside Arabic line (UAX #9).
+        let with_paren = vec![
+            mk_item("إجمالي", false),
+            mk_item(" ", true),
+            mk_item("السوائل", false),
+            mk_item(" ", true),
+            mk_item("(Intake)", false),
+            mk_item(" ", true),
+            mk_item("122/78", false),
+            mk_item(" ", true),
+            mk_item("mmHg،", false),
+            mk_item(" ", true),
+            mk_item("٣٨٫٦", false),
+        ];
+        let (is_rtl_p, vis_p) = order_line_items_bidi(&with_paren, Some(true));
+        assert!(is_rtl_p);
+        assert_eq!(vis_p.len(), with_paren.len(), "no item duplicated or dropped");
+        assert_eq!(
+            vis_p.iter().find(|(idx, _)| *idx == 4).unwrap().1,
+            TextDirection::LeftToRight
+        );
+        assert_eq!(
+            vis_p.iter().find(|(idx, _)| *idx == 6).unwrap().1,
+            TextDirection::LeftToRight
+        );
+        assert_eq!(
+            vis_p.iter().find(|(idx, _)| *idx == 10).unwrap().1,
+            TextDirection::LeftToRight
+        );
+    }
+
+    #[test]
+    fn test_dashed_callout_renders_to_pdf_and_pdfa() {
+        let html = r#"<div data-callout="true" style="background:#f8fafc; border:1pt dashed #64748b; padding:6pt;"><p>Dashed note</p></div>"#;
+        let pdf = render_bytes_to_pdf_with_title(html.as_bytes(), OfficeFormat::Html, false, None).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        let pdfa = render_bytes_to_pdf_with_title(html.as_bytes(), OfficeFormat::Html, true, None).unwrap();
+        assert!(pdfa.starts_with(b"%PDF-"));
+    }
+
+    #[cfg(feature = "pdf-import")]
+    #[test]
+    fn test_docx_footer_dynamic_page_field() {
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+        use std::io::Write;
+
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>First page body</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>Second page body</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let footer_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:p>
+    <w:r><w:t xml:space="preserve">Page </w:t></w:r>
+    <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+    <w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>
+    <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+    <w:r><w:t>99</w:t></w:r>
+    <w:r><w:fldChar w:fldCharType="end"/></w:r>
+  </w:p>
+</w:ftr>"#;
+        let mut cur = Cursor::new(Vec::new());
+        {
+            let mut z = ZipWriter::new(&mut cur);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            z.start_file("[Content_Types].xml", opts).unwrap();
+            z.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#).unwrap();
+            z.start_file("word/document.xml", opts).unwrap();
+            z.write_all(doc_xml.as_bytes()).unwrap();
+            z.start_file("word/footer1.xml", opts).unwrap();
+            z.write_all(footer_xml.as_bytes()).unwrap();
+            z.finish().unwrap();
+        }
+        let pdf_bytes = render_bytes_to_pdf_with_title(&cur.into_inner(), OfficeFormat::Docx, false, None).unwrap();
+        let pdfium = bind_pdfium().unwrap();
+        let doc = pdfium.load_pdf_from_byte_slice(&pdf_bytes, None).unwrap();
+        assert_eq!(doc.pages().len(), 2);
+        let p1 = doc.pages().get(0).unwrap().text().unwrap().all();
+        let p2 = doc.pages().get(1).unwrap().text().unwrap().all();
+        assert!(p1.contains("Page 1"), "expected 'Page 1' on page 1, got: {p1:?}");
+        assert!(p2.contains("Page 2"), "expected 'Page 2' on page 2, got: {p2:?}");
+        assert!(!p1.contains("99") && !p2.contains("99"), "stale cached field text must be replaced");
     }
 }

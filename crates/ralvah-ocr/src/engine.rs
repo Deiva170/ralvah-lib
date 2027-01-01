@@ -41,6 +41,15 @@ const KEYS_MULTI_FILE: &str = "ppocrv5_dict.txt";
 const REC_CYRILLIC_FILE: &str = "eslav_PP-OCRv5_rec_mobile_infer.onnx";
 const KEYS_CYRILLIC_FILE: &str = "ppocrv5_eslav_dict.txt";
 
+const REC_KOREAN_FILE: &str = "korean_PP-OCRv5_rec_mobile_infer.onnx";
+const KEYS_KOREAN_FILE: &str = "ppocrv5_korean_dict.txt";
+
+const REC_ARABIC_FILE: &str = "arabic_PP-OCRv5_rec_mobile_infer.onnx";
+const KEYS_ARABIC_FILE: &str = "ppocrv5_arabic_dict.txt";
+
+const REC_DEVANAGARI_FILE: &str = "devanagari_PP-OCRv5_rec_mobile_infer.onnx";
+const KEYS_DEVANAGARI_FILE: &str = "ppocrv5_devanagari_dict.txt";
+
 const DET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const DET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 const DET_THRESH: f32 = 0.30;
@@ -106,7 +115,13 @@ pub enum OcrLangProfile {
     Multi,
     /// East Slavic / Cyrillic pack.
     Cyrillic,
-    /// Automatic selection: runs Latin first and falls back to Multi when confidence is low.
+    /// Optional Korean Hangul pack (`korean_PP-OCRv5_rec_mobile_infer.onnx`).
+    Korean,
+    /// Optional Arabic / Persian script pack (`arabic_PP-OCRv5_rec_mobile_infer.onnx`).
+    Arabic,
+    /// Optional Devanagari / Hindi script pack (`devanagari_PP-OCRv5_rec_mobile_infer.onnx`).
+    Devanagari,
+    /// Automatic selection: runs Latin first and reuses detections across installed packs.
     Auto,
 }
 
@@ -118,9 +133,12 @@ impl FromStr for OcrLangProfile {
             "latin" => Ok(Self::Latin),
             "multi" | "cjk" | "zh" | "ja" | "ch" => Ok(Self::Multi),
             "cyrillic" | "eslav" | "ru" | "uk" | "bg" => Ok(Self::Cyrillic),
+            "korean" | "ko" | "kr" => Ok(Self::Korean),
+            "arabic" | "ar" | "fa" | "persian" => Ok(Self::Arabic),
+            "devanagari" | "hi" | "hindi" => Ok(Self::Devanagari),
             "auto" => Ok(Self::Auto),
             other => Err(OcrError::InvalidArgument(format!(
-                "Invalid OCR language profile '{other}': expected 'latin', 'multi', 'cyrillic', or 'auto'"
+                "Invalid OCR language profile '{other}': expected 'latin', 'multi', 'cyrillic', 'korean', 'arabic', 'devanagari', or 'auto'"
             ))),
         }
     }
@@ -138,6 +156,9 @@ impl OcrLangProfile {
         match self {
             Self::Multi => "multi",
             Self::Cyrillic => "cyrillic",
+            Self::Korean => "korean",
+            Self::Arabic => "arabic",
+            Self::Devanagari => "devanagari",
             Self::Latin | Self::Auto => "latin",
         }
     }
@@ -146,6 +167,9 @@ impl OcrLangProfile {
         match self {
             Self::Multi => "ppocrv5-multi",
             Self::Cyrillic => "ppocrv5-cyrillic",
+            Self::Korean => "ppocrv5-korean",
+            Self::Arabic => "ppocrv5-arabic",
+            Self::Devanagari => "ppocrv5-devanagari",
             Self::Latin | Self::Auto => "ppocrv5-latin",
         }
     }
@@ -154,6 +178,9 @@ impl OcrLangProfile {
         match self {
             Self::Multi => (REC_MULTI_FILE, KEYS_MULTI_FILE),
             Self::Cyrillic => (REC_CYRILLIC_FILE, KEYS_CYRILLIC_FILE),
+            Self::Korean => (REC_KOREAN_FILE, KEYS_KOREAN_FILE),
+            Self::Arabic => (REC_ARABIC_FILE, KEYS_ARABIC_FILE),
+            Self::Devanagari => (REC_DEVANAGARI_FILE, KEYS_DEVANAGARI_FILE),
             Self::Latin | Self::Auto => (REC_LATIN_FILE, KEYS_LATIN_FILE),
         }
     }
@@ -180,6 +207,35 @@ pub struct OcrResult {
     pub backend: String,
     pub profile: String,
     pub duration_ms: u64,
+}
+
+/// Recognized text box with image-space bounding coordinates and confidence score.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrBox {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub text: String,
+    pub confidence: f32,
+}
+
+/// Structured OCR output for a single page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrPage {
+    pub page_index: usize,
+    pub width: u32,
+    pub height: u32,
+    pub text: String,
+    pub mean_confidence: f32,
+    pub boxes: Vec<OcrBox>,
+}
+
+/// Additive structured OCR output containing both [`OcrResult`] summary and per-page box coordinates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrStructuredResult {
+    pub summary: OcrResult,
+    pub pages: Vec<OcrPage>,
 }
 
 #[derive(Debug, Clone)]
@@ -1870,11 +1926,26 @@ fn sort_and_format_boxes(boxes: Vec<TextBox>) -> (Vec<TextBox>, String) {
     (ordered, blocks.join("\n\n"))
 }
 
-fn ocr_preprocessed_image(
+struct DetectedCrops {
+    width: u32,
+    height: u32,
+    raw_box_count: usize,
+    crops: Vec<(DetectedBox, RgbImage)>,
+}
+
+struct PreparedPageCrops {
+    width: u32,
+    height: u32,
+    full: Option<DetectedCrops>,
+    regions: Vec<(u32, u32, DetectedCrops)>,
+    residual: Option<DetectedCrops>,
+}
+
+fn detect_and_orient_crops(
     engine: &mut OcrEngine,
     img: &RgbImage,
     mode: OcrMode,
-) -> Result<PageOcrData, OcrError> {
+) -> Result<DetectedCrops, OcrError> {
     let limit_side = mode.limit_side();
     let raw_boxes = match detect_boxes(&mut engine.det, img, limit_side) {
         Ok(b) => b,
@@ -1889,10 +1960,9 @@ fn ocr_preprocessed_image(
     };
 
     let raw_box_count = raw_boxes.len();
-    let mut recognized = Vec::new();
-    let mut conf_sum = 0.0_f32;
     let img_w = img.width();
     let img_h = img.height();
+    let mut crops = Vec::with_capacity(raw_box_count);
 
     for dbox in raw_boxes {
         let cw = (dbox.x1.ceil().min(img_w as f32) - dbox.x0.floor().max(0.0)).max(0.0);
@@ -1900,7 +1970,6 @@ fn ocr_preprocessed_image(
         if cw < 4.0 || ch < 4.0 {
             continue;
         }
-
         let crop = extract_oriented_crop(img, &dbox);
         let oriented = match classify_and_rotate(&mut engine.cls, &crop) {
             Ok(o) => o,
@@ -1916,8 +1985,27 @@ fn ocr_preprocessed_image(
             }
             Err(_) => crop.clone(),
         };
+        crops.push((dbox, oriented));
+    }
+
+    Ok(DetectedCrops {
+        width: img_w,
+        height: img_h,
+        raw_box_count,
+        crops,
+    })
+}
+
+fn recognize_detected_crops(
+    engine: &mut OcrEngine,
+    dc: &DetectedCrops,
+) -> Result<PageOcrData, OcrError> {
+    let mut recognized = Vec::new();
+    let mut conf_sum = 0.0_f32;
+
+    for (dbox, oriented) in &dc.crops {
         let (text, confidence) =
-            match recognize_crop(&mut engine.rec, engine.rec_height, &engine.keys, &oriented) {
+            match recognize_crop(&mut engine.rec, engine.rec_height, &engine.keys, oriented) {
                 Ok(r) => r,
                 Err(_dml_err) if engine.rec_gpu => {
                     engine.rec = fallback_session_to_cpu(
@@ -1927,7 +2015,7 @@ fn ocr_preprocessed_image(
                     )?;
                     engine.rec_gpu = false;
                     refresh_engine_backend(engine);
-                    recognize_crop(&mut engine.rec, engine.rec_height, &engine.keys, &oriented)?
+                    recognize_crop(&mut engine.rec, engine.rec_height, &engine.keys, oriented)?
                 }
                 Err(e) => return Err(e),
             };
@@ -1953,22 +2041,54 @@ fn ocr_preprocessed_image(
     };
     let (ordered, raw_text) = sort_and_format_boxes(recognized);
     Ok(PageOcrData {
-        width: img_w,
-        height: img_h,
+        width: dc.width,
+        height: dc.height,
         boxes: ordered,
         full_text: raw_text,
-        raw_box_count,
+        raw_box_count: dc.raw_box_count,
         mean_confidence,
     })
 }
 
-fn ocr_prepared_page(
+fn prepare_page_crops(
     engine: &mut OcrEngine,
     page: &PreparedPage,
     mode: OcrMode,
-) -> Result<PageOcrData, OcrError> {
+) -> Result<PreparedPageCrops, OcrError> {
     if let Some(ref full_img) = page.full_image {
-        return ocr_preprocessed_image(engine, full_img, mode);
+        let dc = detect_and_orient_crops(engine, full_img, mode)?;
+        return Ok(PreparedPageCrops {
+            width: page.width,
+            height: page.height,
+            full: Some(dc),
+            regions: Vec::new(),
+            residual: None,
+        });
+    }
+    let mut regions = Vec::with_capacity(page.region_crops.len());
+    for (x0, y0, crop) in &page.region_crops {
+        let dc = detect_and_orient_crops(engine, crop, mode)?;
+        regions.push((*x0, *y0, dc));
+    }
+    let residual = match page.residual_image {
+        Some(ref img) => Some(detect_and_orient_crops(engine, img, mode)?),
+        None => None,
+    };
+    Ok(PreparedPageCrops {
+        width: page.width,
+        height: page.height,
+        full: None,
+        regions,
+        residual,
+    })
+}
+
+fn recognize_prepared_page_crops(
+    engine: &mut OcrEngine,
+    pc: &PreparedPageCrops,
+) -> Result<PageOcrData, OcrError> {
+    if let Some(ref dc) = pc.full {
+        return recognize_detected_crops(engine, dc);
     }
 
     let mut all_boxes = Vec::new();
@@ -1977,8 +2097,8 @@ fn ocr_prepared_page(
     let mut total_raw = 0usize;
     let mut conf_sum = 0.0_f32;
 
-    for (idx, (x0, y0, crop)) in page.region_crops.iter().enumerate() {
-        let crop_data = ocr_preprocessed_image(engine, crop, mode)?;
+    for (idx, (x0, y0, dc)) in pc.regions.iter().enumerate() {
+        let crop_data = recognize_detected_crops(engine, dc)?;
         total_raw += crop_data.raw_box_count;
         let ox = *x0 as f32;
         let oy = *y0 as f32;
@@ -1999,8 +2119,8 @@ fn ocr_prepared_page(
         }
     }
 
-    if let Some(ref residual) = page.residual_image {
-        let residual_data = ocr_preprocessed_image(engine, residual, mode)?;
+    if let Some(ref dc) = pc.residual {
+        let residual_data = recognize_detected_crops(engine, dc)?;
         total_raw += residual_data.raw_box_count;
         if !residual_data.full_text.trim().is_empty() {
             sections.push(residual_data.full_text.trim().to_string());
@@ -2019,13 +2139,31 @@ fn ocr_prepared_page(
     };
 
     Ok(PageOcrData {
-        width: page.width,
-        height: page.height,
+        width: pc.width,
+        height: pc.height,
         boxes: all_boxes,
         full_text: sections.join("\n\n"),
         raw_box_count: total_raw,
         mean_confidence,
     })
+}
+
+fn ocr_preprocessed_image(
+    engine: &mut OcrEngine,
+    img: &RgbImage,
+    mode: OcrMode,
+) -> Result<PageOcrData, OcrError> {
+    let dc = detect_and_orient_crops(engine, img, mode)?;
+    recognize_detected_crops(engine, &dc)
+}
+
+fn ocr_prepared_page(
+    engine: &mut OcrEngine,
+    page: &PreparedPage,
+    mode: OcrMode,
+) -> Result<PageOcrData, OcrError> {
+    let pc = prepare_page_crops(engine, page, mode)?;
+    recognize_prepared_page_crops(engine, &pc)
 }
 
 fn format_multipage_text(page_texts: Vec<String>) -> String {
@@ -2137,33 +2275,58 @@ fn run_pages_auto_fallback(
         );
     }
 
-    let (latin_pages, latin_backend, latin_profile) = run_pages_with_profile(
-        pages,
-        options.mode,
+    // Run det + cls + Latin rec in one pass and reuse the oriented crops across any fallback packs.
+    let ((latin_pages, page_crops, models_dir), latin_backend) = with_engine(
         options.gpu_mode,
         OcrLangProfile::Latin,
         options.intra_threads,
+        |engine| {
+            let mut results = Vec::with_capacity(pages.len());
+            let mut crops_all = Vec::with_capacity(pages.len());
+            for page in pages {
+                let pc = prepare_page_crops(engine, page, options.mode)?;
+                results.push(recognize_prepared_page_crops(engine, &pc)?);
+                crops_all.push(pc);
+            }
+            Ok((results, crops_all, engine.models_dir.clone()))
+        },
     )?;
     let (latin_conf, latin_kept, latin_raw) = score_pages_quality(&latin_pages);
 
-    let mut best = (latin_pages, latin_backend, latin_profile);
+    let mut best = (
+        latin_pages,
+        latin_backend,
+        OcrLangProfile::Latin.profile_id().to_string(),
+    );
     if !auto_latin_needs_fallback(&best.0, latin_conf, latin_kept, latin_raw) {
         return Ok(best);
     }
 
     let mut best_score = auto_candidate_score(&best.0, latin_conf);
-    for profile in [OcrLangProfile::Multi, OcrLangProfile::Cyrillic] {
-        if let Ok((cand_pages, cand_backend, cand_profile)) = run_pages_with_profile(
-            pages,
-            options.mode,
-            options.gpu_mode,
-            profile,
-            options.intra_threads,
-        ) {
+    for profile in [
+        OcrLangProfile::Multi,
+        OcrLangProfile::Cyrillic,
+        OcrLangProfile::Korean,
+        OcrLangProfile::Arabic,
+        OcrLangProfile::Devanagari,
+    ] {
+        let (rec_file, _) = profile.rec_and_keys();
+        if !models_dir.join(rec_file).is_file() {
+            continue;
+        }
+        if let Ok((cand_pages, cand_backend)) =
+            with_engine(options.gpu_mode, profile, options.intra_threads, |engine| {
+                let mut results = Vec::with_capacity(page_crops.len());
+                for pc in &page_crops {
+                    results.push(recognize_prepared_page_crops(engine, pc)?);
+                }
+                Ok(results)
+            })
+        {
             let (cand_conf, _, _) = score_pages_quality(&cand_pages);
             let cand_score = auto_candidate_score(&cand_pages, cand_conf);
             if cand_score > best_score {
-                best = (cand_pages, cand_backend, cand_profile);
+                best = (cand_pages, cand_backend, profile.profile_id().to_string());
                 best_score = cand_score;
             }
         }
@@ -2213,8 +2376,54 @@ pub fn run_ocr_with_lang(
     })
 }
 
-/// Decodes image bytes and runs OCR using the cached engine pool.
-pub fn ocr_image_bytes(bytes: &[u8], options: &OcrOptions) -> Result<OcrResult, OcrError> {
+fn pages_to_structured_result(
+    pages_ocr: Vec<PageOcrData>,
+    backend: String,
+    profile: String,
+    duration_ms: u64,
+) -> OcrStructuredResult {
+    let page_count = pages_ocr.len() as u32;
+    let text = format_multipage_text(pages_ocr.iter().map(|p| p.full_text.clone()).collect());
+    let pages = pages_ocr
+        .into_iter()
+        .enumerate()
+        .map(|(page_index, p)| OcrPage {
+            page_index,
+            width: p.width,
+            height: p.height,
+            text: postprocess_ocr_text(&p.full_text),
+            mean_confidence: p.mean_confidence,
+            boxes: p
+                .boxes
+                .into_iter()
+                .map(|tb| OcrBox {
+                    x0: tb.x0,
+                    y0: tb.y0,
+                    x1: tb.x1,
+                    y1: tb.y1,
+                    text: tb.text,
+                    confidence: tb.confidence,
+                })
+                .collect(),
+        })
+        .collect();
+    OcrStructuredResult {
+        summary: OcrResult {
+            text,
+            pages: page_count,
+            backend,
+            profile,
+            duration_ms,
+        },
+        pages,
+    }
+}
+
+/// Decodes image bytes and returns structured per-page/per-box OCR output.
+pub fn ocr_image_bytes_structured(
+    bytes: &[u8],
+    options: &OcrOptions,
+) -> Result<OcrStructuredResult, OcrError> {
     let start = Instant::now();
     let rgb = image::load_from_memory(bytes)
         .map_err(|e| OcrError::Image(format!("Failed to decode image bytes: {e}")))?
@@ -2225,34 +2434,92 @@ pub fn ocr_image_bytes(bytes: &[u8], options: &OcrOptions) -> Result<OcrResult, 
     };
     let prepared = vec![prepare_page(&page)];
     let (pages_ocr, backend, used_profile) = run_pages_auto_fallback(&prepared, options)?;
-    let text = format_multipage_text(pages_ocr.into_iter().map(|p| p.full_text).collect());
-
-    Ok(OcrResult {
-        text,
-        pages: 1,
+    Ok(pages_to_structured_result(
+        pages_ocr,
         backend,
-        profile: used_profile,
-        duration_ms: start.elapsed().as_millis() as u64,
-    })
+        used_profile,
+        start.elapsed().as_millis() as u64,
+    ))
+}
+
+/// Renders PDF bytes via PDFium and returns structured per-page/per-box OCR output.
+#[cfg(feature = "pdf")]
+pub fn ocr_pdf_bytes_structured(
+    pdf_bytes: &[u8],
+    options: &OcrOptions,
+) -> Result<OcrStructuredResult, OcrError> {
+    let start = Instant::now();
+    let rendered = render_pdf_bytes_with_regions(pdf_bytes, options.mode.pdf_dpi())?;
+    let prepared: Vec<PreparedPage> = rendered.iter().map(prepare_page).collect();
+    let (pages_ocr, backend, used_profile) = run_pages_auto_fallback(&prepared, options)?;
+    Ok(pages_to_structured_result(
+        pages_ocr,
+        backend,
+        used_profile,
+        start.elapsed().as_millis() as u64,
+    ))
+}
+
+/// Decodes image bytes and runs OCR using the cached engine pool.
+pub fn ocr_image_bytes(bytes: &[u8], options: &OcrOptions) -> Result<OcrResult, OcrError> {
+    Ok(ocr_image_bytes_structured(bytes, options)?.summary)
 }
 
 /// Renders PDF bytes via PDFium and runs OCR across all pages using the cached engine pool.
 #[cfg(feature = "pdf")]
 pub fn ocr_pdf_bytes(pdf_bytes: &[u8], options: &OcrOptions) -> Result<OcrResult, OcrError> {
-    let start = Instant::now();
-    let rendered = render_pdf_bytes_with_regions(pdf_bytes, options.mode.pdf_dpi())?;
-    let prepared: Vec<PreparedPage> = rendered.iter().map(prepare_page).collect();
-    let page_count = prepared.len() as u32;
-    let (pages_ocr, backend, used_profile) = run_pages_auto_fallback(&prepared, options)?;
-    let text = format_multipage_text(pages_ocr.into_iter().map(|p| p.full_text).collect());
+    Ok(ocr_pdf_bytes_structured(pdf_bytes, options)?.summary)
+}
 
-    Ok(OcrResult {
-        text,
-        pages: page_count,
-        backend,
-        profile: used_profile,
-        duration_ms: start.elapsed().as_millis() as u64,
-    })
+#[cfg(feature = "pdf")]
+fn is_win_ansi_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0000}'..='\u{007F}'
+            | '\u{00A0}'..='\u{00FF}'
+            | '€'
+            | '‚'
+            | 'ƒ'
+            | '„'
+            | '…'
+            | '†'
+            | '‡'
+            | 'ˆ'
+            | '‰'
+            | 'Š'
+            | '‹'
+            | 'Œ'
+            | 'Ž'
+            | '‘'
+            | '’'
+            | '“'
+            | '”'
+            | '•'
+            | '–'
+            | '—'
+            | '˜'
+            | '™'
+            | 'š'
+            | '›'
+            | 'œ'
+            | 'ž'
+            | 'Ÿ'
+    )
+}
+
+#[cfg(feature = "pdf")]
+fn needs_unicode_actual_text(s: &str) -> bool {
+    s.chars().any(|ch| !is_win_ansi_char(ch))
+}
+
+#[cfg(feature = "pdf")]
+fn encode_utf16be_hex_with_bom(s: &str) -> String {
+    let mut out = String::with_capacity(4 + s.len() * 4);
+    out.push_str("FEFF");
+    for u in s.encode_utf16() {
+        out.push_str(&format!("{u:04X}"));
+    }
+    out
 }
 
 #[cfg(feature = "pdf")]
@@ -2311,11 +2578,19 @@ fn build_invisible_text_stream(
         };
 
         let header = format!(
-            "/{font_name} {font_size:.2} Tf\n{tz:.1} Tz\n1 0 0 1 {px:.2} {py:.2} Tm\n("
+            "/{font_name} {font_size:.2} Tf\n{tz:.1} Tz\n1 0 0 1 {px:.2} {py:.2} Tm\n"
         );
         out.extend_from_slice(header.as_bytes());
-        out.extend_from_slice(&escaped);
-        out.extend_from_slice(b") Tj\n");
+        if needs_unicode_actual_text(&tb.text) {
+            let hex = encode_utf16be_hex_with_bom(&tb.text);
+            out.extend_from_slice(
+                format!("/Span <</ActualText <{hex}>>> BDC\n(X) Tj\nEMC\n").as_bytes(),
+            );
+        } else {
+            out.push(b'(');
+            out.extend_from_slice(&escaped);
+            out.extend_from_slice(b") Tj\n");
+        }
     }
 
     out.extend_from_slice(b"ET\nQ\n");
@@ -3309,6 +3584,15 @@ mod tests {
             OcrLangProfile::from_str("ru"),
             Ok(OcrLangProfile::Cyrillic)
         );
+        assert_eq!(OcrLangProfile::from_str("ko"), Ok(OcrLangProfile::Korean));
+        assert_eq!(
+            OcrLangProfile::from_str("arabic"),
+            Ok(OcrLangProfile::Arabic)
+        );
+        assert_eq!(
+            OcrLangProfile::from_str("hindi"),
+            Ok(OcrLangProfile::Devanagari)
+        );
         assert_eq!(OcrLangProfile::from_str("auto"), Ok(OcrLangProfile::Auto));
         assert!(matches!(
             OcrLangProfile::from_str("klingon"),
@@ -3442,5 +3726,72 @@ mod tests {
             auto_candidate_score(&real_cjk, 0.88) > auto_candidate_score(&punct_noise, 0.95),
             "meaningful CJK characters must outscore punctuation noise"
         );
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn test_ocr_searchable_pdf_unicode_layer_extracted_by_pdfium() {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let mut page_dict = Dictionary::new();
+        page_dict.set("Type", "Page");
+        page_dict.set("Parent", pages_id);
+        page_dict.set("MediaBox", vec![0.into(), 0.into(), 612.into(), 792.into()]);
+        let page_id = doc.add_object(page_dict);
+        let mut pages_dict = Dictionary::new();
+        pages_dict.set("Type", "Pages");
+        pages_dict.set("Kids", vec![page_id.into()]);
+        pages_dict.set("Count", 1i64);
+        doc.objects.insert(pages_id, Object::Dictionary(pages_dict));
+        let mut cat = Dictionary::new();
+        cat.set("Type", "Catalog");
+        cat.set("Pages", pages_id);
+        let cat_id = doc.add_object(cat);
+        doc.trailer.set("Root", cat_id);
+
+        let page_data = PageOcrData {
+            width: 1000,
+            height: 1400,
+            boxes: vec![
+                TextBox { x0: 40.0, y0: 100.0, x1: 300.0, y1: 140.0, text: "Niño español".into(), confidence: 0.99 },
+                TextBox { x0: 40.0, y0: 180.0, x1: 420.0, y1: 220.0, text: "Пневмония Ґрунтовна".into(), confidence: 0.98 },
+                TextBox { x0: 40.0, y0: 260.0, x1: 460.0, y1: 300.0, text: "营养平衡 補完食 폐렴".into(), confidence: 0.97 },
+                TextBox { x0: 40.0, y0: 340.0, x1: 360.0, y1: 380.0, text: "التوازن المائي".into(), confidence: 0.96 },
+            ],
+            full_text: String::new(),
+            raw_box_count: 4,
+            mean_confidence: 0.975,
+        };
+        apply_searchable_text_layers(&mut doc, &[page_data]).expect("apply Unicode text layer");
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("save PDF bytes");
+
+        let pdfium = ralvah_pdf::bind_pdfium().expect("bind pdfium");
+        let loaded = pdfium.load_pdf_from_byte_slice(&buf, None).unwrap();
+        let extracted = loaded.pages().get(0).unwrap().text().unwrap().all();
+        for expected in ["Niño", "Пневмония", "Ґрунтовна", "营养平衡", "補完食", "폐렴", "التوازن", "المائي"] {
+            let rev: String = expected.chars().rev().collect();
+            assert!(
+                extracted.contains(expected) || extracted.contains(&rev),
+                "expected '{expected}' in OCR searchable PDF, got: {extracted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ocr_image_bytes_structured_returns_boxes() {
+        if resolve_models_dir().is_err() {
+            return;
+        }
+        let img = RgbImage::from_pixel(320, 120, image::Rgb([255, 255, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let res = ocr_image_bytes_structured(&png, &OcrOptions::default()).unwrap();
+        assert_eq!(res.summary.pages, 1);
+        assert_eq!(res.pages.len(), 1);
+        assert_eq!(res.pages[0].width, 320);
+        assert_eq!(res.pages[0].height, 120);
     }
 }
