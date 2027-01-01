@@ -15,11 +15,21 @@ categories = ["parsing", "multimedia::images"]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
+[features]
+default = ["pdfium"]
+pdfium = ["dep:pdfium-render", "dep:base64", "dep:regex"]
+auto-pdfium = ["pdfium", "dep:ureq", "dep:flate2", "dep:tar"]
+render-pure = ["dep:hayro"]
+
 [dependencies]
-base64 = "0.22"
+base64 = { version = "0.22", optional = true }
+flate2 = { version = "1", optional = true }
+hayro = { version = "0.10", optional = true }
 image = "0.25"
 lopdf = "0.48"
-pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_7881", "image_latest", "thread_safe"] }
-regex = "1"
+pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_7881", "image_latest", "thread_safe"], optional = true }
+regex = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
+tar = { version = "0.4", optional = true }
+ureq = { version = "3", default-features = false, features = ["native-tls"], optional = true }
 uuid = { version = "1", features = ["v4"] }

@@ -1,4 +1,5 @@
 use crate::error::{PdfError, PdfResult};
+#[cfg(feature = "pdfium")]
 use crate::platform::{push_library_candidates, system_search_dirs};
 use image::{ColorType, DynamicImage, ImageEncoder, ImageFormat, Rgb, RgbImage};
 use lopdf::content::{Content, Operation};
@@ -6,18 +7,23 @@ use lopdf::{
     decode_text_string, text_string, Dictionary, Document, EncryptionState, EncryptionVersion,
     Object, ObjectId, Permissions, Stream, StringFormat,
 };
+#[cfg(feature = "pdfium")]
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+#[cfg(any(feature = "pdfium", feature = "render-pure", test))]
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+#[cfg(feature = "pdfium")]
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
-const MAX_RENDER_DIM: i32 = 6000;
-const MAX_RENDER_PIXELS: u64 = 36_000_000;
+#[cfg(any(feature = "pdfium", feature = "render-pure"))]
+pub(crate) const MAX_RENDER_DIM: i32 = 6000;
+#[cfg(any(feature = "pdfium", feature = "render-pure"))]
+pub(crate) const MAX_RENDER_PIXELS: u64 = 36_000_000;
 
 /// Split strategy for [`split_pdf`] and [`split_pdf_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,12 +120,16 @@ impl FromStr for ImageOutputFormat {
     }
 }
 
+#[cfg(feature = "pdfium")]
 static PDFIUM_PATH: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(feature = "pdfium")]
 static CUSTOM_PDFIUM_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+#[cfg(feature = "pdfium")]
 static PDFIUM_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Override the path to the PDFium dynamic library (`pdfium.dll`, `libpdfium.so`, or `libpdfium.dylib`).
 /// You may pass either the file path itself or the directory containing it.
+#[cfg(feature = "pdfium")]
 pub fn set_pdfium_path<P: AsRef<Path>>(path: P) {
     let slot = CUSTOM_PDFIUM_PATH.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = slot.lock() {
@@ -150,12 +160,14 @@ pub struct CompressResult {
     pub compressed_bytes: u64,
 }
 
+#[cfg(feature = "pdfium")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedactResult {
     pub output_path: String,
     pub redactions: usize,
 }
 
+#[cfg(feature = "pdfium")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompareResult {
     pub pages_a: u32,
@@ -179,6 +191,7 @@ pub struct MetadataInput {
 /// Locate the PDFium shared library. Checks `set_pdfium_path`, `RALVAH_PDFIUM_PATH`,
 /// executable directory, current working directory, and platform library directories
 /// (`LD_LIBRARY_PATH` / FHS paths on Linux, `DYLD_LIBRARY_PATH` / Homebrew on macOS).
+#[cfg(feature = "pdfium")]
 pub fn find_pdfium_library() -> PdfResult<PathBuf> {
     if let Some(p) = PDFIUM_PATH.get() {
         if p.is_file() {
@@ -220,6 +233,11 @@ pub fn find_pdfium_library() -> PdfResult<PathBuf> {
         }
     }
 
+    #[cfg(feature = "auto-pdfium")]
+    if let Some(cached) = crate::auto_pdfium::cached_pdfium_path() {
+        return Ok(cached);
+    }
+
     Err(PdfError::PdfiumBind(format!(
         "Could not locate PDFium library (set RALVAH_PDFIUM_PATH or call ralvah_pdf::set_pdfium_path). Searched: {}",
         candidates
@@ -230,12 +248,14 @@ pub fn find_pdfium_library() -> PdfResult<PathBuf> {
     )))
 }
 
+#[cfg(feature = "pdfium")]
 #[doc(hidden)]
 #[deprecated(note = "use find_pdfium_library instead")]
 pub fn find_pdfium_dll() -> PdfResult<PathBuf> {
     find_pdfium_library()
 }
 
+#[cfg(feature = "pdfium")]
 pub fn bind_pdfium() -> PdfResult<Pdfium> {
     let _guard = PDFIUM_INIT_LOCK
         .lock()
@@ -262,9 +282,30 @@ pub fn bind_pdfium() -> PdfResult<Pdfium> {
     match Pdfium::bind_to_system_library() {
         Ok(bindings) => Ok(Pdfium::new(bindings)),
         Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Ok(Pdfium::default()),
-        Err(e) => Err(PdfError::PdfiumBind(format!(
-            "Could not bind PDFium (set RALVAH_PDFIUM_PATH or call ralvah_pdf::set_pdfium_path): {e}"
-        ))),
+        Err(e) => {
+            #[cfg(feature = "auto-pdfium")]
+            {
+                let _ = e;
+                let downloaded = crate::auto_pdfium::ensure_pdfium_library()?;
+                return match Pdfium::bind_to_library(&downloaded) {
+                    Ok(bindings) => {
+                        let _ = PDFIUM_PATH.set(downloaded);
+                        Ok(Pdfium::new(bindings))
+                    }
+                    Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => {
+                        Ok(Pdfium::default())
+                    }
+                    Err(bind_err) => Err(PdfError::PdfiumBind(format!(
+                        "Failed to bind downloaded PDFium at {}: {bind_err}",
+                        downloaded.display()
+                    ))),
+                };
+            }
+            #[cfg(not(feature = "auto-pdfium"))]
+            Err(PdfError::PdfiumBind(format!(
+                "Could not bind PDFium (set RALVAH_PDFIUM_PATH or call ralvah_pdf::set_pdfium_path): {e}"
+            )))
+        }
     }
 }
 
@@ -1042,6 +1083,7 @@ fn ensure_trailer_id(doc: &mut Document) {
     );
 }
 
+#[cfg(feature = "pdfium")]
 fn render_page_to_rgb(page: &PdfPage<'_>, dpi: u32) -> PdfResult<RgbImage> {
     let scale = (dpi.clamp(36, 600) as f32) / 72.0;
     let mut target_w = (page.width().value * scale).round().max(16.0);
@@ -1075,6 +1117,7 @@ fn render_page_to_rgb(page: &PdfPage<'_>, dpi: u32) -> PdfResult<RgbImage> {
     Ok(composite_rgba_on_white(&dyn_img))
 }
 
+#[cfg(feature = "pdfium")]
 fn replace_page_with_image(
     doc: &mut Document,
     page_id: ObjectId,
@@ -1133,6 +1176,7 @@ pub fn pdf_info(path: impl AsRef<Path>) -> PdfResult<PdfInfo> {
         Ok(d) => d,
         Err(err) => {
             // Encrypted PDF requiring a user password still reports encrypted=true cleanly.
+            #[cfg(feature = "pdfium")]
             if let Ok(pdfium) = bind_pdfium() {
                 if let Err(pe) = pdfium.load_pdf_from_file(path, None) {
                     let msg = format!("{pe}");
@@ -1148,6 +1192,25 @@ pub fn pdf_info(path: impl AsRef<Path>) -> PdfResult<PdfInfo> {
                             file_size,
                         });
                     }
+                }
+            }
+            #[cfg(not(feature = "pdfium"))]
+            {
+                let lower = err.to_string().to_lowercase();
+                if lower.contains("decrypt")
+                    || lower.contains("encrypt")
+                    || lower.contains("password")
+                {
+                    return Ok(PdfInfo {
+                        path: path.to_string_lossy().to_string(),
+                        page_count: 0,
+                        encrypted: true,
+                        title: String::new(),
+                        author: String::new(),
+                        subject: String::new(),
+                        keywords: String::new(),
+                        file_size,
+                    });
                 }
             }
             return Err(PdfError::PdfParse(format!(
@@ -1925,6 +1988,7 @@ pub fn compress_pdf_bytes(bytes: &[u8], quality: u8, max_dpi: u32) -> PdfResult<
     }
 }
 
+#[cfg(feature = "pdfium")]
 pub fn redact_pdf(
     path: impl AsRef<Path>,
     output_path: impl AsRef<Path>,
@@ -2169,30 +2233,19 @@ pub fn repair_pdf(path: impl AsRef<Path>, output_path: impl AsRef<Path>) -> PdfR
         }
     }
 
-    // Fallback: salvage every renderable page via Pdfium into a brand-new clean PDF.
-    let mut out = Document::with_version("1.5");
-    let pages_id = out.new_object_id();
-    let mut page_ids = Vec::new();
-
+    // Fallback: salvage every renderable page into a brand-new clean PDF when a renderer is enabled.
+    #[cfg(any(feature = "pdfium", feature = "render-pure"))]
     {
-        let pdfium = bind_pdfium()?;
-        let src = pdfium.load_pdf_from_file(path, None).map_err(|e| {
-            PdfError::Pdfium(format!("Failed to salvage damaged PDF '{}': {e}", path.display()))
-        })?;
-        let count = src.pages().len();
-        if count == 0 {
+        let pages = render_pdf_pages_to_rgb(path, 150)?;
+        if pages.is_empty() {
             return Err(PdfError::PdfParse("No pages could be salvaged from PDF".to_string()));
         }
-        page_ids.reserve(count as usize);
 
-        for i in 0..count {
-            let p = src
-                .pages()
-                .get(i)
-                .map_err(|e| PdfError::Pdfium(format!("Failed to access page {}: {e}", i + 1)))?;
-            let pw = p.width().value;
-            let ph = p.height().value;
-            let rgb = render_page_to_rgb(&p, 150)?;
+        let mut out = Document::with_version("1.5");
+        let pages_id = out.new_object_id();
+        let mut page_ids = Vec::with_capacity(pages.len());
+
+        for (rgb, pw, ph) in pages {
             let jpeg = encode_jpeg(&rgb, 88)?;
             let img_id = make_jpeg_xobject(&mut out, rgb.width(), rgb.height(), jpeg);
 
@@ -2222,28 +2275,35 @@ pub fn repair_pdf(path: impl AsRef<Path>, output_path: impl AsRef<Path>) -> PdfR
             pdict.set(b"Contents", Object::Reference(cid));
             page_ids.push(out.add_object(Object::Dictionary(pdict)));
         }
-        // Drop pdfium handles before atomic write for safe in-place overwrite.
+
+        let mut pages_dict = Dictionary::new();
+        pages_dict.set(b"Type", Object::Name(b"Pages".to_vec()));
+        pages_dict.set(b"Count", Object::Integer(page_ids.len() as i64));
+        pages_dict.set(
+            b"Kids",
+            Object::Array(page_ids.iter().map(|&id| Object::Reference(id)).collect()),
+        );
+        out.objects.insert(pages_id, Object::Dictionary(pages_dict));
+
+        let mut catalog = Dictionary::new();
+        catalog.set(b"Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set(b"Pages", Object::Reference(pages_id));
+        let cat_id = out.add_object(Object::Dictionary(catalog));
+        out.trailer.set(b"Root", Object::Reference(cat_id));
+        out.renumber_objects();
+
+        save_doc_atomic(&mut out, output_path)
     }
-
-    let mut pages_dict = Dictionary::new();
-    pages_dict.set(b"Type", Object::Name(b"Pages".to_vec()));
-    pages_dict.set(b"Count", Object::Integer(page_ids.len() as i64));
-    pages_dict.set(
-        b"Kids",
-        Object::Array(page_ids.iter().map(|&id| Object::Reference(id)).collect()),
-    );
-    out.objects.insert(pages_id, Object::Dictionary(pages_dict));
-
-    let mut catalog = Dictionary::new();
-    catalog.set(b"Type", Object::Name(b"Catalog".to_vec()));
-    catalog.set(b"Pages", Object::Reference(pages_id));
-    let cat_id = out.add_object(Object::Dictionary(catalog));
-    out.trailer.set(b"Root", Object::Reference(cat_id));
-    out.renumber_objects();
-
-    save_doc_atomic(&mut out, output_path)
+    #[cfg(not(any(feature = "pdfium", feature = "render-pure")))]
+    {
+        Err(PdfError::PdfParse(
+            "Could not repair damaged PDF without a rendering backend (enable feature 'pdfium' or 'render-pure')"
+                .to_string(),
+        ))
+    }
 }
 
+#[cfg(feature = "pdfium")]
 pub fn compare_pdfs(path_a: impl AsRef<Path>, path_b: impl AsRef<Path>) -> PdfResult<CompareResult> {
     let path_a = path_a.as_ref();
     let path_b = path_b.as_ref();
@@ -2458,6 +2518,111 @@ pub fn images_to_pdf_bytes(images: &[&[u8]]) -> PdfResult<Vec<u8>> {
     save_doc_to_bytes(&mut doc)
 }
 
+/// Render all pages of a PDF file to RGB images using PDFium (when enabled and available)
+/// or pure-Rust `hayro` (`render-pure` feature). Returns `(image, width_pt, height_pt)` per page.
+#[cfg(any(feature = "pdfium", feature = "render-pure"))]
+pub fn render_pdf_pages_to_rgb(
+    path: impl AsRef<Path>,
+    dpi: u32,
+) -> PdfResult<Vec<(RgbImage, f32, f32)>> {
+    let path = path.as_ref();
+    #[cfg(feature = "pdfium")]
+    match bind_pdfium() {
+        Ok(pdfium) => {
+            let doc = pdfium.load_pdf_from_file(path, None).map_err(|e| {
+                PdfError::Pdfium(format!("Failed to open PDF '{}': {e}", path.display()))
+            })?;
+            let count = doc.pages().len();
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let p = doc.pages().get(i).map_err(|e| {
+                    PdfError::Pdfium(format!("Failed to access page {}: {e}", i + 1))
+                })?;
+                let rgb = render_page_to_rgb(&p, dpi)?;
+                out.push((rgb, p.width().value.max(1.0), p.height().value.max(1.0)));
+            }
+            return Ok(out);
+        }
+        Err(err) => {
+            #[cfg(feature = "render-pure")]
+            {
+                let _ = err;
+                return crate::pure_render::render_pdf_pages_to_rgb_pure(path, dpi);
+            }
+            #[cfg(not(feature = "render-pure"))]
+            return Err(err);
+        }
+    }
+    #[cfg(all(feature = "render-pure", not(feature = "pdfium")))]
+    crate::pure_render::render_pdf_pages_to_rgb_pure(path, dpi)
+}
+
+/// Render all pages of an in-memory PDF to RGB images using PDFium (when enabled and available)
+/// or pure-Rust `hayro` (`render-pure` feature). Returns `(image, width_pt, height_pt)` per page.
+#[cfg(any(feature = "pdfium", feature = "render-pure"))]
+pub fn render_pdf_bytes_to_rgb(
+    pdf_bytes: &[u8],
+    dpi: u32,
+) -> PdfResult<Vec<(RgbImage, f32, f32)>> {
+    #[cfg(feature = "pdfium")]
+    match bind_pdfium() {
+        Ok(pdfium) => {
+            let doc = pdfium
+                .load_pdf_from_byte_slice(pdf_bytes, None)
+                .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF bytes: {e}")))?;
+            let count = doc.pages().len();
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let p = doc.pages().get(i).map_err(|e| {
+                    PdfError::Pdfium(format!("Failed to access page {}: {e}", i + 1))
+                })?;
+                let rgb = render_page_to_rgb(&p, dpi)?;
+                out.push((rgb, p.width().value.max(1.0), p.height().value.max(1.0)));
+            }
+            return Ok(out);
+        }
+        Err(err) => {
+            #[cfg(feature = "render-pure")]
+            {
+                let _ = err;
+                return crate::pure_render::render_pdf_bytes_to_rgb_pure(pdf_bytes, dpi);
+            }
+            #[cfg(not(feature = "render-pure"))]
+            return Err(err);
+        }
+    }
+    #[cfg(all(feature = "render-pure", not(feature = "pdfium")))]
+    crate::pure_render::render_pdf_bytes_to_rgb_pure(pdf_bytes, dpi)
+}
+
+#[cfg(any(feature = "pdfium", feature = "render-pure"))]
+fn encode_rendered_page(rgb: &RgbImage, format: ImageOutputFormat) -> PdfResult<Vec<u8>> {
+    if format == ImageOutputFormat::Jpeg {
+        encode_jpeg(rgb, 90)
+    } else {
+        let mut cursor = Cursor::new(Vec::new());
+        rgb.write_to(&mut cursor, ImageFormat::Png)
+            .map_err(|e| PdfError::Image(format!("Failed to encode PNG: {e}")))?;
+        Ok(cursor.into_inner())
+    }
+}
+
+/// Rasterize all pages of an in-memory PDF into encoded PNG or JPEG byte buffers.
+#[cfg(any(feature = "pdfium", feature = "render-pure"))]
+pub fn pdf_to_images_bytes(
+    pdf_bytes: &[u8],
+    format: ImageOutputFormat,
+    dpi: u32,
+) -> PdfResult<Vec<Vec<u8>>> {
+    let pages = render_pdf_bytes_to_rgb(pdf_bytes, dpi)?;
+    let mut outputs = Vec::with_capacity(pages.len());
+    for (rgb, _, _) in pages {
+        outputs.push(encode_rendered_page(&rgb, format)?);
+    }
+    Ok(outputs)
+}
+
+#[cfg(any(feature = "pdfium", feature = "render-pure"))]
 pub fn pdf_to_images(
     path: impl AsRef<Path>,
     output_dir: impl AsRef<Path>,
@@ -2466,10 +2631,7 @@ pub fn pdf_to_images(
 ) -> PdfResult<Vec<PathBuf>> {
     let path = path.as_ref();
     let out_dir = output_dir.as_ref();
-    let pdfium = bind_pdfium()?;
-    let doc = pdfium
-        .load_pdf_from_file(path, None)
-        .map_err(|e| PdfError::Pdfium(format!("Failed to open PDF '{}': {e}", path.display())))?;
+    let pages = render_pdf_pages_to_rgb(path, dpi)?;
 
     fs::create_dir_all(out_dir).map_err(|e| {
         PdfError::Io(format!("Failed to create output directory '{}': {e}", out_dir.display()))
@@ -2479,29 +2641,19 @@ pub fn pdf_to_images(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("page");
-
     let ext = format.as_ext();
-    let count = doc.pages().len();
-    let mut outputs = Vec::with_capacity(count as usize);
+    let mut outputs = Vec::with_capacity(pages.len());
 
-    for i in 0..count {
-        let p = doc
-            .pages()
-            .get(i)
-            .map_err(|e| PdfError::Pdfium(format!("Failed to access page {}: {e}", i + 1)))?;
-        let rgb = render_page_to_rgb(&p, dpi)?;
+    for (i, (rgb, _, _)) in pages.into_iter().enumerate() {
         let out_path = out_dir.join(format!("{stem}_page_{:03}.{ext}", i + 1));
-        if format == ImageOutputFormat::Jpeg {
-            let bytes = encode_jpeg(&rgb, 90)?;
-            fs::write(&out_path, bytes)
-                .map_err(|e| PdfError::Io(format!("Failed to write JPEG {}: {e}", out_path.display())))?;
-        } else {
-            let mut cursor = Cursor::new(Vec::new());
-            rgb.write_to(&mut cursor, ImageFormat::Png)
-                .map_err(|e| PdfError::Image(format!("Failed to encode PNG: {e}")))?;
-            fs::write(&out_path, cursor.into_inner())
-                .map_err(|e| PdfError::Io(format!("Failed to write PNG {}: {e}", out_path.display())))?;
-        }
+        let bytes = encode_rendered_page(&rgb, format)?;
+        fs::write(&out_path, bytes).map_err(|e| {
+            PdfError::Io(format!(
+                "Failed to write {} {}: {e}",
+                ext.to_ascii_uppercase(),
+                out_path.display()
+            ))
+        })?;
         outputs.push(out_path);
     }
 
@@ -2892,10 +3044,13 @@ mod tests {
             &["Texto invisible OCR".into(), "Página dos OCR".into()],
         )
         .unwrap();
-        let pdfium = bind_pdfium().unwrap();
-        let odoc = pdfium.load_pdf_from_file(&ocr_out, None).unwrap();
-        let p1_text = odoc.pages().get(0).unwrap().text().unwrap().all();
-        assert!(p1_text.contains("Texto invisible OCR"));
+        #[cfg(feature = "pdfium")]
+        {
+            let pdfium = bind_pdfium().unwrap();
+            let odoc = pdfium.load_pdf_from_file(&ocr_out, None).unwrap();
+            let p1_text = odoc.pages().get(0).unwrap().text().unwrap().all();
+            assert!(p1_text.contains("Texto invisible OCR"));
+        }
 
         let _ = fs::remove_dir_all(&d);
     }
@@ -2920,8 +3075,9 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(any(feature = "pdfium", feature = "render-pure"))]
     #[test]
-    fn test_images_to_pdf_to_images_compress_compare_and_redact() {
+    fn test_images_to_pdf_to_images_and_compress() {
         let d = temp_dir();
 
         // Create a textured image so compression has meaningful work.
@@ -2949,6 +3105,14 @@ mod tests {
         let cres = compress_pdf(&img_pdf, &compressed, 50, 100).unwrap();
         assert!(cres.compressed_bytes > 0);
         assert!(cres.compressed_bytes <= cres.original_bytes);
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(feature = "pdfium")]
+    #[test]
+    fn test_compare_and_redact_pdf() {
+        let d = temp_dir();
 
         // Compare identical & differing PDFs
         let a = d.join("cmp_a.pdf");
@@ -2983,6 +3147,43 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(feature = "render-pure")]
+    #[test]
+    fn test_pure_rust_hayro_render_and_pdf_to_images() {
+        let d = temp_dir();
+        let src = d.join("hayro_src.pdf");
+        create_sample_pdf(&src, &["Hello Hayro Pure Rust"]);
+        let pdf_bytes = fs::read(&src).unwrap();
+
+        let pages = crate::pure_render::render_pdf_bytes_to_rgb_pure(&pdf_bytes, 150).unwrap();
+        assert_eq!(pages.len(), 1);
+        let (rgb, w_pt, h_pt) = &pages[0];
+        assert!((w_pt - 595.28).abs() < 1.0 && (h_pt - 841.89).abs() < 1.0);
+        assert!(
+            (rgb.width() as i32 - 1240).abs() <= 4 && (rgb.height() as i32 - 1754).abs() <= 4,
+            "unexpected dimensions: {}x{}",
+            rgb.width(),
+            rgb.height()
+        );
+        assert_eq!(*rgb.get_pixel(0, 0), Rgb([255, 255, 255]));
+        let dark_pixels = rgb
+            .pixels()
+            .filter(|p| p[0] < 100 && p[1] < 100 && p[2] < 100)
+            .count();
+        assert!(dark_pixels > 50, "expected rendered dark text pixels, got {dark_pixels}");
+
+        let encoded = pdf_to_images_bytes(&pdf_bytes, ImageOutputFormat::Png, 96).unwrap();
+        assert_eq!(encoded.len(), 1);
+        assert!(encoded[0].starts_with(b"\x89PNG"));
+
+        let out_dir = d.join("out_imgs");
+        let files = pdf_to_images(&src, &out_dir, ImageOutputFormat::Jpeg, 96).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].is_file());
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn test_compress_pdf_is_monotonic() {
         let d = temp_dir();
@@ -3011,6 +3212,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(feature = "pdfium")]
     #[test]
     fn test_searchable_pdf_unicode_actual_text_extracted_by_pdfium() {
         let d = temp_dir();

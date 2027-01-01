@@ -1,8 +1,8 @@
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -10,10 +10,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use image::imageops::FilterType;
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 use image::{DynamicImage, ImageFormat};
 use image::{GenericImageView, RgbImage};
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use ndarray::Array4;
 use ort::environment::Environment;
@@ -81,7 +81,7 @@ impl OcrMode {
         }
     }
 
-    #[cfg(feature = "pdf")]
+    #[cfg(any(feature = "pdf", feature = "pdf-pure"))]
     fn pdf_dpi(self) -> f32 {
         match self {
             Self::Precise => 220.0,
@@ -258,9 +258,9 @@ struct TextBox {
 }
 
 struct PageOcrData {
-    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "pdf", feature = "pdf-pure")), allow(dead_code))]
     width: u32,
-    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "pdf", feature = "pdf-pure")), allow(dead_code))]
     height: u32,
     boxes: Vec<TextBox>,
     full_text: String,
@@ -342,8 +342,8 @@ impl OcrEngine {
         self.ocr_image(&img, mode)
     }
 
-    /// Renders PDF bytes via PDFium and runs OCR across all pages.
-    #[cfg(feature = "pdf")]
+    /// Renders PDF bytes (via PDFium or pure-Rust `hayro` with `pdf-pure`) and runs OCR across all pages.
+    #[cfg(any(feature = "pdf", feature = "pdf-pure"))]
     pub fn ocr_pdf_bytes(&mut self, pdf_bytes: &[u8], mode: OcrMode) -> Result<OcrResult, OcrError> {
         let start = Instant::now();
         let rendered = render_pdf_bytes_with_regions(pdf_bytes, mode.pdf_dpi())?;
@@ -909,25 +909,88 @@ fn render_pdf_doc_with_regions(
     Ok(pages)
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn render_pdf_pages_with_regions(path: &Path, dpi: f32) -> Result<Vec<RenderedPdfPage>, OcrError> {
-    let pdfium = ralvah_pdf::bind_pdfium()?;
-    let document = pdfium
-        .load_pdf_from_file(path, None)
-        .map_err(|e| OcrError::Pdf(format!("Failed to open PDF {}: {e}", path.display())))?;
-    render_pdf_doc_with_regions(&document, dpi)
+    #[cfg(feature = "pdf")]
+    match ralvah_pdf::bind_pdfium() {
+        Ok(pdfium) => {
+            let document = pdfium.load_pdf_from_file(path, None).map_err(|e| {
+                OcrError::Pdf(format!("Failed to open PDF {}: {e}", path.display()))
+            })?;
+            return render_pdf_doc_with_regions(&document, dpi);
+        }
+        Err(err) => {
+            #[cfg(feature = "pdf-pure")]
+            {
+                let _ = err;
+                let rendered = ralvah_pdf::render_pdf_pages_to_rgb(path, dpi.round().max(36.0) as u32)?;
+                return Ok(rendered
+                    .into_iter()
+                    .map(|(image, _, _)| RenderedPdfPage {
+                        image,
+                        image_regions: Vec::new(),
+                    })
+                    .collect());
+            }
+            #[cfg(not(feature = "pdf-pure"))]
+            return Err(err.into());
+        }
+    }
+    #[cfg(all(feature = "pdf-pure", not(feature = "pdf")))]
+    {
+        let rendered = ralvah_pdf::render_pdf_pages_to_rgb(path, dpi.round().max(36.0) as u32)?;
+        Ok(rendered
+            .into_iter()
+            .map(|(image, _, _)| RenderedPdfPage {
+                image,
+                image_regions: Vec::new(),
+            })
+            .collect())
+    }
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn render_pdf_bytes_with_regions(
     pdf_bytes: &[u8],
     dpi: f32,
 ) -> Result<Vec<RenderedPdfPage>, OcrError> {
-    let pdfium = ralvah_pdf::bind_pdfium()?;
-    let document = pdfium
-        .load_pdf_from_byte_slice(pdf_bytes, None)
-        .map_err(|e| OcrError::Pdf(format!("Failed to open PDF bytes: {e}")))?;
-    render_pdf_doc_with_regions(&document, dpi)
+    #[cfg(feature = "pdf")]
+    match ralvah_pdf::bind_pdfium() {
+        Ok(pdfium) => {
+            let document = pdfium
+                .load_pdf_from_byte_slice(pdf_bytes, None)
+                .map_err(|e| OcrError::Pdf(format!("Failed to open PDF bytes: {e}")))?;
+            return render_pdf_doc_with_regions(&document, dpi);
+        }
+        Err(err) => {
+            #[cfg(feature = "pdf-pure")]
+            {
+                let _ = err;
+                let rendered =
+                    ralvah_pdf::render_pdf_bytes_to_rgb(pdf_bytes, dpi.round().max(36.0) as u32)?;
+                return Ok(rendered
+                    .into_iter()
+                    .map(|(image, _, _)| RenderedPdfPage {
+                        image,
+                        image_regions: Vec::new(),
+                    })
+                    .collect());
+            }
+            #[cfg(not(feature = "pdf-pure"))]
+            return Err(err.into());
+        }
+    }
+    #[cfg(all(feature = "pdf-pure", not(feature = "pdf")))]
+    {
+        let rendered = ralvah_pdf::render_pdf_bytes_to_rgb(pdf_bytes, dpi.round().max(36.0) as u32)?;
+        Ok(rendered
+            .into_iter()
+            .map(|(image, _, _)| RenderedPdfPage {
+                image,
+                image_regions: Vec::new(),
+            })
+            .collect())
+    }
 }
 
 fn load_input_pages(path: &Path, mode: OcrMode) -> Result<Vec<RenderedPdfPage>, OcrError> {
@@ -938,11 +1001,11 @@ fn load_input_pages(path: &Path, mode: OcrMode) -> Result<Vec<RenderedPdfPage>, 
         )));
     }
     if is_pdf_path(path) {
-        #[cfg(feature = "pdf")]
+        #[cfg(any(feature = "pdf", feature = "pdf-pure"))]
         {
             render_pdf_pages_with_regions(path, mode.pdf_dpi())
         }
-        #[cfg(not(feature = "pdf"))]
+        #[cfg(not(any(feature = "pdf", feature = "pdf-pure")))]
         {
             let _ = mode;
             Err(OcrError::FeatureDisabled("pdf"))
@@ -2442,8 +2505,8 @@ pub fn ocr_image_bytes_structured(
     ))
 }
 
-/// Renders PDF bytes via PDFium and returns structured per-page/per-box OCR output.
-#[cfg(feature = "pdf")]
+/// Renders PDF bytes and returns structured per-page/per-box OCR output.
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 pub fn ocr_pdf_bytes_structured(
     pdf_bytes: &[u8],
     options: &OcrOptions,
@@ -2465,13 +2528,13 @@ pub fn ocr_image_bytes(bytes: &[u8], options: &OcrOptions) -> Result<OcrResult, 
     Ok(ocr_image_bytes_structured(bytes, options)?.summary)
 }
 
-/// Renders PDF bytes via PDFium and runs OCR across all pages using the cached engine pool.
-#[cfg(feature = "pdf")]
+/// Renders PDF bytes and runs OCR across all pages using the cached engine pool.
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 pub fn ocr_pdf_bytes(pdf_bytes: &[u8], options: &OcrOptions) -> Result<OcrResult, OcrError> {
     Ok(ocr_pdf_bytes_structured(pdf_bytes, options)?.summary)
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn is_win_ansi_char(ch: char) -> bool {
     matches!(
         ch,
@@ -2507,12 +2570,12 @@ fn is_win_ansi_char(ch: char) -> bool {
     )
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn needs_unicode_actual_text(s: &str) -> bool {
     s.chars().any(|ch| !is_win_ansi_char(ch))
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn encode_utf16be_hex_with_bom(s: &str) -> String {
     let mut out = String::with_capacity(4 + s.len() * 4);
     out.push_str("FEFF");
@@ -2522,7 +2585,7 @@ fn encode_utf16be_hex_with_bom(s: &str) -> String {
     out
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn pdf_escape_winansi(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     for ch in text.chars() {
@@ -2538,7 +2601,7 @@ fn pdf_escape_winansi(text: &str) -> Vec<u8> {
     out
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn build_invisible_text_stream(
     boxes: &[TextBox],
     img_w: u32,
@@ -2597,7 +2660,7 @@ fn build_invisible_text_stream(
     out
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn ensure_helvetica_font(doc: &mut Document, page_id: ObjectId) -> Result<String, OcrError> {
     let font_name = "RalvahOcrF1";
     let mut font_dict = Dictionary::new();
@@ -2690,7 +2753,7 @@ fn ensure_helvetica_font(doc: &mut Document, page_id: ObjectId) -> Result<String
     Ok(font_name.to_string())
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn insert_font_into_resources(
     doc: &mut Document,
     res_dict: &mut Dictionary,
@@ -2718,7 +2781,7 @@ fn insert_font_into_resources(
     Ok(())
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn parse_pdf_rect(arr: &[Object]) -> Option<[f32; 4]> {
     if arr.len() < 4 {
         return None;
@@ -2733,7 +2796,7 @@ fn parse_pdf_rect(arr: &[Object]) -> Option<[f32; 4]> {
     Some([num(&arr[0]), num(&arr[1]), num(&arr[2]), num(&arr[3])])
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn find_inherited_box(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<[f32; 4]> {
     let mut current = Some(page_id);
     while let Some(id) = current {
@@ -2760,14 +2823,14 @@ fn find_inherited_box(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<[
     None
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn get_page_crop_or_mediabox(doc: &Document, page_id: ObjectId) -> [f32; 4] {
     find_inherited_box(doc, page_id, b"CropBox")
         .or_else(|| find_inherited_box(doc, page_id, b"MediaBox"))
         .unwrap_or([0.0, 0.0, 612.0, 792.0])
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn save_image_as_searchable_pdf(
     img: &RgbImage,
     page_data: &PageOcrData,
@@ -2858,7 +2921,7 @@ fn save_image_as_searchable_pdf(
     Ok(())
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 fn apply_searchable_text_layers(
     doc: &mut Document,
     pages_ocr: &[PageOcrData],
@@ -2891,7 +2954,7 @@ fn apply_searchable_text_layers(
 }
 
 /// Generates a searchable PDF (invisible WinAnsi text layer) from an image or PDF using Latin OCR.
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 pub fn save_searchable_pdf(
     path: impl AsRef<Path>,
     output_path: impl AsRef<Path>,
@@ -2902,7 +2965,7 @@ pub fn save_searchable_pdf(
 }
 
 /// Generates a searchable PDF (invisible WinAnsi text layer) from an image or PDF.
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 pub fn save_searchable_pdf_with_lang(
     path: impl AsRef<Path>,
     output_path: impl AsRef<Path>,
@@ -2950,7 +3013,7 @@ pub fn save_searchable_pdf_with_lang(
 }
 
 /// Adds an invisible searchable WinAnsi OCR text layer to PDF bytes in memory.
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 pub fn searchable_pdf_bytes(pdf_bytes: &[u8], options: &OcrOptions) -> Result<Vec<u8>, OcrError> {
     let rendered = render_pdf_bytes_with_regions(pdf_bytes, options.mode.pdf_dpi())?;
     let prepared: Vec<PreparedPage> = rendered.iter().map(prepare_page).collect();
@@ -3001,7 +3064,7 @@ pub fn batch_ocr_folder_with_lang(
             if !p.is_file() {
                 return false;
             }
-            #[cfg(feature = "pdf")]
+            #[cfg(any(feature = "pdf", feature = "pdf-pure"))]
             if is_pdf_path(p) {
                 return true;
             }
@@ -3551,7 +3614,7 @@ mod tests {
         assert!(p2.contains("TWO") || p2.contains("CARD"), "Image 2 text missing: {p2:?}");
     }
 
-    #[cfg(not(feature = "pdf"))]
+    #[cfg(not(any(feature = "pdf", feature = "pdf-pure")))]
     #[test]
     fn test_pdf_input_requires_pdf_feature() {
         let tmp = std::env::temp_dir().join(format!("ralvah_no_pdf_{}.pdf", uuid::Uuid::new_v4()));
@@ -3776,6 +3839,39 @@ mod tests {
                 "expected '{expected}' in OCR searchable PDF, got: {extracted:?}"
             );
         }
+    }
+
+    #[cfg(all(feature = "pdf-pure", not(feature = "pdf")))]
+    #[test]
+    fn test_pdf_pure_ocr_and_searchable_pdf_without_pdfium() {
+        let tmp = std::env::temp_dir().join(format!("ralvah_ocr_pure_{}.pdf", uuid::Uuid::new_v4()));
+        ralvah_pdf::ops::create_sample_pdf(&tmp, &["HOLA MUNDO PURE RUST 2026"]);
+        let pdf_bytes = std::fs::read(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let rendered = render_pdf_bytes_with_regions(&pdf_bytes, 150.0).expect("render with hayro");
+        assert_eq!(rendered.len(), 1);
+        assert!(rendered[0].image_regions.is_empty());
+        assert!(rendered[0].image.width() > 500 && rendered[0].image.height() > 500);
+
+        if resolve_models_dir().is_err() {
+            return;
+        }
+        let opts = OcrOptions {
+            mode: OcrMode::Flash,
+            gpu_mode: GpuMode::Cpu,
+            lang: OcrLangProfile::Latin,
+            ..Default::default()
+        };
+        let res = ocr_pdf_bytes(&pdf_bytes, &opts).expect("ocr_pdf_bytes pure");
+        let upper = res.text.to_uppercase();
+        assert!(
+            upper.contains("HOLA") || upper.contains("PURE"),
+            "expected recognized text in pdf-pure mode, got: {:?}",
+            res.text
+        );
+        let searchable = searchable_pdf_bytes(&pdf_bytes, &opts).expect("searchable_pdf_bytes pure");
+        assert!(searchable.starts_with(b"%PDF-"));
     }
 
     #[test]

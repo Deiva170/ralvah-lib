@@ -44,7 +44,7 @@ impl From<std::io::Error> for OcrError {
     }
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(any(feature = "pdf", feature = "pdf-pure"))]
 impl From<ralvah_pdf::PdfError> for OcrError {
     fn from(err: ralvah_pdf::PdfError) -> Self {
         Self::Pdf(err.to_string())

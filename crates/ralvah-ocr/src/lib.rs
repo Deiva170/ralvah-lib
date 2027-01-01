@@ -10,6 +10,7 @@
 //!
 //! ## Cargo Features
 //! - `pdf` *(default)*: PDF input rendering, multi-image page separation, and searchable PDF output (via `ralvah-pdf`, `pdfium-render`, and `lopdf`)
+//! - `pdf-pure`: pure-Rust PDF rendering (via `ralvah-pdf/render-pure` / `hayro`) and searchable PDF output (via `lopdf`) with zero C/C++ PDFium binaries
 //! - `directml`: optional **DirectML GPU** acceleration on Windows (opt-in so Linux/macOS build out of the box)
 //! - `cuda`: optional **CUDA GPU** acceleration (`ort/cuda`)
 //! - `openvino`: optional **OpenVINO** acceleration (`ort/openvino`)

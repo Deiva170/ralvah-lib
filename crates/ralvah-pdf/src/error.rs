@@ -22,6 +22,8 @@ pub enum PdfError {
     PdfiumBind(String),
     /// Runtime error reported by PDFium.
     Pdfium(String),
+    /// Runtime error reported by the pure-Rust PDF renderer.
+    Render(String),
     /// Image decoding or encoding failure.
     Image(String),
 }
@@ -37,6 +39,7 @@ impl fmt::Display for PdfError {
             | Self::InvalidArgument(msg)
             | Self::PdfiumBind(msg)
             | Self::Pdfium(msg)
+            | Self::Render(msg)
             | Self::Image(msg) => f.write_str(msg),
             Self::PageOutOfBounds { page, total } => {
                 write!(f, "Page {page} is out of bounds (1..={total})")
