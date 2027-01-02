@@ -44,8 +44,6 @@ jobs:
         run: |
           cargo test -p ralvah-pdf --no-default-features
           cargo test -p ralvah-pdf --no-default-features --features render-pure
-          cargo test -p ralvah-pdf --lib tools::tests
-          cargo test -p ralvah-pdf --lib print::tests
           cargo test -p ralvah-pdf --lib platform::tests
           cargo test -p ralvah-pdf --lib ops::tests::test_merge_split_rotate_organize_crop
           cargo test -p ralvah-pdf --lib ops::tests::test_protect_and_unlock_pdf

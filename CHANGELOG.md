@@ -2,6 +2,12 @@
 
 All notable changes to `ralvah-lib` (`ralvah-pdf`, `ralvah-ocr`, and `ralvah-office`) are documented in this file.
 
+## [0.3.1] - 2027-01-02
+
+### Fixed
+- **CI (`.github/workflows/ci.yml`):** removed the two redundant default-feature commands (`cargo test -p ralvah-pdf --lib tools::tests` and `print::tests`) from the asset-free `check` job (`ubuntu-latest` / `windows-latest`), which does not install `libpdfium`. In `v0.3.0`, that caused `print::tests::test_auto_crop_reduces_white_margins` to fail with `PdfiumBind` even though the exact same tests already run via `hayro` (`--no-default-features --features render-pure`) in the same job and via `libpdfium.so` in `ubuntu-pdfium`.
+- Workspace and internal crate versions bumped to `0.3.1` with no runtime behavior or API changes from `0.3.0`.
+
 ## [0.3.0] - 2027-01-02
 
 ### Added
