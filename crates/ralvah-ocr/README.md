@@ -23,15 +23,15 @@ Native Rust multilingual **PP-OCRv5 / PP-OCRv6** OCR engine extracted from **RAl
 
 For autonomous image-only OCR (CPU, zero PDF deps):
 ```toml
-ralvah-ocr = { version = "0.2", default-features = false }
+ralvah-ocr = { version = "0.3", default-features = false }
 ```
 For Windows with DirectML GPU + PDF support:
 ```toml
-ralvah-ocr = { version = "0.2", features = ["directml"] }
+ralvah-ocr = { version = "0.3", features = ["directml"] }
 ```
 For Linux servers with CUDA + dynamic ONNX Runtime:
 ```toml
-ralvah-ocr = { version = "0.2", features = ["cuda", "load-dynamic"] }
+ralvah-ocr = { version = "0.3", features = ["cuda", "load-dynamic"] }
 ```
 
 > **0.1.x compatibility:** `0.1.x` `PP-OCRv5`-only model directories, functions, language strings, and serialized `OcrPage` JSON (without `regions`/`tables`) continue to work unchanged. When constructing `OcrOptions` as a struct literal, include `..Default::default()` (or use `.with_model_version(...)` / `.with_layout_mode(...)`).

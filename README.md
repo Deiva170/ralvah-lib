@@ -23,7 +23,7 @@ You can also mix individual features, e.g. `ralvah-pdf` with `["auto-pdfium"]` (
 ## Linux / Headless Server Setup
 
 - **PDFium (`ralvah-pdf` / `ralvah-ocr --features pdf` / `ralvah-office --features pdf-import`):** install `libpdfium.so` (`chromium/7881`+ ABI) in `/usr/local/lib` or `/usr/lib/x86_64-linux-gnu`, add its dir to `LD_LIBRARY_PATH`, or set `RALVAH_PDFIUM_PATH`.
-- **ONNX Runtime (`ralvah-ocr`):** default builds use CPU and work out of the box on Linux/macOS; enable `cuda`/`openvino` for GPU or `load-dynamic` in air-gapped Docker builds. Point `RALVAH_MODELS_DIR` to the downloaded PP-OCRv5 directory (requires `det` + `cls` + at least one language pack).
+- **ONNX Runtime (`ralvah-ocr`):** default builds use CPU and work out of the box on Linux/macOS; enable `cuda`/`openvino` for GPU or `load-dynamic` in air-gapped Docker builds. Point `RALVAH_MODELS_DIR` to the downloaded PP-OCRv5 / PP-OCRv6 directory (requires `det` + `cls` + at least one language pack, or a PP-OCRv6 pack).
 - **Fonts (`ralvah-office --features pdf-export`):** install `fonts-liberation`, `fonts-dejavu-core`, `fonts-crosextra-carlito`, `fonts-crosextra-caladea`, or pass `RALVAH_FONTS_DIR="/app/fonts:/extra/fonts"` (OS PATH separator `:` / `;` and commas are supported).
 - **In-memory APIs (`Ralvah-Headless`):** all three crates expose byte-slice APIs (`*_bytes`), typed errors (`PdfError` / `OcrError` / `OfficeError`), and an owned `ralvah_ocr::OcrEngine` for concurrent server worker pools.
 
@@ -65,10 +65,12 @@ cargo run --release -p ralvah-office --example fidelity_bench -- <docs_dir> [out
 .\scripts\run_fidelity_bench.ps1 -DocsDir <docs_dir> [-OutDir <out_dir>] [-PdfiumPath <dll>] [-ModelsDir <dir>] [-RunOcr]
 ```
 
-## Upgrading from 0.1.x to 0.2.0
+## Upgrading from 0.1.x / 0.2.x to 0.3.0
 
-- **`ralvah-pdf`** and **`ralvah-office`**: 100% drop-in compatible with `0.1.x` (no breaking API or feature changes).
-- **`ralvah-ocr`**: all `0.1.x` functions (`run_ocr*`, `ocr_pdf_bytes`, `ocr_image_bytes`, `searchable_pdf_bytes`), language strings (`latin`, `multi`, `cyrillic`, `auto`), `PP-OCRv5`-only model directories, and `OcrPage` JSON payloads (new `regions`/`tables` fields use `#[serde(default)]`) remain compatible. Only exhaustive struct literals for `OcrOptions` or `OcrPage` written without `..Default::default()` need to add `..Default::default()` (or use `.with_model_version(...)` / `.with_layout_mode(...)` builders).
+- **From `0.2.x` to `0.3.0`:** 100% drop-in compatible across all three crates. `ralvah-pdf` only adds new pure-Rust modules/functions (`tools` and `print`); `ralvah-ocr` and `ralvah-office` have no API or runtime changes from `0.2.1`.
+- **From `0.1.x` to `0.3.0`:**
+  - **`ralvah-pdf`** and **`ralvah-office`**: 100% drop-in compatible with `0.1.x` (no breaking API or feature changes).
+  - **`ralvah-ocr`**: all `0.1.x` functions (`run_ocr*`, `ocr_pdf_bytes`, `ocr_image_bytes`, `searchable_pdf_bytes`), language strings (`latin`, `multi`, `cyrillic`, `auto`), `PP-OCRv5`-only model directories, and `OcrPage` JSON payloads (new `regions`/`tables` fields use `#[serde(default)]`) remain compatible. Only exhaustive struct literals for `OcrOptions` or `OcrPage` written without `..Default::default()` need to add `..Default::default()` (or use `.with_model_version(...)` / `.with_layout_mode(...)` builders).
 
 See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
 

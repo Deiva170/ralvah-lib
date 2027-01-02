@@ -14,11 +14,11 @@
 
 For Office read/write only (zero PDF dependencies):
 ```toml
-ralvah-office = { version = "0.2", default-features = false }
+ralvah-office = { version = "0.3", default-features = false }
 ```
 For Office read/write + pure-Rust Office/HTML → PDF without PDFium/`ralvah-pdf`:
 ```toml
-ralvah-office = { version = "0.2", default-features = false, features = ["pdf-export"] }
+ralvah-office = { version = "0.3", default-features = false, features = ["pdf-export"] }
 ```
 
 ## Headless Linux Fonts
