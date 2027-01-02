@@ -54,6 +54,10 @@ jobs:
           cargo test -p ralvah-ocr --lib test_preprocess_deskew_and_shadow_cleanup
           cargo test -p ralvah-ocr --lib test_xy_cut_separates_side_by_side_blocks
           cargo test -p ralvah-ocr --lib test_enum_from_str
+          cargo test -p ralvah-ocr --lib test_model_version_from_str
+          cargo test -p ralvah-ocr --lib test_v6_model_resolution_and_ctc_logit_softmax
+          cargo test -p ralvah-ocr --lib test_v6_weak_box_and_v5_rescue_predicates
+          cargo test -p ralvah-ocr --lib layout_neural::tests
           cargo test -p ralvah-ocr --lib test_load_keys_ignores_trailing_newline
           cargo test -p ralvah-ocr --lib test_sort_regions_non_transitive_sidebar_and_stacked_blocks
           cargo test -p ralvah-ocr --lib test_indirect_font_dict_and_cropbox_preference

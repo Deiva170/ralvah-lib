@@ -2377,14 +2377,34 @@ fn detect_and_orient_crops(
     })
 }
 
-fn recognize_detected_crops(
+const V5_EXTRA_FALLBACK_PROFILES: &[OcrLangProfile] = &[
+    OcrLangProfile::Cyrillic,
+    OcrLangProfile::Korean,
+    OcrLangProfile::Arabic,
+    OcrLangProfile::Devanagari,
+];
+
+fn is_weak_v6_box(text: &str, confidence: f32) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || confidence < 0.72 {
+        return true;
+    }
+    if trimmed.contains('\u{FFFD}') || trimmed.contains('□') {
+        return true;
+    }
+    trimmed.chars().filter(|c| c.is_alphanumeric()).count() == 0
+}
+
+fn is_meaningful_v5_rescue(text: &str, confidence: f32) -> bool {
+    confidence >= 0.70 && text.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+}
+
+fn recognize_crops_raw(
     engine: &mut OcrEngine,
     dc: &DetectedCrops,
-) -> Result<PageOcrData, OcrError> {
-    let mut recognized = Vec::new();
-    let mut conf_sum = 0.0_f32;
-
-    for (dbox, oriented) in &dc.crops {
+) -> Result<Vec<(usize, String, f32)>, OcrError> {
+    let mut out = Vec::with_capacity(dc.crops.len());
+    for (idx, (_dbox, oriented)) in dc.crops.iter().enumerate() {
         let (text, confidence) =
             match recognize_crop(&mut engine.rec, engine.rec_height, &engine.keys, oriented) {
                 Ok(r) => r,
@@ -2400,27 +2420,42 @@ fn recognize_detected_crops(
                 }
                 Err(e) => return Err(e),
             };
-        let trimmed = text.trim().to_string();
+        out.push((idx, text.trim().to_string(), confidence));
+    }
+    Ok(out)
+}
 
-        if !trimmed.is_empty() && confidence >= REC_CONF_THRESH {
-            conf_sum += confidence;
+fn raw_recs_to_text_boxes(dc: &DetectedCrops, raw: &[(usize, String, f32)]) -> (Vec<TextBox>, f32) {
+    let mut recognized = Vec::new();
+    let mut conf_sum = 0.0_f32;
+    for (idx, text, confidence) in raw {
+        if !text.is_empty() && *confidence >= REC_CONF_THRESH {
+            let dbox = &dc.crops[*idx].0;
+            conf_sum += *confidence;
             recognized.push(TextBox {
                 x0: dbox.x0,
                 y0: dbox.y0,
                 x1: dbox.x1,
                 y1: dbox.y1,
-                text: trimmed,
-                confidence,
+                text: text.clone(),
+                confidence: *confidence,
             });
         }
     }
-
     let mean_confidence = if recognized.is_empty() {
         0.0
     } else {
         conf_sum / recognized.len() as f32
     };
+    (recognized, mean_confidence)
+}
 
+fn finalize_detected_crops(
+    engine: &mut OcrEngine,
+    dc: &DetectedCrops,
+    recognized: Vec<TextBox>,
+    mean_confidence: f32,
+) -> PageOcrData {
     if let (Some(ref mut layout_sess), Some(ref page_img)) = (&mut engine.doc_layout, &dc.page_img)
     {
         if let Ok(env) = get_ort_env() {
@@ -2434,7 +2469,7 @@ fn recognize_detected_crops(
                         Some(env),
                         engine.intra_threads,
                     );
-                    return Ok(PageOcrData {
+                    return PageOcrData {
                         width: dc.width,
                         height: dc.height,
                         boxes: ordered,
@@ -2443,14 +2478,14 @@ fn recognize_detected_crops(
                         mean_confidence,
                         regions,
                         tables,
-                    });
+                    };
                 }
             }
         }
     }
 
     let (ordered, raw_text) = sort_and_format_boxes(recognized);
-    Ok(PageOcrData {
+    PageOcrData {
         width: dc.width,
         height: dc.height,
         boxes: ordered,
@@ -2459,7 +2494,16 @@ fn recognize_detected_crops(
         mean_confidence,
         regions: Vec::new(),
         tables: Vec::new(),
-    })
+    }
+}
+
+fn recognize_detected_crops(
+    engine: &mut OcrEngine,
+    dc: &DetectedCrops,
+) -> Result<PageOcrData, OcrError> {
+    let raw = recognize_crops_raw(engine, dc)?;
+    let (recognized, mean_confidence) = raw_recs_to_text_boxes(dc, &raw);
+    Ok(finalize_detected_crops(engine, dc, recognized, mean_confidence))
 }
 
 fn prepare_page_crops(
@@ -2703,19 +2747,195 @@ fn run_pages_auto_fallback(
         );
     }
 
-    // If unified PP-OCRv6 is installed in Auto mode, run a single unified multilingual pass.
+    // If unified PP-OCRv6 is installed in Auto mode, run a single unified pass with optional
+    // fallback/rescue from installed PP-OCRv5 extra script packs (Cyrillic/Korean/Arabic/Devanagari).
     if options.model_version == OcrModelVersion::Auto {
         if let Ok(dir) = resolve_models_dir() {
             if find_v6_models(&dir).is_some() {
-                return run_pages_with_profile(
-                    pages,
-                    options.mode,
+                let (
+                    (mut v6_pages, page_crops, mut raw_per_page, models_dir, v6_profile_id),
+                    v6_backend,
+                ) = with_engine(
                     options.gpu_mode,
                     OcrLangProfile::Auto,
                     options.intra_threads,
                     OcrModelVersion::V6,
                     options.layout_mode,
-                );
+                    |engine| {
+                        let mut results = Vec::with_capacity(pages.len());
+                        let mut crops_all = Vec::with_capacity(pages.len());
+                        let mut raw_all: Vec<Option<Vec<(usize, String, f32)>>> =
+                            Vec::with_capacity(pages.len());
+                        for page in pages {
+                            let pc = prepare_page_crops(engine, page, options.mode)?;
+                            if let Some(ref dc) = pc.full {
+                                let raw = recognize_crops_raw(engine, dc)?;
+                                let (recognized, mean_conf) = raw_recs_to_text_boxes(dc, &raw);
+                                results.push(finalize_detected_crops(
+                                    engine, dc, recognized, mean_conf,
+                                ));
+                                raw_all.push(Some(raw));
+                            } else {
+                                results.push(recognize_prepared_page_crops(engine, &pc)?);
+                                raw_all.push(None);
+                            }
+                            crops_all.push(pc);
+                        }
+                        Ok((
+                            results,
+                            crops_all,
+                            raw_all,
+                            engine.models_dir.clone(),
+                            engine.profile_id.clone(),
+                        ))
+                    },
+                )?;
+
+                let extra_v5_packs: Vec<OcrLangProfile> = if models_dir.join(DET_MODEL_FILE).is_file()
+                {
+                    V5_EXTRA_FALLBACK_PROFILES
+                        .iter()
+                        .copied()
+                        .filter(|p| {
+                            let (rec_file, keys_file) = p.rec_and_keys();
+                            models_dir.join(rec_file).is_file()
+                                && models_dir.join(keys_file).is_file()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                if extra_v5_packs.is_empty() {
+                    return Ok((v6_pages, v6_backend, v6_profile_id));
+                }
+
+                let (v6_conf, v6_kept, v6_raw) = score_pages_quality(&v6_pages);
+                if auto_latin_needs_fallback(&v6_pages, v6_conf, v6_kept, v6_raw) {
+                    let mut best_score = auto_candidate_score(&v6_pages, v6_conf);
+                    let mut best = (v6_pages, v6_backend, v6_profile_id);
+                    for profile in extra_v5_packs {
+                        if let Ok((cand_pages, cand_backend)) = with_engine(
+                            options.gpu_mode,
+                            profile,
+                            options.intra_threads,
+                            OcrModelVersion::V5,
+                            options.layout_mode,
+                            |engine| {
+                                let mut results = Vec::with_capacity(page_crops.len());
+                                for pc in &page_crops {
+                                    results.push(recognize_prepared_page_crops(engine, pc)?);
+                                }
+                                Ok(results)
+                            },
+                        ) {
+                            let (cand_conf, _, _) = score_pages_quality(&cand_pages);
+                            let cand_score = auto_candidate_score(&cand_pages, cand_conf);
+                            if cand_score > best_score {
+                                best = (cand_pages, cand_backend, profile.profile_id().to_string());
+                                best_score = cand_score;
+                            }
+                        }
+                    }
+                    return Ok(best);
+                }
+
+                // Mixed-page per-crop rescue: only re-run weak v6 boxes through installed v5 script packs.
+                let mut weak_targets: Vec<(usize, usize)> = Vec::new();
+                for (pi, raw_opt) in raw_per_page.iter().enumerate() {
+                    if let Some(raw) = raw_opt {
+                        for (ci, text, conf) in raw {
+                            if is_weak_v6_box(text, *conf) {
+                                weak_targets.push((pi, *ci));
+                            }
+                        }
+                    }
+                }
+                if weak_targets.is_empty() {
+                    return Ok((v6_pages, v6_backend, v6_profile_id));
+                }
+
+                let mut best_rescues: HashMap<(usize, usize), (String, f32, f32)> = HashMap::new();
+                for profile in extra_v5_packs {
+                    let _ = with_engine(
+                        options.gpu_mode,
+                        profile,
+                        options.intra_threads,
+                        OcrModelVersion::V5,
+                        OcrLayoutMode::Geometric,
+                        |engine| {
+                            for &(pi, ci) in &weak_targets {
+                                if let Some(ref dc) = page_crops[pi].full {
+                                    let oriented = &dc.crops[ci].1;
+                                    if let Ok((txt, conf)) = recognize_crop(
+                                        &mut engine.rec,
+                                        engine.rec_height,
+                                        &engine.keys,
+                                        oriented,
+                                    ) {
+                                        let trimmed = txt.trim();
+                                        if is_meaningful_v5_rescue(trimmed, conf) {
+                                            let alnum = trimmed
+                                                .chars()
+                                                .filter(|c| c.is_alphanumeric())
+                                                .count();
+                                            let score = alnum as f32 * conf;
+                                            let replace = best_rescues
+                                                .get(&(pi, ci))
+                                                .map(|(_, _, prev)| score > *prev)
+                                                .unwrap_or(true);
+                                            if replace {
+                                                best_rescues.insert(
+                                                    (pi, ci),
+                                                    (trimmed.to_string(), conf, score),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
+                    );
+                }
+
+                if !best_rescues.is_empty() {
+                    let mut touched_pages = vec![false; v6_pages.len()];
+                    for ((pi, ci), (txt, conf, _)) in best_rescues {
+                        if let Some(Some(raw)) = raw_per_page.get_mut(pi) {
+                            if let Some(entry) = raw.iter_mut().find(|(idx, _, _)| *idx == ci) {
+                                entry.1 = txt;
+                                entry.2 = conf;
+                                touched_pages[pi] = true;
+                            }
+                        }
+                    }
+                    let _ = with_engine(
+                        options.gpu_mode,
+                        OcrLangProfile::Auto,
+                        options.intra_threads,
+                        OcrModelVersion::V6,
+                        options.layout_mode,
+                        |engine| {
+                            for (pi, touched) in touched_pages.into_iter().enumerate() {
+                                if !touched {
+                                    continue;
+                                }
+                                if let (Some(ref dc), Some(ref raw)) =
+                                    (&page_crops[pi].full, &raw_per_page[pi])
+                                {
+                                    let (recognized, mean_conf) = raw_recs_to_text_boxes(dc, raw);
+                                    v6_pages[pi] = finalize_detected_crops(
+                                        engine, dc, recognized, mean_conf,
+                                    );
+                                }
+                            }
+                            Ok(())
+                        },
+                    );
+                }
+
+                return Ok((v6_pages, v6_backend, v6_profile_id));
             }
         }
     }
@@ -4300,6 +4520,22 @@ mod tests {
             OcrModelVersion::from_str("v99"),
             Err(OcrError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn test_v6_weak_box_and_v5_rescue_predicates() {
+        assert!(is_weak_v6_box("", 0.99));
+        assert!(is_weak_v6_box(". ()", 0.95));
+        assert!(is_weak_v6_box("4. □□", 0.92));
+        assert!(is_weak_v6_box("text\u{FFFD}bad", 0.90));
+        assert!(is_weak_v6_box("abc", 0.50));
+        assert!(!is_weak_v6_box("Resumen Clínico Mensual", 0.98));
+        assert!(!is_weak_v6_box("社区获得性肺炎", 0.96));
+
+        assert!(is_meaningful_v5_rescue("Пневмония требует", 0.94));
+        assert!(!is_meaningful_v5_rescue("a", 0.99));
+        assert!(!is_meaningful_v5_rescue("...", 0.95));
+        assert!(!is_meaningful_v5_rescue("Пневмония", 0.45));
     }
 
     #[test]
