@@ -1470,7 +1470,7 @@ fn filter_contains(stream: &Stream, name: &[u8]) -> bool {
     }
 }
 
-fn color_space_components(doc: &Document, obj: Option<&Object>) -> usize {
+pub(crate) fn color_space_components(doc: &Document, obj: Option<&Object>) -> usize {
     let Some(o) = obj else {
         return 3;
     };
@@ -1863,53 +1863,68 @@ fn remove_images_doc(doc: &mut Document) -> PdfResult<()> {
         })
         .collect();
 
-    for xid in img_xobj_dict_ids {
-        if let Ok(xd) = doc.get_dictionary_mut(xid) {
-            let rm_keys: Vec<Vec<u8>> = xd
-                .iter()
-                .filter_map(|(k, v)| {
-                    v.as_reference()
-                        .ok()
-                        .filter(|id| img_ids.contains(id))
-                        .map(|_| k.clone())
-                })
-                .collect();
-            for k in rm_keys {
-                xd.remove(&k);
-            }
+    // Also collect indirect /XObject dict references from every /Resources dict in the document
+    // (covers inherited /Pages resources and indirect /Resources dictionaries).
+    let mut xobj_dict_set: HashSet<ObjectId> = img_xobj_dict_ids.into_iter().collect();
+    for obj in doc.objects.values() {
+        let dict = match obj {
+            Object::Dictionary(d) => d,
+            Object::Stream(s) => &s.dict,
+            _ => continue,
+        };
+        if let Ok(Object::Reference(rid)) = dict.get(b"XObject") {
+            xobj_dict_set.insert(*rid);
         }
-    }
-    for pid in page_ids {
-        let rm_keys: Vec<Vec<u8>> = doc
-            .get_dictionary(pid)
-            .ok()
-            .and_then(|pd| pd.get(b"Resources").ok())
-            .and_then(|r| r.as_dict().ok())
-            .and_then(|rd| rd.get(b"XObject").ok())
-            .and_then(|x| x.as_dict().ok())
-            .map(|xd| {
-                xd.iter()
-                    .filter_map(|(k, v)| {
-                        v.as_reference()
-                            .ok()
-                            .filter(|id| img_ids.contains(id))
-                            .map(|_| k.clone())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !rm_keys.is_empty() {
-            if let Ok(res_obj) = doc.get_or_create_resources(pid) {
-                if let Ok(rd) = res_obj.as_dict_mut() {
-                    if let Ok(xd) = rd.get_mut(b"XObject").and_then(Object::as_dict_mut) {
-                        for k in rm_keys {
-                            xd.remove(&k);
-                        }
-                    }
+        if let Ok(res_obj) = dict.get(b"Resources") {
+            let rd = match res_obj {
+                Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                Object::Dictionary(d) => Some(d),
+                _ => None,
+            };
+            if let Some(rd) = rd {
+                if let Ok(Object::Reference(xid)) = rd.get(b"XObject") {
+                    xobj_dict_set.insert(*xid);
                 }
             }
         }
     }
+
+    let strip_img_refs_from_dict = |xd: &mut Dictionary| {
+        let rm_keys: Vec<Vec<u8>> = xd
+            .iter()
+            .filter_map(|(k, v)| {
+                v.as_reference()
+                    .ok()
+                    .filter(|id| img_ids.contains(id))
+                    .map(|_| k.clone())
+            })
+            .collect();
+        for k in rm_keys {
+            xd.remove(&k);
+        }
+    };
+
+    for xid in xobj_dict_set {
+        if let Ok(xd) = doc.get_dictionary_mut(xid) {
+            strip_img_refs_from_dict(xd);
+        }
+    }
+    for obj in doc.objects.values_mut() {
+        let dict = match obj {
+            Object::Dictionary(d) => d,
+            Object::Stream(s) => &mut s.dict,
+            _ => continue,
+        };
+        if let Ok(Object::Dictionary(ref mut xd)) = dict.get_mut(b"XObject") {
+            strip_img_refs_from_dict(xd);
+        }
+        if let Ok(Object::Dictionary(ref mut rd)) = dict.get_mut(b"Resources") {
+            if let Ok(Object::Dictionary(ref mut xd)) = rd.get_mut(b"XObject") {
+                strip_img_refs_from_dict(xd);
+            }
+        }
+    }
+    let _ = page_ids;
     Ok(())
 }
 
@@ -2581,6 +2596,33 @@ mod tests {
         assert_eq!(pdf_info_bytes(&parts[0].1).unwrap().page_count, 2);
         assert_eq!(parts[1].0, "Capítulo 2");
         assert_eq!(pdf_info_bytes(&parts[1].1).unwrap().page_count, 2);
+    }
+
+    #[test]
+    fn test_remove_images_handles_indirect_resources_dict() {
+        let base = sample_bytes(&["Indirect Res Page"]);
+        let mut doc = load_doc_mem(&base).unwrap();
+        let pid = doc.get_pages()[&1];
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([20, 120, 220, 255]),
+        ));
+        let img_id = make_rgba_xobject(&mut doc, &img);
+        let mut xdict = Dictionary::new();
+        xdict.set(b"Im1", Object::Reference(img_id));
+        let mut res_dict = Dictionary::new();
+        res_dict.set(b"XObject", Object::Dictionary(xdict));
+        let res_id = doc.add_object(Object::Dictionary(res_dict));
+        doc.get_dictionary_mut(pid)
+            .unwrap()
+            .set(b"Resources", Object::Reference(res_id));
+        append_isolated_overlay(&mut doc, pid, b"10 0 0 10 0 0 cm /Im1 Do\n".to_vec()).unwrap();
+
+        let with_img = save_doc_to_bytes(&mut doc).unwrap();
+        assert_eq!(extract_images_from_pdf_bytes(&with_img).unwrap().len(), 1);
+        let cleaned = remove_images_from_pdf_bytes(&with_img).unwrap();
+        assert!(extract_images_from_pdf_bytes(&cleaned).unwrap().is_empty());
     }
 
     #[test]

@@ -16,8 +16,8 @@ use crate::ops::{
     load_doc_mem, save_doc_atomic, save_doc_to_bytes, to_win_ansi_bytes, write_bytes_atomic,
 };
 use crate::tools::{
-    add_page_to_doc, concat_cm, create_empty_document, draw_form_cmd, import_pages_as_forms,
-    placement_cm, rect_to_pdf_array, PageSize, ResizeMode,
+    add_page_to_doc, color_space_components, concat_cm, create_empty_document, draw_form_cmd,
+    import_pages_as_forms, placement_cm, rect_to_pdf_array, PageSize, ResizeMode,
 };
 
 // ---------------------------------------------------------------------------
@@ -832,6 +832,24 @@ fn rewrite_color_stream(bytes: &[u8], mode: ColorConversionMode) -> Option<Vec<u
                     continue;
                 }
             }
+            "sc" | "scn" | "SC" | "SCN" if op.operands.len() == 3 => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    obj_as_f32(&op.operands[0]),
+                    obj_as_f32(&op.operands[1]),
+                    obj_as_f32(&op.operands[2]),
+                ) {
+                    let (nr, ng, nb) = transform_rgb(r, g, b, mode);
+                    ops.push(Operation::new(
+                        &op.operator,
+                        vec![
+                            Object::Real(nr as f64),
+                            Object::Real(ng as f64),
+                            Object::Real(nb as f64),
+                        ],
+                    ));
+                    continue;
+                }
+            }
             "g" | "G" if !op.operands.is_empty() => {
                 if let Some(gv) = obj_as_f32(&op.operands[0]) {
                     let (ng, _, _) = transform_rgb(gv, gv, gv, mode);
@@ -846,7 +864,7 @@ fn rewrite_color_stream(bytes: &[u8], mode: ColorConversionMode) -> Option<Vec<u
     Content { operations: ops }.encode().ok()
 }
 
-fn transform_embedded_image(stream: &mut Stream, mode: ColorConversionMode) {
+fn transform_embedded_image(stream: &mut Stream, comps: usize, mode: ColorConversionMode) {
     let is_img = stream.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Image");
     if !is_img {
         return;
@@ -863,16 +881,31 @@ fn transform_embedded_image(stream: &mut Stream, mode: ColorConversionMode) {
             .ok()
             .map(|d| d.to_rgb8())
     } else {
-        let raw = stream.decompressed_content().ok();
+        let raw = stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone());
         let px = (width as usize).saturating_mul(height as usize);
-        match (raw, stream.dict.get(b"ColorSpace").and_then(Object::as_name).ok()) {
-            (Some(r), Some(b"DeviceRGB")) if r.len() >= px * 3 => {
-                RgbImage::from_raw(width, height, r[..px * 3].to_vec())
-            }
-            (Some(r), Some(b"DeviceGray")) if r.len() >= px => {
+        match comps {
+            1 if raw.len() >= px => {
                 let mut rgb = Vec::with_capacity(px * 3);
-                for &g in &r[..px] {
+                for &g in &raw[..px] {
                     rgb.extend_from_slice(&[g, g, g]);
+                }
+                RgbImage::from_raw(width, height, rgb)
+            }
+            3 if raw.len() >= px * 3 => RgbImage::from_raw(width, height, raw[..px * 3].to_vec()),
+            4 if raw.len() >= px * 4 => {
+                let mut rgb = Vec::with_capacity(px * 3);
+                for cmyk in raw[..px * 4].chunks_exact(4) {
+                    let (c, m, y, k) = (
+                        cmyk[0] as f32 / 255.0,
+                        cmyk[1] as f32 / 255.0,
+                        cmyk[2] as f32 / 255.0,
+                        cmyk[3] as f32 / 255.0,
+                    );
+                    rgb.push(((1.0 - c) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8);
+                    rgb.push(((1.0 - m) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8);
+                    rgb.push(((1.0 - y) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8);
                 }
                 RgbImage::from_raw(width, height, rgb)
             }
@@ -963,8 +996,13 @@ fn convert_pdf_color_doc(doc: &mut Document, mode: ColorConversionMode) -> PdfRe
                 }
             }
             Some(b"Image") => {
+                let comps = doc
+                    .get_object(oid)
+                    .and_then(Object::as_stream)
+                    .map(|s| color_space_components(doc, s.dict.get(b"ColorSpace").ok()))
+                    .unwrap_or(3);
                 if let Ok(Object::Stream(ref mut s)) = doc.get_object_mut(oid) {
-                    transform_embedded_image(s, mode);
+                    transform_embedded_image(s, comps, mode);
                 }
             }
             _ => {}
@@ -1168,6 +1206,66 @@ mod tests {
         let pd = doc.get_dictionary(pid).unwrap();
         assert!(pd.has(b"TrimBox"));
         assert!(pd.has(b"BleedBox"));
+    }
+
+    #[test]
+    fn test_color_conversion_handles_iccbased_image_and_scn_ops() {
+        let rewritten = rewrite_color_stream(b"0.9 0.1 0.1 scn\n", ColorConversionMode::Grayscale)
+            .expect("rewrite scn");
+        let decoded = Content::decode(&rewritten).unwrap();
+        assert_eq!(decoded.operations.len(), 1);
+        assert_eq!(decoded.operations[0].operator, "scn");
+        let vals: Vec<f32> = decoded.operations[0]
+            .operands
+            .iter()
+            .filter_map(obj_as_f32)
+            .collect();
+        assert_eq!(vals.len(), 3);
+        assert!((vals[0] - vals[1]).abs() < 1e-4 && (vals[1] - vals[2]).abs() < 1e-4);
+
+        let src = sample_bytes(&["ICC Test"]);
+        let mut doc = load_doc_mem(&src).unwrap();
+        let mut icc_dict = Dictionary::new();
+        icc_dict.set(b"N", Object::Integer(3));
+        let icc_id = doc.add_object(Stream::new(icc_dict, Vec::new()));
+        let mut img_dict = Dictionary::new();
+        img_dict.set(b"Type", Object::Name(b"XObject".to_vec()));
+        img_dict.set(b"Subtype", Object::Name(b"Image".to_vec()));
+        img_dict.set(b"Width", Object::Integer(2));
+        img_dict.set(b"Height", Object::Integer(2));
+        img_dict.set(b"BitsPerComponent", Object::Integer(8));
+        img_dict.set(
+            b"ColorSpace",
+            Object::Array(vec![
+                Object::Name(b"ICCBased".to_vec()),
+                Object::Reference(icc_id),
+            ]),
+        );
+        // Pure red pixels
+        let mut raw_px = vec![255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0];
+        let mut img_stream = Stream::new(img_dict, std::mem::take(&mut raw_px));
+        let _ = img_stream.compress();
+        let img_id = doc.add_object(img_stream);
+        let pid = doc.get_pages()[&1];
+        crate::tools::register_page_xobject(&mut doc, pid, "IccIm", img_id).unwrap();
+
+        let gray = convert_pdf_color_bytes(
+            &save_doc_to_bytes(&mut doc).unwrap(),
+            ColorConversionMode::Grayscale,
+        )
+        .unwrap();
+        let gdoc = load_doc_mem(&gray).unwrap();
+        let gs = gdoc
+            .objects
+            .values()
+            .filter_map(|o| o.as_stream().ok())
+            .find(|s| s.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Image"))
+            .expect("image stream");
+        let decoded_img = image::load_from_memory(&gs.content).unwrap().to_rgb8();
+        for p in decoded_img.pixels() {
+            assert!((p[0] as i32 - p[1] as i32).abs() <= 2);
+            assert!((p[1] as i32 - p[2] as i32).abs() <= 2);
+        }
     }
 
     #[test]
