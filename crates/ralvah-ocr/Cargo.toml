@@ -31,7 +31,7 @@ lopdf = { version = "0.48", optional = true }
 ndarray = "0.17"
 ort = { version = "2.0.0-rc.15", features = ["ndarray"] }
 pdfium-render = { version = "0.9", default-features = false, features = ["pdfium_7881", "image_latest", "thread_safe"], optional = true }
-ralvah-pdf = { version = "0.2.0", path = "../ralvah-pdf", default-features = false, optional = true }
+ralvah-pdf = { version = "0.2.1", path = "../ralvah-pdf", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 sysinfo = "0.40"
 

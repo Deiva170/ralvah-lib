@@ -2,6 +2,18 @@
 
 All notable changes to `ralvah-lib` (`ralvah-pdf`, `ralvah-ocr`, and `ralvah-office`) are documented in this file.
 
+## [0.2.1] - 2027-01-01
+
+### Fixed
+- **`ralvah-ocr`:**
+  - **Script-aware hybrid `PP-OCRv6 → PP-OCRv5` per-crop rescue:** requires the rescued text to match the target pack's Unicode script (`Cyrillic`, `Korean`, `Arabic`, `Devanagari`) and beat the original `v6` score by `> 5%`, preventing `eslav` from overwriting Latin text.
+  - **Empty-crop fallback short-circuit & no duplicate `PP-DocLayoutV3` load:** skips fallback when detection produces zero crops (`Diseño sin título.png`: `10828 ms → 4842 ms`, `-55.3%`), runs full-page `v5` candidates in `Geometric` mode, and re-finalizes the winner through the cached `v6` layout session (`02_ru_uk_cyrillic_pae`: `15386 ms → 12950 ms`, `-15.8%`, table preserved).
+  - **Sparse-page neural layout skip:** skips `PP-DocLayoutV3` when zero boxes are found (and when `< 4` boxes in `OcrLayoutMode::Auto`), cutting `UCV.jpg` (`2043 ms → 178 ms`, `-91.3%`) and `firma_escaneada.png` (`1655 ms → 97 ms`, `-94.1%`). Explicit `OcrLayoutMode::Neural` still runs when text exists.
+  - **`SLANet_plus` cell assignment:** `nearest_cell_index` now uses box-to-rectangle distance with a `4×` row penalty, preventing wrapped text from leaking upward into narrower cells in previous rows (`+2,935 cc` now lands cleanly in the `SUMMARY` row).
+  - **Numbered-list spacing & status-bar CJK guard:** `clean_inline_punctuation_and_spaces` inserts a space after leading `1.La` / `10.Enfermería` markers without touching decimals/URLs; `strip_isolated_statusbar_cjk` removes isolated `1–4` Han icon artifacts beside `HH:MM` clocks (same box or adjacent same-line box) strictly on Latin/Cyrillic pages (`>= 40` alpha chars, `<= 4` Han chars total).
+- **`ralvah-pdf` and `ralvah-office`:**
+  - No code changes from `0.2.0`; version bumped in lockstep with the workspace.
+
 ## [0.2.0] - 2027-01-01
 
 ### Added

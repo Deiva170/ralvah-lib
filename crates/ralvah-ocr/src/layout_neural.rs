@@ -969,9 +969,30 @@ fn nearest_cell_index(cells: &[DecodedTableCell], tb: &TextBox) -> Option<usize>
         .iter()
         .enumerate()
         .min_by(|(_, a), (_, b)| {
-            let da = (0.5 * (a.x0 + a.x1) - cx).powi(2) + (0.5 * (a.y0 + a.y1) - cy).powi(2);
-            let db = (0.5 * (b.x0 + b.x1) - cx).powi(2) + (0.5 * (b.y0 + b.y1) - cy).powi(2);
-            da.total_cmp(&db)
+            let rect_dist = |c: &DecodedTableCell| {
+                let dx = if cx < c.x0 {
+                    c.x0 - cx
+                } else if cx > c.x1 {
+                    cx - c.x1
+                } else {
+                    0.0
+                };
+                let dy = if cy < c.y0 {
+                    c.y0 - cy
+                } else if cy > c.y1 {
+                    cy - c.y1
+                } else {
+                    0.0
+                };
+                // Heavily penalize jumping across table rows when a cell sits in the same band.
+                let weighted = dx * dx + (dy * 4.0).powi(2);
+                let center_d2 =
+                    (0.5 * (c.x0 + c.x1) - cx).powi(2) + (0.5 * (c.y0 + c.y1) - cy).powi(2);
+                (weighted, center_d2)
+            };
+            let (wa, ca) = rect_dist(a);
+            let (wb, cb) = rect_dist(b);
+            wa.total_cmp(&wb).then_with(|| ca.total_cmp(&cb))
         })
         .map(|(i, _)| i)
 }
@@ -1582,6 +1603,40 @@ label_list:
         assert_eq!(tbl.rows[0].len(), 4);
         assert!(tbl.markdown.contains("| Area | Count | Unit | Total |"));
         assert!(tbl.markdown.contains("| ICU | 12 | 400 | 4800 |"));
+    }
+
+    #[test]
+    fn test_slanet_nearest_cell_prefers_same_row_wide_cell_over_upper_narrow_cell() {
+        let tokens = vec![
+            "<tr>".into(),
+            "<td></td>".into(),
+            "</tr>".into(),
+            "<tr>".into(),
+            "<td></td>".into(),
+            "</tr>".into(),
+        ];
+        let boxes = vec![
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 100.0, 40.0],   // row 0: narrow upper-left cell
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 50.0, 600.0, 90.0],  // row 1: wide lower summary cell
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        let ocr_boxes = vec![
+            mk_box(5.0, 10.0, 95.0, 30.0, "CS / RO: Dýchání"),
+            mk_box(10.0, 60.0, 450.0, 80.0, "SUMMARY"),
+            mk_box(10.0, 92.0, 90.0, 108.0, "+2,935 cc"),
+        ];
+        let tbl = decode_slanet_table([0.0, 0.0, 600.0, 120.0], &tokens, &boxes, &ocr_boxes);
+        assert_eq!(tbl.rows.len(), 2);
+        assert_eq!(tbl.rows[0][0].text, "CS / RO: Dýchání");
+        assert!(
+            tbl.rows[1][0].text.contains("SUMMARY") && tbl.rows[1][0].text.contains("+2,935 cc"),
+            "expected +2,935 cc in row 1, got row0={:?}, row1={:?}",
+            tbl.rows[0][0].text,
+            tbl.rows[1][0].text
+        );
     }
 
     #[test]

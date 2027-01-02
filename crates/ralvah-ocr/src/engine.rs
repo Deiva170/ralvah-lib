@@ -438,6 +438,7 @@ pub struct OcrEngine {
     profile: OcrLangProfile,
     profile_id: String,
     model_version: OcrModelVersion,
+    layout_mode: OcrLayoutMode,
     doc_layout: Option<DocLayoutSession>,
     table_struct: Option<TableStructureSession>,
     intra_threads: Option<usize>,
@@ -812,6 +813,7 @@ fn create_engine_in_dir(
         profile: concrete,
         profile_id,
         model_version,
+        layout_mode,
         doc_layout,
         table_struct,
         intra_threads,
@@ -1593,9 +1595,21 @@ fn is_section_marker_line(line: &str) -> bool {
 }
 
 fn clean_inline_punctuation_and_spaces(line: &str) -> String {
-    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() || is_section_marker_line(&collapsed) {
         return collapsed;
+    }
+
+    // Insert space after leading numbered-list markers like "1.La" or "10.Enfermería"
+    // without touching decimals ("3.14") or lowercase domains ("1.example.com").
+    if let Some(dot_pos) = collapsed.find('.') {
+        if (1..=3).contains(&dot_pos) && collapsed[..dot_pos].bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(next_ch) = collapsed[dot_pos + 1..].chars().next() {
+                if next_ch.is_uppercase() {
+                    collapsed.insert(dot_pos + 1, ' ');
+                }
+            }
+        }
     }
 
     // Process token-by-token so URLs (http://, https://) and emails are left intact.
@@ -2395,8 +2409,145 @@ fn is_weak_v6_box(text: &str, confidence: f32) -> bool {
     trimmed.chars().filter(|c| c.is_alphanumeric()).count() == 0
 }
 
+fn is_cjk_han(ch: char) -> bool {
+    matches!(ch, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}')
+}
+
+fn is_latin_or_cyrillic_alpha(ch: char) -> bool {
+    matches!(
+        ch,
+        'A'..='Z'
+            | 'a'..='z'
+            | '\u{00C0}'..='\u{024F}'
+            | '\u{0400}'..='\u{052F}'
+    )
+}
+
+fn is_clock_hhmm(s: &str) -> bool {
+    let Some((hh, mm)) = s.split_once(':') else {
+        return false;
+    };
+    (1..=2).contains(&hh.len())
+        && hh.bytes().all(|b| b.is_ascii_digit())
+        && mm.len() == 2
+        && mm.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn strip_isolated_statusbar_cjk(boxes: &mut [TextBox]) {
+    let mut latin_cyr_count = 0usize;
+    let mut total_han_count = 0usize;
+    for tb in boxes.iter() {
+        for ch in tb.text.chars() {
+            if is_cjk_han(ch) {
+                total_han_count += 1;
+            } else if is_latin_or_cyrillic_alpha(ch) {
+                latin_cyr_count += 1;
+            }
+        }
+    }
+    if latin_cyr_count < 40 || total_han_count == 0 || total_han_count > 4 {
+        return;
+    }
+
+    // Collect clock box positions so adjacent pure-Han icon boxes on the same line are also stripped.
+    let clock_anchors: Vec<(f32, f32, f32)> = boxes
+        .iter()
+        .filter_map(|tb| {
+            let trimmed = tb.text.trim();
+            let first = trimmed.split_whitespace().next()?;
+            is_clock_hhmm(first).then_some((0.5 * (tb.y0 + tb.y1), (tb.y1 - tb.y0).max(1.0), tb.x1))
+        })
+        .collect();
+
+    for tb in boxes.iter_mut() {
+        let trimmed = tb.text.trim();
+        if let Some((head, tail)) = trimmed.split_once(char::is_whitespace) {
+            if is_clock_hhmm(head) {
+                let tail_trimmed = tail.trim();
+                let tail_count = tail_trimmed.chars().count();
+                if (1..=4).contains(&tail_count) && tail_trimmed.chars().all(is_cjk_han) {
+                    tb.text = head.to_string();
+                }
+            }
+            continue;
+        }
+        let char_count = trimmed.chars().count();
+        if (1..=4).contains(&char_count) && trimmed.chars().all(is_cjk_han) {
+            let cy = 0.5 * (tb.y0 + tb.y1);
+            let bh = (tb.y1 - tb.y0).max(1.0);
+            let beside_clock = clock_anchors.iter().any(|&(acy, ah, ax1)| {
+                (cy - acy).abs() <= bh.max(ah) * 0.65 && tb.x0 >= ax1 - 8.0
+            });
+            if beside_clock {
+                tb.text.clear();
+            }
+        }
+    }
+}
+
+fn profile_matches_script(profile: OcrLangProfile, text: &str) -> bool {
+    let count_matching = |pred: fn(char) -> bool| text.chars().filter(|&c| pred(c)).count();
+    match profile {
+        OcrLangProfile::Cyrillic => count_matching(|c| matches!(c, '\u{0400}'..='\u{052F}')) >= 2,
+        OcrLangProfile::Korean => {
+            count_matching(|c| {
+                matches!(
+                    c,
+                    '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}'
+                )
+            }) >= 2
+        }
+        OcrLangProfile::Arabic => {
+            count_matching(|c| {
+                matches!(
+                    c,
+                    '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' | '\u{08A0}'..='\u{08FF}'
+                )
+            }) >= 2
+        }
+        OcrLangProfile::Devanagari => count_matching(|c| matches!(c, '\u{0900}'..='\u{097F}')) >= 2,
+        _ => true,
+    }
+}
+
 fn is_meaningful_v5_rescue(text: &str, confidence: f32) -> bool {
     confidence >= 0.70 && text.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+}
+
+fn is_valid_v5_script_rescue(
+    profile: OcrLangProfile,
+    v5_text: &str,
+    v5_conf: f32,
+    v6_text: &str,
+    v6_conf: f32,
+) -> bool {
+    if !is_meaningful_v5_rescue(v5_text, v5_conf) || !profile_matches_script(profile, v5_text) {
+        return false;
+    }
+    let v5_alnum = v5_text.chars().filter(|c| c.is_alphanumeric()).count();
+    let v5_score = v5_alnum as f32 * v5_conf;
+    let v6_corrupted = v6_text.contains('□') || v6_text.contains('\u{FFFD}');
+    let v6_score = if v6_corrupted {
+        0.0
+    } else {
+        v6_text.chars().filter(|c| c.is_alphanumeric()).count() as f32 * v6_conf
+    };
+    v5_score > v6_score * 1.05
+}
+
+fn page_crops_has_any_crop(page_crops: &[PreparedPageCrops]) -> bool {
+    page_crops.iter().any(|pc| {
+        pc.full
+            .as_ref()
+            .map(|dc| !dc.crops.is_empty())
+            .unwrap_or(false)
+            || pc.regions.iter().any(|(_, _, dc)| !dc.crops.is_empty())
+            || pc
+                .residual
+                .as_ref()
+                .map(|dc| !dc.crops.is_empty())
+                .unwrap_or(false)
+    })
 }
 
 fn recognize_crops_raw(
@@ -2427,11 +2578,9 @@ fn recognize_crops_raw(
 
 fn raw_recs_to_text_boxes(dc: &DetectedCrops, raw: &[(usize, String, f32)]) -> (Vec<TextBox>, f32) {
     let mut recognized = Vec::new();
-    let mut conf_sum = 0.0_f32;
     for (idx, text, confidence) in raw {
         if !text.is_empty() && *confidence >= REC_CONF_THRESH {
             let dbox = &dc.crops[*idx].0;
-            conf_sum += *confidence;
             recognized.push(TextBox {
                 x0: dbox.x0,
                 y0: dbox.y0,
@@ -2442,10 +2591,12 @@ fn raw_recs_to_text_boxes(dc: &DetectedCrops, raw: &[(usize, String, f32)]) -> (
             });
         }
     }
+    strip_isolated_statusbar_cjk(&mut recognized);
+    recognized.retain(|tb| !tb.text.is_empty());
     let mean_confidence = if recognized.is_empty() {
         0.0
     } else {
-        conf_sum / recognized.len() as f32
+        recognized.iter().map(|tb| tb.confidence).sum::<f32>() / recognized.len() as f32
     };
     (recognized, mean_confidence)
 }
@@ -2456,29 +2607,34 @@ fn finalize_detected_crops(
     recognized: Vec<TextBox>,
     mean_confidence: f32,
 ) -> PageOcrData {
-    if let (Some(ref mut layout_sess), Some(ref page_img)) = (&mut engine.doc_layout, &dc.page_img)
-    {
-        if let Ok(env) = get_ort_env() {
-            if let Ok(raw_regions) = layout_sess.detect(env, page_img, engine.intra_threads) {
-                if !raw_regions.is_empty() {
-                    let (regions, tables, ordered, raw_text) = apply_neural_layout_to_page(
-                        Some(page_img),
-                        raw_regions,
-                        recognized,
-                        engine.table_struct.as_mut(),
-                        Some(env),
-                        engine.intra_threads,
-                    );
-                    return PageOcrData {
-                        width: dc.width,
-                        height: dc.height,
-                        boxes: ordered,
-                        full_text: raw_text,
-                        raw_box_count: dc.raw_box_count,
-                        mean_confidence,
-                        regions,
-                        tables,
-                    };
+    let skip_layout = recognized.is_empty()
+        || (engine.layout_mode == OcrLayoutMode::Auto && recognized.len() < 4);
+    if !skip_layout {
+        if let (Some(ref mut layout_sess), Some(ref page_img)) =
+            (&mut engine.doc_layout, &dc.page_img)
+        {
+            if let Ok(env) = get_ort_env() {
+                if let Ok(raw_regions) = layout_sess.detect(env, page_img, engine.intra_threads) {
+                    if !raw_regions.is_empty() {
+                        let (regions, tables, ordered, raw_text) = apply_neural_layout_to_page(
+                            Some(page_img),
+                            raw_regions,
+                            recognized,
+                            engine.table_struct.as_mut(),
+                            Some(env),
+                            engine.intra_threads,
+                        );
+                        return PageOcrData {
+                            width: dc.width,
+                            height: dc.height,
+                            boxes: ordered,
+                            full_text: raw_text,
+                            raw_box_count: dc.raw_box_count,
+                            mean_confidence,
+                            regions,
+                            tables,
+                        };
+                    }
                 }
             }
         }
@@ -2806,7 +2962,7 @@ fn run_pages_auto_fallback(
                     Vec::new()
                 };
 
-                if extra_v5_packs.is_empty() {
+                if extra_v5_packs.is_empty() || !page_crops_has_any_crop(&page_crops) {
                     return Ok((v6_pages, v6_backend, v6_profile_id));
                 }
 
@@ -2814,13 +2970,14 @@ fn run_pages_auto_fallback(
                 if auto_latin_needs_fallback(&v6_pages, v6_conf, v6_kept, v6_raw) {
                     let mut best_score = auto_candidate_score(&v6_pages, v6_conf);
                     let mut best = (v6_pages, v6_backend, v6_profile_id);
+                    let mut best_is_v5_override = false;
                     for profile in extra_v5_packs {
                         if let Ok((cand_pages, cand_backend)) = with_engine(
                             options.gpu_mode,
                             profile,
                             options.intra_threads,
                             OcrModelVersion::V5,
-                            options.layout_mode,
+                            OcrLayoutMode::Geometric,
                             |engine| {
                                 let mut results = Vec::with_capacity(page_crops.len());
                                 for pc in &page_crops {
@@ -2834,8 +2991,28 @@ fn run_pages_auto_fallback(
                             if cand_score > best_score {
                                 best = (cand_pages, cand_backend, profile.profile_id().to_string());
                                 best_score = cand_score;
+                                best_is_v5_override = true;
                             }
                         }
+                    }
+                    if best_is_v5_override && options.layout_mode != OcrLayoutMode::Geometric {
+                        let _ = with_engine(
+                            options.gpu_mode,
+                            OcrLangProfile::Auto,
+                            options.intra_threads,
+                            OcrModelVersion::V6,
+                            options.layout_mode,
+                            |engine| {
+                                for (pi, page) in best.0.iter_mut().enumerate() {
+                                    if let Some(ref dc) = page_crops[pi].full {
+                                        let boxes = std::mem::take(&mut page.boxes);
+                                        let mc = page.mean_confidence;
+                                        *page = finalize_detected_crops(engine, dc, boxes, mc);
+                                    }
+                                }
+                                Ok(())
+                            },
+                        );
                     }
                     return Ok(best);
                 }
@@ -2865,6 +3042,14 @@ fn run_pages_auto_fallback(
                         OcrLayoutMode::Geometric,
                         |engine| {
                             for &(pi, ci) in &weak_targets {
+                                let (v6_text, v6_conf) = raw_per_page[pi]
+                                    .as_ref()
+                                    .and_then(|raw| {
+                                        raw.iter()
+                                            .find(|(idx, _, _)| *idx == ci)
+                                            .map(|(_, t, c)| (t.as_str(), *c))
+                                    })
+                                    .unwrap_or(("", 0.0));
                                 if let Some(ref dc) = page_crops[pi].full {
                                     let oriented = &dc.crops[ci].1;
                                     if let Ok((txt, conf)) = recognize_crop(
@@ -2874,7 +3059,9 @@ fn run_pages_auto_fallback(
                                         oriented,
                                     ) {
                                         let trimmed = txt.trim();
-                                        if is_meaningful_v5_rescue(trimmed, conf) {
+                                        if is_valid_v5_script_rescue(
+                                            profile, trimmed, conf, v6_text, v6_conf,
+                                        ) {
                                             let alnum = trimmed
                                                 .chars()
                                                 .filter(|c| c.is_alphanumeric())
@@ -3722,7 +3909,7 @@ mod tests {
 
     #[test]
     fn test_postprocess_dehyphenation_and_punctuation() {
-        let raw = "=== Página 1 ===\n--- Imagen 1 ---\nHola ,  ¿ cómo estás ?\nEsta es una pala-\nbra dividida en v3.2.0 con pi 3.14 .\n¡ Bienvenido !Visita https://example.com/a:b";
+        let raw = "=== Página 1 ===\n--- Imagen 1 ---\nHola ,  ¿ cómo estás ?\nEsta es una pala-\nbra dividida en v3.2.0 con pi 3.14 .\n¡ Bienvenido !Visita https://example.com/a:b\n1.La farmacología es clave.\n10.Enfermería clínica.\nTemperatura 38.7 °C y v0.2.1 con https://1.example.com";
         let out = postprocess_ocr_text(raw);
         assert!(out.contains("=== Página 1 ==="));
         assert!(out.contains("--- Imagen 1 ---"));
@@ -3731,6 +3918,12 @@ mod tests {
         assert!(out.contains("v3.2.0") && out.contains("3.14."), "got: {out:?}");
         assert!(out.contains("¡Bienvenido! Visita"), "got: {out:?}");
         assert!(out.contains("https://example.com/a:b"), "got: {out:?}");
+        assert!(out.contains("1. La farmacología es clave."), "got: {out:?}");
+        assert!(out.contains("10. Enfermería clínica."), "got: {out:?}");
+        assert!(
+            out.contains("38.7 °C") && out.contains("v0.2.1") && out.contains("https://1.example.com"),
+            "got: {out:?}"
+        );
     }
 
     #[test]
@@ -4583,6 +4776,83 @@ mod tests {
         assert!(!is_meaningful_v5_rescue("a", 0.99));
         assert!(!is_meaningful_v5_rescue("...", 0.95));
         assert!(!is_meaningful_v5_rescue("Пневмония", 0.45));
+
+        // Script-aware & score-compared rescue must reject Latin noise under Cyrillic pack.
+        assert!(!is_valid_v5_script_rescue(
+            OcrLangProfile::Cyrillic,
+            "ys s lei li ze i p ye d snt",
+            0.90,
+            "CS / RO: Dýchání",
+            0.65
+        ));
+        assert!(is_valid_v5_script_rescue(
+            OcrLangProfile::Cyrillic,
+            "Пневмония требует",
+            0.94,
+            "□□□□□□",
+            0.90
+        ));
+        assert!(is_valid_v5_script_rescue(
+            OcrLangProfile::Korean,
+            "호흡곤란 체온측정",
+            0.92,
+            "abc",
+            0.40
+        ));
+        assert!(is_valid_v5_script_rescue(
+            OcrLangProfile::Arabic,
+            "التوازن المائي",
+            0.91,
+            "?",
+            0.30
+        ));
+        assert!(is_valid_v5_script_rescue(
+            OcrLangProfile::Devanagari,
+            "श्वसन परीक्षण",
+            0.91,
+            "..",
+            0.30
+        ));
+    }
+
+    #[test]
+    fn test_strip_isolated_statusbar_cjk() {
+        let mk = |t: &str| TextBox {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 100.0,
+            y1: 20.0,
+            text: t.to_string(),
+            confidence: 0.95,
+        };
+        let mut latin_page = vec![
+            mk("8:30 然箱三"),
+            mk("Hola, Johan. No se pudo abrir la cámara y el micrófono."),
+            mk("Revisa los permisos del navegador para capturar recuerdos."),
+        ];
+        strip_isolated_statusbar_cjk(&mut latin_page);
+        assert_eq!(latin_page[0].text, "8:30");
+
+        let mut latin_page_split_boxes = vec![
+            TextBox { x0: 10.0, y0: 0.0, x1: 50.0, y1: 20.0, text: "8:30".into(), confidence: 0.96 },
+            TextBox { x0: 60.0, y0: 0.0, x1: 110.0, y1: 20.0, text: "然箱三".into(), confidence: 0.85 },
+            mk("Hola, Johan. No se pudo abrir la cámara y el micrófono."),
+            mk("Revisa los permisos del navegador para capturar recuerdos."),
+        ];
+        strip_isolated_statusbar_cjk(&mut latin_page_split_boxes);
+        assert_eq!(latin_page_split_boxes[0].text, "8:30");
+        assert!(latin_page_split_boxes[1].text.is_empty());
+
+        let mut mixed_cjk_page = vec![
+            mk("8:30 然箱三"),
+            mk("社区获得性肺炎患者体温血氧饱和度生命体征监测记录"),
+            mk("Hola, Johan. No se pudo abrir la cámara y el micrófono."),
+        ];
+        strip_isolated_statusbar_cjk(&mut mixed_cjk_page);
+        assert_eq!(
+            mixed_cjk_page[0].text, "8:30 然箱三",
+            "must not strip on CJK/mixed pages"
+        );
     }
 
     #[test]

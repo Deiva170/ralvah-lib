@@ -28,7 +28,7 @@ fontdb = { version = "0.24", optional = true }
 image = "0.25"
 krilla = { version = "0.8", optional = true }
 quick-xml = "0.37"
-ralvah-pdf = { version = "0.2.0", path = "../ralvah-pdf", default-features = false, optional = true }
+ralvah-pdf = { version = "0.2.1", path = "../ralvah-pdf", default-features = false, optional = true }
 regex = "1"
 rust_xlsxwriter = "0.107"
 serde = { version = "1", features = ["derive"] }
