@@ -25,7 +25,7 @@ use quick_xml::Reader as XmlReader;
 use ralvah_pdf::bind_pdfium;
 use crate::error::{OfficeError, OfficeResult};
 use crate::office::PageLayoutMeta;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -36,10 +36,10 @@ use uuid::Uuid;
 use zip::ZipArchive;
 
 use crate::office::{
-    attr_value_by_local, load_spreadsheet_calamine_slice, local_name, markdown_to_html,
+    attr_value_by_local, load_spreadsheet_with_origins, local_name, markdown_to_html,
     parse_docx_slice, parse_html_to_docx_blocks, parse_odt_slice, parse_rtf_slice,
     plain_text_to_html, write_bytes_atomic, DocxBlock, DocxCell, DocxRun, DocxTableData,
-    EditableDocument, OfficeFormat, SheetData,
+    OfficeFormat, SheetData,
 };
 
 const EMU_PER_PT: f32 = 12_700.0;
@@ -1502,7 +1502,7 @@ fn measure_blocks_height_styled(blocks: &[DocxBlock], avail_w: f32, in_box: bool
     let mut total = 0.0f32;
     for block in blocks {
         match block {
-            DocxBlock::PageBreak => {}
+            DocxBlock::PageBreak | DocxBlock::SectionColumns { .. } => {}
             DocxBlock::Paragraph {
                 style,
                 ordered,
@@ -1786,7 +1786,7 @@ impl RichTextRenderer {
         let settings = PageSettings::from_wh(self.page_w, self.page_h)
             .ok_or_else(|| "Invalid page dimensions".to_string())?;
 
-        // Build per-page drawing commands by tracking cursor & flushing pages explicitly
+        // Build per-page drawing commands by tracking cursor, columns & active floats explicitly
         let mut page_num: usize = 1;
         let mut page = self.doc.start_page_with(settings.clone());
         let mut surface = page.surface();
@@ -1801,8 +1801,13 @@ impl RichTextRenderer {
             page_num,
         );
         let mut cursor_y = self.margin_t;
+        let mut col_count: usize = 1;
+        let mut col_gap_pt: f32 = 36.0;
+        let mut cur_col: usize = 0;
+        let mut section_start_y = self.margin_t;
+        let mut section_max_y = self.margin_t;
+        let mut active_float: Option<(f32, &'static str, f32)> = None; // (end_y, "left"|"right", reserved_w)
 
-        // Macro-like closure to advance page cleanly
         macro_rules! new_page {
             () => {{
                 surface.finish();
@@ -1821,11 +1826,58 @@ impl RichTextRenderer {
                     page_num,
                 );
                 cursor_y = self.margin_t;
+                cur_col = 0;
+                section_start_y = self.margin_t;
+                section_max_y = self.margin_t;
+                active_float = None;
             }};
         }
 
-        for block in blocks {
+        macro_rules! advance_col_or_page {
+            () => {{
+                section_max_y = section_max_y.max(cursor_y);
+                if cur_col + 1 < col_count {
+                    cur_col += 1;
+                    cursor_y = section_start_y;
+                    active_float = None;
+                } else {
+                    new_page!();
+                }
+            }};
+        }
+
+        for (bi, block) in blocks.iter().enumerate() {
+            if let Some((end_y, _, _)) = active_float {
+                if cursor_y >= end_y {
+                    active_float = None;
+                }
+            }
+            let col_w = ((content_w - col_gap_pt * col_count.saturating_sub(1) as f32) / col_count as f32).max(60.0);
+            let col_x = content_x + cur_col as f32 * (col_w + col_gap_pt);
+
             match block {
+                DocxBlock::SectionColumns {
+                    count,
+                    gap_pt,
+                    continuous,
+                } => {
+                    self.ordered_counter = 0;
+                    let target_cols = (*count).clamp(1, 3);
+                    let target_gap = (*gap_pt).clamp(8.0, 72.0);
+                    if !*continuous {
+                        if cursor_y > self.margin_t + 1.0 || cur_col > 0 {
+                            new_page!();
+                        }
+                    } else {
+                        cursor_y = section_max_y.max(cursor_y);
+                        cur_col = 0;
+                        section_start_y = cursor_y;
+                        section_max_y = cursor_y;
+                        active_float = None;
+                    }
+                    col_count = target_cols;
+                    col_gap_pt = target_gap;
+                }
                 DocxBlock::PageBreak => {
                     self.ordered_counter = 0;
                     new_page!();
@@ -1840,6 +1892,8 @@ impl RichTextRenderer {
                     margin_bottom_pt,
                     line_height,
                     is_divider,
+                    keep_next,
+                    keep_lines,
                     runs,
                 } => {
                     if *ordered == Some(true) {
@@ -1851,29 +1905,136 @@ impl RichTextRenderer {
                     if *is_divider {
                         let mt = margin_top_pt.unwrap_or(4.0);
                         let mb = margin_bottom_pt.unwrap_or(4.0);
-                        if cursor_y + mt + 4.0 + mb > bottom_limit && cursor_y > self.margin_t + 1.0 {
-                            new_page!();
+                        if cursor_y + mt + 4.0 + mb > bottom_limit && cursor_y > section_start_y + 1.0 {
+                            advance_col_or_page!();
                         }
                         cursor_y += mt + 2.0;
-                        draw_line(&mut surface, content_x, cursor_y, content_x + content_w, cursor_y, (203, 213, 225), 0.8);
+                        draw_line(&mut surface, col_x, cursor_y, col_x + col_w, cursor_y, (203, 213, 225), 0.8);
                         cursor_y += 2.0 + mb;
                         continue;
                     }
+
+                    // Handle standalone anchored floating or centered image paragraphs.
+                    if runs.len() == 1 {
+                        if let (Some(ref url), Some(ref img_fl)) = (&runs[0].image_data_url, &runs[0].image_float) {
+                            if let Some(bytes) = decode_data_url(url) {
+                                if let Ok((img, px_w, px_h)) = decode_krilla_image(&bytes) {
+                                    let aspect = if px_w > 0 { px_h as f32 / px_w as f32 } else { 0.75 };
+                                    let mut draw_w = runs[0].image_w_pt.unwrap_or(px_w as f32 * 0.75).clamp(24.0, col_w);
+                                    let mut draw_h = runs[0].image_h_pt.unwrap_or(draw_w * aspect).max(16.0);
+                                    let max_w = if img_fl == "center" { col_w } else { col_w * 0.68 };
+                                    if draw_w > max_w {
+                                        let s = max_w / draw_w;
+                                        draw_w *= s;
+                                        draw_h *= s;
+                                    }
+                                    let max_h = (bottom_limit - self.margin_t).max(80.0);
+                                    if draw_h > max_h {
+                                        let s = max_h / draw_h;
+                                        draw_w *= s;
+                                        draw_h *= s;
+                                    }
+                                    if cursor_y + draw_h > bottom_limit && cursor_y > section_start_y + 1.0 {
+                                        advance_col_or_page!();
+                                    }
+                                    let draw_col_x = content_x + cur_col as f32 * (col_w + col_gap_pt);
+                                    if img_fl == "center" {
+                                        let ix = draw_col_x + (col_w - draw_w) * 0.5;
+                                        draw_image_at(&mut surface, img, ix, cursor_y, draw_w, draw_h);
+                                        cursor_y += draw_h + 6.0;
+                                    } else {
+                                        let side: &'static str = if img_fl == "right" { "right" } else { "left" };
+                                        let ix = if side == "right" {
+                                            draw_col_x + col_w - draw_w
+                                        } else {
+                                            draw_col_x
+                                        };
+                                        draw_image_at(&mut surface, img, ix, cursor_y, draw_w, draw_h);
+                                        active_float = Some((cursor_y + draw_h + 6.0, side, draw_w + 10.0));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    let (eff_x, eff_w) = match active_float {
+                        Some((end_y, "left", rw)) if cursor_y < end_y => (col_x + rw, (col_w - rw).max(60.0)),
+                        Some((end_y, "right", rw)) if cursor_y < end_y => (col_x, (col_w - rw).max(60.0)),
+                        _ => (col_x, col_w),
+                    };
 
                     let (def_sz, def_b, def_mt, def_mb) = heading_defaults(*style);
                     let mt = margin_top_pt.unwrap_or(def_mt);
                     let mb = margin_bottom_pt.unwrap_or(def_mb);
                     let extra_ml = margin_left_pt.unwrap_or(0.0);
                     let list_indent = if ordered.is_some() { 16.0 } else { 0.0 };
-                    let p_x = content_x + extra_ml + list_indent;
-                    let p_w = (content_w - extra_ml - list_indent).max(30.0);
-                    let lines = layout_runs(runs, p_w, def_sz, def_b, line_height.unwrap_or(1.22))?;
+                    let p_w = (eff_w - extra_ml - list_indent).max(30.0);
+                    let mut lines = layout_runs(runs, p_w, def_sz, def_b, line_height.unwrap_or(1.22))?;
+
+                    let total_lines_h: f32 = lines.iter().map(|l| l.height_pt).sum();
+                    let col_full_h = (bottom_limit - self.margin_t).max(60.0);
+                    let need_keep_next = *keep_next || matches!(*style, Some("Heading1" | "Heading2" | "Heading3"));
+                    let mut moved_to_new_col = false;
+
+                    if !lines.is_empty() && cursor_y > section_start_y + 1.0 {
+                        let min_next_h = if need_keep_next {
+                            match blocks.get(bi + 1) {
+                                Some(DocxBlock::Paragraph {
+                                    style: ns,
+                                    line_height: nlh,
+                                    runs: nruns,
+                                    ..
+                                }) => {
+                                    let (nsz, nb, _, _) = heading_defaults(*ns);
+                                    layout_runs(nruns, col_w, nsz, nb, nlh.unwrap_or(1.22))
+                                        .map(|nl| nl.iter().take(2).map(|l| l.height_pt).sum::<f32>())
+                                        .unwrap_or(nsz * 2.4)
+                                        .min(96.0)
+                                }
+                                Some(DocxBlock::Table(nt)) if !nt.rows.is_empty() => {
+                                    let ncw = compute_table_col_widths(nt, col_w);
+                                    let ng = build_table_grid(nt, ncw.len());
+                                    compute_table_row_heights(&ng, &ncw)
+                                        .map(|rhs| rhs.iter().take(2).sum::<f32>())
+                                        .unwrap_or(32.0)
+                                        .min(96.0)
+                                }
+                                Some(DocxBlock::Callout { .. }) => 48.0,
+                                _ => 0.0,
+                            }
+                        } else {
+                            0.0
+                        };
+
+                        let keep_block_h = mt + total_lines_h + mb + min_next_h;
+                        let only_one_line_fits = lines.len() >= 2
+                            && cursor_y + mt + lines[0].height_pt <= bottom_limit
+                            && cursor_y + mt + lines[0].height_pt + lines[1].height_pt > bottom_limit;
+
+                        if ((*keep_lines || need_keep_next) && keep_block_h <= col_full_h && cursor_y + keep_block_h > bottom_limit)
+                            || only_one_line_fits
+                        {
+                            advance_col_or_page!();
+                            moved_to_new_col = true;
+                        }
+                    }
+
+                    let (mut draw_base_x, mut draw_base_w) = if moved_to_new_col {
+                        let nx = content_x + cur_col as f32 * (col_w + col_gap_pt);
+                        lines = layout_runs(runs, (col_w - extra_ml - list_indent).max(30.0), def_sz, def_b, line_height.unwrap_or(1.22))?;
+                        (nx, col_w)
+                    } else {
+                        (eff_x, eff_w)
+                    };
+                    let mut p_x = draw_base_x + extra_ml + list_indent;
+                    let mut p_w = (draw_base_w - extra_ml - list_indent).max(30.0);
 
                     cursor_y += mt;
                     if lines.is_empty() {
                         let empty_h = def_sz * line_height.unwrap_or(0.8);
-                        if cursor_y + empty_h > bottom_limit && cursor_y > self.margin_t + 1.0 {
-                            new_page!();
+                        if cursor_y + empty_h > bottom_limit && cursor_y > section_start_y + 1.0 {
+                            advance_col_or_page!();
                         }
                         cursor_y += empty_h + mb;
                         continue;
@@ -1882,11 +2043,20 @@ impl RichTextRenderer {
                     let para_rtl = paragraph_is_rtl(&lines);
                     let bg_rgb = bg_color.as_deref().and_then(parse_hex_rgb);
                     for (li, line) in lines.iter().enumerate() {
-                        if cursor_y + line.height_pt > bottom_limit && cursor_y > self.margin_t + 1.0 {
-                            new_page!();
+                        let widow_risk = lines.len() >= 3
+                            && li + 2 == lines.len()
+                            && cursor_y + line.height_pt + lines[li + 1].height_pt > bottom_limit;
+                        if (cursor_y + line.height_pt > bottom_limit || widow_risk)
+                            && cursor_y > section_start_y + 1.0
+                        {
+                            advance_col_or_page!();
+                            draw_base_x = content_x + cur_col as f32 * (col_w + col_gap_pt);
+                            draw_base_w = col_w;
+                            p_x = draw_base_x + extra_ml + list_indent;
+                            p_w = (draw_base_w - extra_ml - list_indent).max(30.0);
                         }
                         if let Some(bg) = bg_rgb {
-                            fill_rect(&mut surface, content_x + extra_ml, cursor_y, content_w - extra_ml, line.height_pt, bg, 1.0);
+                            fill_rect(&mut surface, draw_base_x + extra_ml, cursor_y, draw_base_w - extra_ml, line.height_pt, bg, 1.0);
                         }
                         if li == 0 {
                             if let Some(is_ord) = *ordered {
@@ -1898,7 +2068,7 @@ impl RichTextRenderer {
                                     };
                                     draw_text_line(
                                         &mut surface,
-                                        content_x + extra_ml + 2.0,
+                                        draw_base_x + extra_ml + 2.0,
                                         cursor_y + line.ascent_pt,
                                         &bf,
                                         def_sz,
@@ -1926,21 +2096,22 @@ impl RichTextRenderer {
                     let inner_blocks = parse_html_to_docx_blocks(inner_html);
                     let pad_x = 10.0;
                     let pad_y = 6.0;
-                    let inner_w = (content_w - pad_x * 2.0).max(30.0);
+                    let inner_w = (col_w - pad_x * 2.0).max(30.0);
                     let inner_h = measure_blocks_height_styled(&inner_blocks, inner_w, true)?.max(12.0);
                     let box_h = inner_h + pad_y * 2.0;
 
-                    if cursor_y + box_h > bottom_limit && cursor_y > self.margin_t + 1.0 && box_h < (bottom_limit - self.margin_t) {
-                        new_page!();
+                    if cursor_y + box_h > bottom_limit && cursor_y > section_start_y + 1.0 && box_h < (bottom_limit - self.margin_t) {
+                        advance_col_or_page!();
                     }
+                    let draw_col_x = content_x + cur_col as f32 * (col_w + col_gap_pt);
 
                     let fill_rgb = bg_color.as_deref().and_then(parse_hex_rgb);
                     let stroke_rgb = border_color.as_deref().and_then(parse_hex_rgb);
                     fill_rounded_rect_styled(
                         &mut surface,
-                        content_x,
+                        draw_col_x,
                         cursor_y,
-                        content_w,
+                        col_w,
                         box_h,
                         4.0,
                         fill_rgb,
@@ -1951,7 +2122,7 @@ impl RichTextRenderer {
                     render_blocks_in_box(
                         &mut surface,
                         &inner_blocks,
-                        content_x + pad_x,
+                        draw_col_x + pad_x,
                         cursor_y + pad_y,
                         inner_w,
                     )?;
@@ -1962,11 +2133,63 @@ impl RichTextRenderer {
                     if tbl.rows.is_empty() {
                         continue;
                     }
-                    let col_widths = compute_table_col_widths(tbl, content_w);
+                    let eff_tbl_w = tbl
+                        .width_pct
+                        .map(|wp| (col_w * (wp / 100.0)).clamp(72.0, col_w))
+                        .unwrap_or(col_w);
+                    let col_widths = compute_table_col_widths(tbl, eff_tbl_w);
                     let grid = build_table_grid(tbl, col_widths.len());
                     let row_heights = compute_table_row_heights(&grid, &col_widths)?;
                     let border_rgb = parse_hex_rgb(&tbl.border_color).unwrap_or((203, 213, 225));
                     let bstyle = tbl.border_style.as_str();
+                    let total_tbl_h: f32 = row_heights.iter().sum();
+
+                    // Floating narrow table: draw anchored to left/right and wrap following text beside it.
+                    if let Some(ref fside) = tbl.float_side {
+                        if eff_tbl_w <= col_w * 0.68 {
+                            if cursor_y + total_tbl_h > bottom_limit && cursor_y > section_start_y + 1.0 && total_tbl_h < (bottom_limit - self.margin_t) {
+                                advance_col_or_page!();
+                                let _ = active_float;
+                            }
+                            let draw_col_x = content_x + cur_col as f32 * (col_w + col_gap_pt);
+                            let side: &'static str = if fside == "right" { "right" } else { "left" };
+                            let tx = if side == "right" {
+                                draw_col_x + col_w - eff_tbl_w
+                            } else {
+                                draw_col_x
+                            };
+                            let mut ty = cursor_y;
+                            for ri in 0..grid.len() {
+                                draw_table_row(
+                                    &mut surface,
+                                    &grid[ri],
+                                    &col_widths,
+                                    &row_heights,
+                                    ri,
+                                    tx,
+                                    ty,
+                                    bstyle,
+                                    border_rgb,
+                                )?;
+                                ty += row_heights[ri];
+                            }
+                            if bstyle == "horizontal" {
+                                draw_line(&mut surface, tx, ty, tx + eff_tbl_w, ty, border_rgb, 0.7);
+                            }
+                            active_float = Some((ty + 6.0, side, eff_tbl_w + 10.0));
+                            continue;
+                        }
+                    }
+
+                    // Non-floating table clears any active float so it never overlaps it.
+                    if let Some((end_y, _, _)) = active_float.take() {
+                        cursor_y = cursor_y.max(end_y);
+                    }
+                    let tx = match tbl.align.as_deref() {
+                        Some("right") => col_x + col_w - eff_tbl_w,
+                        Some("center") => col_x + (col_w - eff_tbl_w) * 0.5,
+                        _ => col_x,
+                    };
 
                     // Identify leading header rows to repeat on pagination
                     let header_row_count = tbl
@@ -1978,9 +2201,14 @@ impl RichTextRenderer {
                     cursor_y += 3.0;
                     for ri in 0..grid.len() {
                         let rh = row_heights[ri];
-                        if cursor_y + rh > bottom_limit && cursor_y > self.margin_t + 1.0 {
-                            new_page!();
-                            // Repeat header rows on new page if we're past them
+                        if cursor_y + rh > bottom_limit && cursor_y > section_start_y + 1.0 {
+                            advance_col_or_page!();
+                            let n_col_x = content_x + cur_col as f32 * (col_w + col_gap_pt);
+                            let n_tx = match tbl.align.as_deref() {
+                                Some("right") => n_col_x + col_w - eff_tbl_w,
+                                Some("center") => n_col_x + (col_w - eff_tbl_w) * 0.5,
+                                _ => n_col_x,
+                            };
                             if ri >= header_row_count {
                                 for hri in 0..header_row_count {
                                     let hrh = row_heights[hri];
@@ -1990,7 +2218,7 @@ impl RichTextRenderer {
                                         &col_widths,
                                         &row_heights,
                                         hri,
-                                        content_x,
+                                        n_tx,
                                         cursor_y,
                                         bstyle,
                                         border_rgb,
@@ -2000,13 +2228,23 @@ impl RichTextRenderer {
                             }
                         }
 
+                        let cur_col_x = content_x + cur_col as f32 * (col_w + col_gap_pt);
+                        let cur_tx = if cur_col_x == col_x {
+                            tx
+                        } else {
+                            match tbl.align.as_deref() {
+                                Some("right") => cur_col_x + col_w - eff_tbl_w,
+                                Some("center") => cur_col_x + (col_w - eff_tbl_w) * 0.5,
+                                _ => cur_col_x,
+                            }
+                        };
                         draw_table_row(
                             &mut surface,
                             &grid[ri],
                             &col_widths,
                             &row_heights,
                             ri,
-                            content_x,
+                            cur_tx,
                             cursor_y,
                             bstyle,
                             border_rgb,
@@ -2014,7 +2252,13 @@ impl RichTextRenderer {
                         cursor_y += rh;
                     }
                     if bstyle == "horizontal" {
-                        draw_line(&mut surface, content_x, cursor_y, content_x + content_w, cursor_y, border_rgb, 0.7);
+                        let cur_col_x = content_x + cur_col as f32 * (col_w + col_gap_pt);
+                        let cur_tx = match tbl.align.as_deref() {
+                            Some("right") => cur_col_x + col_w - eff_tbl_w,
+                            Some("center") => cur_col_x + (col_w - eff_tbl_w) * 0.5,
+                            _ => cur_col_x,
+                        };
+                        draw_line(&mut surface, cur_tx, cursor_y, cur_tx + eff_tbl_w, cursor_y, border_rgb, 0.7);
                     }
                     cursor_y += 6.0;
                 }
@@ -2099,7 +2343,7 @@ fn render_blocks_in_box(
 
     for block in blocks {
         match block {
-            DocxBlock::PageBreak => {}
+            DocxBlock::PageBreak | DocxBlock::SectionColumns { .. } => {}
             DocxBlock::Paragraph {
                 style,
                 ordered,
@@ -2111,6 +2355,7 @@ fn render_blocks_in_box(
                 line_height,
                 is_divider,
                 runs,
+                ..
             } => {
                 if *ordered == Some(true) {
                     ord_counter += 1;
@@ -2329,7 +2574,135 @@ fn extract_docx_header_footer_slice(bytes: &[u8]) -> (Option<String>, Option<Str
 // Spreadsheet Renderer (XLSX / XLS / ODS / CSV)
 // ---------------------------------------------------------------------------
 
-fn render_spreadsheet_to_pdf(sheets: &[SheetData], pdfa_2b: bool, title: Option<&str>) -> Result<Vec<u8>, String> {
+#[derive(Default, Clone)]
+struct XlsxSheetLayout {
+    origin_row: usize,
+    origin_col: usize,
+    col_widths_chars: HashMap<usize, f32>,
+    merges: Vec<(usize, usize, usize, usize)>, // (r0, c0, r1, c1) relative to origin
+}
+
+fn parse_xlsx_cell_ref(cell: &str) -> Option<(usize, usize)> {
+    let mut col: usize = 0;
+    let mut saw_col = false;
+    let mut row_digits = String::new();
+    for ch in cell.trim().chars() {
+        if ch.is_ascii_alphabetic() && row_digits.is_empty() {
+            saw_col = true;
+            col = col * 26 + ((ch.to_ascii_uppercase() as usize) - (b'A' as usize) + 1);
+        } else if ch.is_ascii_digit() {
+            row_digits.push(ch);
+        }
+    }
+    if !saw_col || row_digits.is_empty() {
+        return None;
+    }
+    let row = row_digits.parse::<usize>().ok()?;
+    Some((row.checked_sub(1)?, col.checked_sub(1)?))
+}
+
+fn parse_xlsx_sheet_layouts(bytes: &[u8], origins: &[(usize, usize)]) -> Vec<XlsxSheetLayout> {
+    let Ok(mut zip) = ZipArchive::new(Cursor::new(bytes)) else {
+        return Vec::new();
+    };
+    let wb_xml = match read_zip_string(&mut zip, "xl/workbook.xml") {
+        Some(s) => s,
+        None => return Vec::new(),
+    };
+    let rels_map = read_zip_string(&mut zip, "xl/_rels/workbook.xml.rels")
+        .map(|s| parse_pptx_rels_map(&s))
+        .unwrap_or_default();
+
+    let mut sheet_paths = Vec::new();
+    let mut reader = XmlReader::from_str(&wb_xml);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if local_name(e.name().as_ref()) == b"sheet" => {
+                if let Some(rid) = attr_value_by_local(&e, b"id") {
+                    if let Some(target) = rels_map.get(&rid) {
+                        sheet_paths.push(resolve_pptx_zip_path("xl/workbook.xml", target));
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let mut layouts = Vec::with_capacity(sheet_paths.len());
+    for (idx, sp) in sheet_paths.into_iter().enumerate() {
+        let (orig_r, orig_c) = origins.get(idx).copied().unwrap_or((0, 0));
+        let mut layout = XlsxSheetLayout {
+            origin_row: orig_r,
+            origin_col: orig_c,
+            ..Default::default()
+        };
+        if let Some(sxml) = read_zip_string(&mut zip, &sp) {
+            let mut sr = XmlReader::from_str(&sxml);
+            let mut sbuf = Vec::new();
+            loop {
+                match sr.read_event_into(&mut sbuf) {
+                    Ok(Event::Empty(e)) | Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
+                        b"col" => {
+                            if let (Some(min_c), Some(max_c), Some(w)) = (
+                                attr_value_by_local(&e, b"min").and_then(|v| v.parse::<usize>().ok()),
+                                attr_value_by_local(&e, b"max").and_then(|v| v.parse::<usize>().ok()),
+                                attr_value_by_local(&e, b"width").and_then(|v| v.parse::<f32>().ok()),
+                            ) {
+                                if w > 0.5 && min_c >= 1 && max_c >= min_c && max_c - min_c <= 512 {
+                                    for c1 in min_c..=max_c {
+                                        let c0 = c1 - 1;
+                                        if c0 >= layout.origin_col {
+                                            layout.col_widths_chars.insert(c0 - layout.origin_col, w);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        b"mergeCell" => {
+                            if let Some(rstr) = attr_value_by_local(&e, b"ref") {
+                                if let Some((a, b)) = rstr.split_once(':') {
+                                    if let (Some((r0, c0)), Some((r1, c1))) =
+                                        (parse_xlsx_cell_ref(a), parse_xlsx_cell_ref(b))
+                                    {
+                                        let lo_r = r0.min(r1);
+                                        let hi_r = r0.max(r1);
+                                        let lo_c = c0.min(c1);
+                                        let hi_c = c0.max(c1);
+                                        if hi_r >= layout.origin_row && hi_c >= layout.origin_col {
+                                            let rr0 = lo_r.saturating_sub(layout.origin_row);
+                                            let cc0 = lo_c.saturating_sub(layout.origin_col);
+                                            let rr1 = hi_r - layout.origin_row;
+                                            let cc1 = hi_c - layout.origin_col;
+                                            if rr1 > rr0 || cc1 > cc0 {
+                                                layout.merges.push((rr0, cc0, rr1, cc1));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    Ok(Event::Eof) | Err(_) => break,
+                    _ => {}
+                }
+                sbuf.clear();
+            }
+        }
+        layouts.push(layout);
+    }
+    layouts
+}
+
+fn render_spreadsheet_to_pdf(
+    sheets: &[SheetData],
+    layouts: Option<&[XlsxSheetLayout]>,
+    pdfa_2b: bool,
+    title: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let mut doc = make_document(pdfa_2b, title)?;
     let font_reg = resolve_font(Some("Arial"), false, false)?;
     let font_bold = resolve_font(Some("Arial"), true, false)?;
@@ -2343,8 +2716,19 @@ fn render_spreadsheet_to_pdf(sheets: &[SheetData], pdfa_2b: bool, title: Option<
         sheets.to_vec()
     };
 
-    for sheet in &effective {
-        let max_cols = sheet.rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+    for (si, sheet) in effective.iter().enumerate() {
+        let layout = layouts.and_then(|ls| ls.get(si));
+        let max_merge_col = layout
+            .map(|l| l.merges.iter().map(|m| m.3 + 1).max().unwrap_or(0))
+            .unwrap_or(0);
+        let max_cols = sheet
+            .rows
+            .iter()
+            .map(|r| r.len())
+            .max()
+            .unwrap_or(1)
+            .max(max_merge_col)
+            .max(1);
         let (page_w, page_h) = if max_cols > 6 {
             (A4_H_PT, A4_W_PT) // landscape
         } else {
@@ -2356,11 +2740,51 @@ fn render_spreadsheet_to_pdf(sheets: &[SheetData], pdfa_2b: bool, title: Option<
         let settings = PageSettings::from_wh(page_w, page_h)
             .ok_or_else(|| "Invalid spreadsheet page dimensions".to_string())?;
 
-        // Smart column widths from content
+        // Build merge span map & covered cells
+        let mut origin_spans: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+        let mut covered: HashSet<(usize, usize)> = HashSet::new();
+        if let Some(l) = layout {
+            for &(r0, c0, r1, c1) in &l.merges {
+                if r0 >= sheet.rows.len() || c0 >= max_cols {
+                    continue;
+                }
+                let end_r = r1.min(sheet.rows.len().saturating_sub(1));
+                let end_c = c1.min(max_cols.saturating_sub(1));
+                let cs = end_c - c0 + 1;
+                let rs = end_r - r0 + 1;
+                if cs > 1 || rs > 1 {
+                    origin_spans.insert((r0, c0), (cs, rs));
+                    for rr in r0..=end_r {
+                        for cc in c0..=end_c {
+                            if (rr, cc) != (r0, c0) {
+                                covered.insert((rr, cc));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Column widths: explicit Excel <col width="..."/> takes priority, else auto-fit from content.
         let mut raw_widths = vec![42.0f32; max_cols];
-        for row in sheet.rows.iter().take(200) {
+        let mut has_explicit = vec![false; max_cols];
+        if let Some(l) = layout {
+            for (ci, &wc) in &l.col_widths_chars {
+                if *ci < max_cols {
+                    raw_widths[*ci] = (wc * 5.4 + 8.0).clamp(24.0, 320.0);
+                    has_explicit[*ci] = true;
+                }
+            }
+        }
+        for (ri, row) in sheet.rows.iter().take(200).enumerate() {
             for (ci, val) in row.iter().enumerate() {
-                let w = (measure_text_with_fallback(val, &font_reg, 8.5, false, false) + 12.0).clamp(32.0, 220.0);
+                if ci >= max_cols || has_explicit[ci] || covered.contains(&(ri, ci)) {
+                    continue;
+                }
+                if origin_spans.get(&(ri, ci)).map(|&(cs, _)| cs > 1).unwrap_or(false) {
+                    continue;
+                }
+                let w = (measure_text_with_fallback(val, &font_reg, 8.5, ri == 0, false) + 12.0).clamp(32.0, 220.0);
                 if w > raw_widths[ci] {
                     raw_widths[ci] = w;
                 }
@@ -2372,6 +2796,55 @@ fn render_spreadsheet_to_pdf(sheets: &[SheetData], pdfa_2b: bool, title: Option<
         } else {
             vec![content_w / max_cols as f32; max_cols]
         };
+        let mut col_x_offsets = Vec::with_capacity(max_cols + 1);
+        let mut acc_x = margin;
+        for &cw in &col_widths {
+            col_x_offsets.push(acc_x);
+            acc_x += cw;
+        }
+        col_x_offsets.push(acc_x);
+
+        // Precompute cell layouts & row heights honoring colspan wrap width and rowspan overflow.
+        let f_size = 8.5f32;
+        let mut row_heights = vec![16.0f32; sheet.rows.len()];
+        let mut pre_lines: HashMap<(usize, usize), Vec<LayoutLine>> = HashMap::new();
+        for (ri, row) in sheet.rows.iter().enumerate() {
+            let is_header = ri == 0;
+            for ci in 0..max_cols {
+                if covered.contains(&(ri, ci)) {
+                    continue;
+                }
+                let (cs, rs) = origin_spans.get(&(ri, ci)).copied().unwrap_or((1, 1));
+                let cell_w: f32 = col_widths[ci..(ci + cs).min(max_cols)].iter().sum();
+                let text = row.get(ci).map(|s| s.as_str()).unwrap_or("");
+                let run = DocxRun {
+                    text: text.to_string(),
+                    bold: is_header || (cs > 1 && ri <= 1),
+                    font_size_pt: Some(f_size),
+                    color: Some(if is_header { "0F172A".to_string() } else { "1E293B".to_string() }),
+                    ..Default::default()
+                };
+                let lines = layout_runs(&[run], (cell_w - 8.0).max(12.0), f_size, is_header || (cs > 1 && ri <= 1), 1.15)?;
+                let h = lines.iter().map(|l| l.height_pt).sum::<f32>() + 6.0;
+                if rs == 1 && h > row_heights[ri] {
+                    row_heights[ri] = h;
+                }
+                pre_lines.insert((ri, ci), lines);
+            }
+        }
+        for (&(r0, c0), &(_cs, rs)) in &origin_spans {
+            if rs > 1 {
+                let end_r = (r0 + rs - 1).min(sheet.rows.len().saturating_sub(1));
+                let span_h: f32 = row_heights[r0..=end_r].iter().sum();
+                let need_h = pre_lines
+                    .get(&(r0, c0))
+                    .map(|ls| ls.iter().map(|l| l.height_pt).sum::<f32>() + 6.0)
+                    .unwrap_or(16.0);
+                if need_h > span_h {
+                    row_heights[end_r] += need_h - span_h;
+                }
+            }
+        }
 
         let mut sheet_page = 1usize;
         let mut page = doc.start_page_with(settings.clone());
@@ -2387,61 +2860,63 @@ fn render_spreadsheet_to_pdf(sheets: &[SheetData], pdfa_2b: bool, title: Option<
         draw_sheet_chrome(&mut surface, &sheet.name, sheet_page);
         let mut cursor_y = margin + 26.0;
 
-        let draw_row = |surface: &mut Surface<'_>, row: &[String], ri: usize, y: f32| -> Result<f32, String> {
+        let draw_row = |surface: &mut Surface<'_>,
+                        ri: usize,
+                        y: f32,
+                        max_y: f32| {
             let is_header = ri == 0;
-            let f_size = 8.5;
-            let mut cell_lines: Vec<Vec<LayoutLine>> = Vec::with_capacity(max_cols);
-            let mut max_h = 16.0f32;
             for ci in 0..max_cols {
-                let text = row.get(ci).map(|s| s.as_str()).unwrap_or("");
-                let run = DocxRun {
-                    text: text.to_string(),
-                    bold: is_header,
-                    font_size_pt: Some(f_size),
-                    color: Some(if is_header { "0F172A".to_string() } else { "1E293B".to_string() }),
-                    ..Default::default()
-                };
-                let lines = layout_runs(&[run], (col_widths[ci] - 8.0).max(12.0), f_size, is_header, 1.15)?;
-                let h = lines.iter().map(|l| l.height_pt).sum::<f32>() + 6.0;
-                if h > max_h {
-                    max_h = h;
+                if covered.contains(&(ri, ci)) {
+                    continue;
                 }
-                cell_lines.push(lines);
-            }
+                let (cs, rs) = origin_spans.get(&(ri, ci)).copied().unwrap_or((1, 1));
+                let x = col_x_offsets[ci];
+                let cw = col_x_offsets[(ci + cs).min(max_cols)] - x;
+                let mut ch: f32 = row_heights[ri..(ri + rs).min(row_heights.len())].iter().sum();
+                if rs > 1 && y + ch > max_y {
+                    ch = (max_y - y).max(row_heights[ri]);
+                }
 
-            let mut x = margin;
-            for ci in 0..max_cols {
-                let cw = col_widths[ci];
                 if is_header {
-                    fill_rect(surface, x, y, cw, max_h, (239, 246, 255), 1.0);
+                    fill_rect(surface, x, y, cw, ch, (239, 246, 255), 1.0);
+                } else if rs > 1 {
+                    fill_rect(surface, x, y, cw, ch, (241, 245, 249), 1.0);
                 } else if ri % 2 == 0 {
-                    fill_rect(surface, x, y, cw, max_h, (248, 250, 252), 1.0);
+                    fill_rect(surface, x, y, cw, ch, (248, 250, 252), 1.0);
                 }
-                stroke_rect(surface, x, y, cw, max_h, (203, 213, 225), 0.45);
-                let text = row.get(ci).map(|s| s.trim()).unwrap_or("");
-                let is_num = !is_header && !text.is_empty() && text.replace([',', '$', '%', ' '], "").parse::<f64>().is_ok();
-                let align = if is_num { Some("right") } else { Some("left") };
-                let para_rtl = paragraph_is_rtl(&cell_lines[ci]);
-                let mut cy = y + 3.0;
-                for line in &cell_lines[ci] {
-                    draw_layout_line(surface, line, x + 4.0, (cw - 8.0).max(12.0), cy, align, para_rtl);
-                    cy += line.height_pt;
+                stroke_rect(surface, x, y, cw, ch, (203, 213, 225), 0.45);
+
+                if let Some(lines) = pre_lines.get(&(ri, ci)) {
+                    let text = sheet.rows[ri].get(ci).map(|s| s.trim()).unwrap_or("");
+                    let is_num = !is_header
+                        && cs == 1
+                        && !text.is_empty()
+                        && text.replace([',', '$', '%', ' '], "").parse::<f64>().is_ok();
+                    let align = if cs > 1 && rs == 1 && ri <= 1 {
+                        Some("center")
+                    } else if is_num {
+                        Some("right")
+                    } else {
+                        Some("left")
+                    };
+                    let para_rtl = paragraph_is_rtl(lines);
+                    let total_text_h: f32 = lines.iter().map(|l| l.height_pt).sum();
+                    let mut cy = if rs > 1 && ch > total_text_h + 6.0 {
+                        y + (ch - total_text_h) * 0.5
+                    } else {
+                        y + 3.0
+                    };
+                    for line in lines {
+                        draw_layout_line(surface, line, x + 4.0, (cw - 8.0).max(12.0), cy, align, para_rtl);
+                        cy += line.height_pt;
+                    }
                 }
-                x += cw;
             }
-            Ok(max_h)
         };
 
-        for (ri, row) in sheet.rows.iter().enumerate() {
-            // Estimate height first
-            let mut est_h = 16.0f32;
-            for ci in 0..max_cols {
-                let text = row.get(ci).map(|s| s.as_str()).unwrap_or("");
-                let w = measure_text_with_fallback(text, &font_reg, 8.5, ri == 0, false);
-                let lines = (w / (col_widths[ci] - 8.0).max(12.0)).ceil().max(1.0);
-                est_h = est_h.max(lines * 10.5 + 6.0);
-            }
-            if cursor_y + est_h > bottom_limit && ri > 0 {
+        for ri in 0..sheet.rows.len() {
+            let rh = row_heights[ri];
+            if cursor_y + rh > bottom_limit && ri > 0 {
                 surface.finish();
                 page.finish();
                 sheet_page += 1;
@@ -2449,12 +2924,12 @@ fn render_spreadsheet_to_pdf(sheets: &[SheetData], pdfa_2b: bool, title: Option<
                 surface = page.surface();
                 draw_sheet_chrome(&mut surface, &sheet.name, sheet_page);
                 cursor_y = margin + 26.0;
-                if let Some(hdr) = sheet.rows.first() {
-                    let hh = draw_row(&mut surface, hdr, 0, cursor_y)?;
-                    cursor_y += hh;
+                if !sheet.rows.is_empty() {
+                    draw_row(&mut surface, 0, cursor_y, bottom_limit);
+                    cursor_y += row_heights[0];
                 }
             }
-            let rh = draw_row(&mut surface, row, ri, cursor_y)?;
+            draw_row(&mut surface, ri, cursor_y, bottom_limit);
             cursor_y += rh;
         }
 
@@ -2469,6 +2944,7 @@ fn render_spreadsheet_to_pdf(sheets: &[SheetData], pdfa_2b: bool, title: Option<
 // Visual PPTX & ODP Parser + Renderer
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct SlideRun {
     text: String,
     bold: bool,
@@ -2479,12 +2955,14 @@ struct SlideRun {
     color: (u8, u8, u8),
 }
 
+#[derive(Clone)]
 struct SlidePara {
     align: String,
     bullet: Option<String>,
     runs: Vec<SlideRun>,
 }
 
+#[derive(Clone)]
 enum SlideVisualEl {
     Shape {
         x_pt: f32,
@@ -2519,11 +2997,105 @@ struct VisualPresentation {
     slides: Vec<VisualSlide>,
 }
 
-fn parse_theme_colors(xml: &str) -> HashMap<String, (u8, u8, u8)> {
-    let mut map = HashMap::new();
+#[derive(Default, Clone)]
+struct PptxTheme {
+    colors: HashMap<String, (u8, u8, u8)>,
+    major_font: Option<String>,
+    minor_font: Option<String>,
+}
+
+#[derive(Default, Clone)]
+struct PptxTextStyle {
+    bold: Option<bool>,
+    italic: Option<bool>,
+    font_size_pt: Option<f32>,
+    font_family: Option<String>,
+    color: Option<(u8, u8, u8)>,
+    align: Option<String>,
+}
+
+impl PptxTextStyle {
+    fn merge_over(&self, base: &Self) -> Self {
+        Self {
+            bold: self.bold.or(base.bold),
+            italic: self.italic.or(base.italic),
+            font_size_pt: self.font_size_pt.or(base.font_size_pt),
+            font_family: self.font_family.clone().or_else(|| base.font_family.clone()),
+            color: self.color.or(base.color),
+            align: self.align.clone().or_else(|| base.align.clone()),
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct PptxPlaceholderInfo {
+    ph_type: Option<String>,
+    ph_idx: Option<String>,
+    x_pt: f32,
+    y_pt: f32,
+    w_pt: f32,
+    h_pt: f32,
+    has_xfrm: bool,
+    fill_rgb: Option<(u8, u8, u8)>,
+    no_fill: bool,
+    stroke_rgb: Option<(u8, u8, u8)>,
+    stroke_w: f32,
+    insets: Option<(f32, f32, f32, f32)>,
+    text_style: PptxTextStyle,
+}
+
+#[derive(Default, Clone)]
+struct PptxLayerInfo {
+    bg_rgb: Option<(u8, u8, u8)>,
+    clr_map: HashMap<String, String>,
+    show_master_sp: bool,
+    title_style: PptxTextStyle,
+    body_style: PptxTextStyle,
+    other_style: PptxTextStyle,
+    placeholders: Vec<PptxPlaceholderInfo>,
+    static_elements: Vec<SlideVisualEl>,
+}
+
+impl PptxLayerInfo {
+    fn find_placeholder(&self, ph_type: Option<&str>, ph_idx: Option<&str>) -> Option<&PptxPlaceholderInfo> {
+        if let (Some(t), Some(i)) = (ph_type, ph_idx) {
+            if let Some(p) = self.placeholders.iter().find(|p| p.ph_type.as_deref() == Some(t) && p.ph_idx.as_deref() == Some(i)) {
+                return Some(p);
+            }
+        }
+        if let Some(i) = ph_idx {
+            if let Some(p) = self.placeholders.iter().find(|p| p.ph_idx.as_deref() == Some(i)) {
+                return Some(p);
+            }
+        }
+        if let Some(t) = ph_type {
+            if let Some(p) = self.placeholders.iter().find(|p| p.ph_type.as_deref() == Some(t)) {
+                return Some(p);
+            }
+            // Treat ctrTitle and title interchangeably when matching templates
+            let alt = match t {
+                "ctrTitle" => Some("title"),
+                "title" => Some("ctrTitle"),
+                "subTitle" => Some("body"),
+                _ => None,
+            };
+            if let Some(a) = alt {
+                if let Some(p) = self.placeholders.iter().find(|p| p.ph_type.as_deref() == Some(a)) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn parse_pptx_theme(xml: &str) -> PptxTheme {
+    let mut theme = PptxTheme::default();
     let mut reader = XmlReader::from_str(xml);
     let mut buf = Vec::new();
     let mut cur_slot: Option<String> = None;
+    let mut in_major = false;
+    let mut in_minor = false;
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
@@ -2533,17 +3105,28 @@ fn parse_theme_colors(xml: &str) -> HashMap<String, (u8, u8, u8)> {
                     | "accent4" | "accent5" | "accent6" | "hlink" | "folHlink" => {
                         cur_slot = Some(ln);
                     }
+                    "majorFont" => in_major = true,
+                    "minorFont" => in_minor = true,
                     "srgbClr" => {
                         if let (Some(slot), Some(val)) = (&cur_slot, attr_value_by_local(&e, b"val")) {
                             if let Some(rgb) = parse_hex_rgb(&val) {
-                                map.insert(slot.clone(), rgb);
+                                theme.colors.insert(slot.clone(), rgb);
                             }
                         }
                     }
                     "sysClr" => {
                         if let (Some(slot), Some(val)) = (&cur_slot, attr_value_by_local(&e, b"lastClr")) {
                             if let Some(rgb) = parse_hex_rgb(&val) {
-                                map.insert(slot.clone(), rgb);
+                                theme.colors.insert(slot.clone(), rgb);
+                            }
+                        }
+                    }
+                    "latin" if in_major || in_minor => {
+                        if let Some(tf) = attr_value_by_local(&e, b"typeface").filter(|s| !s.trim().is_empty()) {
+                            if in_major && theme.major_font.is_none() {
+                                theme.major_font = Some(tf);
+                            } else if in_minor && theme.minor_font.is_none() {
+                                theme.minor_font = Some(tf);
                             }
                         }
                     }
@@ -2555,13 +3138,21 @@ fn parse_theme_colors(xml: &str) -> HashMap<String, (u8, u8, u8)> {
                 if ln == "srgbClr" {
                     if let (Some(slot), Some(val)) = (&cur_slot, attr_value_by_local(&e, b"val")) {
                         if let Some(rgb) = parse_hex_rgb(&val) {
-                            map.insert(slot.clone(), rgb);
+                            theme.colors.insert(slot.clone(), rgb);
                         }
                     }
                 } else if ln == "sysClr" {
                     if let (Some(slot), Some(val)) = (&cur_slot, attr_value_by_local(&e, b"lastClr")) {
                         if let Some(rgb) = parse_hex_rgb(&val) {
-                            map.insert(slot.clone(), rgb);
+                            theme.colors.insert(slot.clone(), rgb);
+                        }
+                    }
+                } else if ln == "latin" && (in_major || in_minor) {
+                    if let Some(tf) = attr_value_by_local(&e, b"typeface").filter(|s| !s.trim().is_empty()) {
+                        if in_major && theme.major_font.is_none() {
+                            theme.major_font = Some(tf);
+                        } else if in_minor && theme.minor_font.is_none() {
+                            theme.minor_font = Some(tf);
                         }
                     }
                 }
@@ -2570,6 +3161,10 @@ fn parse_theme_colors(xml: &str) -> HashMap<String, (u8, u8, u8)> {
                 let ln = String::from_utf8_lossy(local_name(e.name().as_ref())).to_string();
                 if cur_slot.as_deref() == Some(ln.as_str()) {
                     cur_slot = None;
+                } else if ln == "majorFont" {
+                    in_major = false;
+                } else if ln == "minorFont" {
+                    in_minor = false;
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
@@ -2577,18 +3172,36 @@ fn parse_theme_colors(xml: &str) -> HashMap<String, (u8, u8, u8)> {
         }
         buf.clear();
     }
-    map
+    theme
 }
 
-fn resolve_scheme_color(name: &str, theme: &HashMap<String, (u8, u8, u8)>) -> Option<(u8, u8, u8)> {
-    let key = match name {
+fn resolve_pptx_font(tf: &str, theme: &PptxTheme) -> Option<String> {
+    let trimmed = tf.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("+mj-") {
+        theme.major_font.clone()
+    } else if trimmed.starts_with("+mn-") {
+        theme.minor_font.clone()
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn resolve_scheme_color(
+    name: &str,
+    theme: &PptxTheme,
+    clr_map: &HashMap<String, String>,
+) -> Option<(u8, u8, u8)> {
+    let mapped = clr_map.get(name).map(|s| s.as_str()).unwrap_or_else(|| match name {
         "tx1" => "dk1",
         "bg1" => "lt1",
         "tx2" => "dk2",
         "bg2" => "lt2",
         other => other,
-    };
-    theme.get(key).copied()
+    });
+    theme.colors.get(mapped).copied()
 }
 
 fn parse_pptx_rels_map(xml: &str) -> HashMap<String, String> {
@@ -2613,15 +3226,694 @@ fn parse_pptx_rels_map(xml: &str) -> HashMap<String, String> {
     map
 }
 
+fn resolve_pptx_zip_path(base_part: &str, target: &str) -> String {
+    let raw = target.trim().replace('\\', "/");
+    if let Some(abs) = raw.strip_prefix('/') {
+        return abs.to_string();
+    }
+    let mut parts: Vec<&str> = base_part
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn pptx_rels_path_for(part_path: &str) -> String {
+    match part_path.rsplit_once('/') {
+        Some((dir, file)) => format!("{dir}/_rels/{file}.rels"),
+        None => format!("_rels/{part_path}.rels"),
+    }
+}
+
+fn parse_pptx_align(a: &str) -> &'static str {
+    match a {
+        "ctr" => "center",
+        "r" => "right",
+        "just" => "justify",
+        _ => "left",
+    }
+}
+
+fn parse_pptx_layer_xml(
+    xml: &str,
+    part_path: &str,
+    zip: &mut ZipArchive<Cursor<&[u8]>>,
+    rels: &HashMap<String, String>,
+    theme: &PptxTheme,
+    clr_map_override: Option<&HashMap<String, String>>,
+    layout: Option<&PptxLayerInfo>,
+    master: Option<&PptxLayerInfo>,
+    is_content_slide: bool,
+    width_pt: f32,
+    height_pt: f32,
+) -> PptxLayerInfo {
+    let mut info = PptxLayerInfo {
+        show_master_sp: true,
+        ..Default::default()
+    };
+    let mut local_clr_map: HashMap<String, String> = clr_map_override.cloned().unwrap_or_default();
+
+    let mut reader = XmlReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+
+    let mut in_bg = false;
+    let mut in_tx_styles = false;
+    let mut tx_style_slot: u8 = 0; // 1=title, 2=body, 3=other
+    let mut in_sp = false;
+    let mut in_pic = false;
+    let mut in_sppr = false;
+    let mut in_ln = false;
+    let mut in_txbody = false;
+    let mut in_lst_style = false;
+    let mut in_lvl1_ppr = false;
+    let mut in_def_rpr = false;
+    let mut in_p = false;
+    let mut in_ppr = false;
+    let mut in_r = false;
+    let mut in_rpr = false;
+    let mut in_t = false;
+    let mut in_solid_fill = false;
+    let mut fill_target = 0u8; // 1=bg, 2=shape fill, 3=shape stroke, 4=run color, 5=defRPr color
+
+    let mut ph_seen = false;
+    let mut ph_type: Option<String> = None;
+    let mut ph_idx: Option<String> = None;
+    let mut has_xfrm = false;
+    let mut box_xy = (0.0f32, 0.0f32);
+    let mut box_wh = (0.0f32, 0.0f32);
+    let mut sh_fill: Option<(u8, u8, u8)> = None;
+    let mut sh_no_fill = false;
+    let mut sh_stroke: Option<(u8, u8, u8)> = None;
+    let mut sh_stroke_w = 0.75f32;
+    let mut sh_insets: Option<(f32, f32, f32, f32)> = None;
+    let mut sh_lst_style = PptxTextStyle::default();
+    let mut pic_rid: Option<String> = None;
+
+    struct RawSlideRun {
+        text: String,
+        style: PptxTextStyle,
+        underline: bool,
+    }
+    struct RawSlidePara {
+        align: Option<String>,
+        bullet: Option<String>,
+        def_style: PptxTextStyle,
+        runs: Vec<RawSlideRun>,
+    }
+
+    let mut paras: Vec<RawSlidePara> = Vec::new();
+    let mut cur_para = RawSlidePara {
+        align: None,
+        bullet: None,
+        def_style: PptxTextStyle::default(),
+        runs: Vec::new(),
+    };
+    let mut cur_run = RawSlideRun {
+        text: String::new(),
+        style: PptxTextStyle::default(),
+        underline: false,
+    };
+
+    let apply_rpr_style = |e: &quick_xml::events::BytesStart<'_>, st: &mut PptxTextStyle, ul: Option<&mut bool>| {
+        if let Some(b) = attr_value_by_local(e, b"b") {
+            st.bold = Some(b == "1" || b.eq_ignore_ascii_case("true"));
+        }
+        if let Some(it) = attr_value_by_local(e, b"i") {
+            st.italic = Some(it == "1" || it.eq_ignore_ascii_case("true"));
+        }
+        if let Some(ul_ref) = ul {
+            if let Some(u) = attr_value_by_local(e, b"u") {
+                *ul_ref = u != "none" && u != "0";
+            }
+        }
+        if let Some(sz) = attr_value_by_local(e, b"sz").and_then(|v| v.parse::<f32>().ok()) {
+            if sz > 100.0 {
+                st.font_size_pt = Some(sz / 100.0);
+            }
+        }
+    };
+
+    fn target_def_style<'a>(
+        in_tx_styles: bool,
+        tx_style_slot: u8,
+        in_lst_style: bool,
+        in_ppr: bool,
+        info: &'a mut PptxLayerInfo,
+        sh_lst_style: &'a mut PptxTextStyle,
+        cur_para: &'a mut RawSlidePara,
+    ) -> &'a mut PptxTextStyle {
+        if in_tx_styles {
+            match tx_style_slot {
+                1 => &mut info.title_style,
+                2 => &mut info.body_style,
+                _ => &mut info.other_style,
+            }
+        } else if in_lst_style {
+            sh_lst_style
+        } else {
+            let _ = in_ppr;
+            &mut cur_para.def_style
+        }
+    }
+
+    let parse_color = |e: &quick_xml::events::BytesStart<'_>, is_scheme: bool, cmap: &HashMap<String, String>| {
+        let val = attr_value_by_local(e, b"val")?;
+        if is_scheme {
+            resolve_scheme_color(&val, theme, cmap)
+        } else {
+            parse_hex_rgb(&val)
+        }
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
+                b"sld" | b"sldLayout" => {
+                    if let Some(sm) = attr_value_by_local(&e, b"showMasterSp") {
+                        info.show_master_sp = sm != "0" && !sm.eq_ignore_ascii_case("false");
+                    }
+                }
+                b"clrMap" => {
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(local_name(attr.key.as_ref())).to_string();
+                        if let Ok(v) = attr.unescape_value() {
+                            let vs = v.to_string();
+                            info.clr_map.insert(k.clone(), vs.clone());
+                            local_clr_map.insert(k, vs);
+                        }
+                    }
+                }
+                b"bg" => in_bg = true,
+                b"txStyles" => in_tx_styles = true,
+                b"titleStyle" if in_tx_styles => tx_style_slot = 1,
+                b"bodyStyle" if in_tx_styles => tx_style_slot = 2,
+                b"otherStyle" if in_tx_styles => tx_style_slot = 3,
+                b"lvl1pPr" => {
+                    in_lvl1_ppr = true;
+                    if let Some(a) = attr_value_by_local(&e, b"algn") {
+                        let st = target_def_style(in_tx_styles, tx_style_slot, in_lst_style, in_ppr, &mut info, &mut sh_lst_style, &mut cur_para);
+                        st.align = Some(parse_pptx_align(&a).to_string());
+                    }
+                }
+                b"defRPr" => {
+                    in_def_rpr = true;
+                    let st = target_def_style(in_tx_styles, tx_style_slot, in_lst_style, in_ppr, &mut info, &mut sh_lst_style, &mut cur_para);
+                    apply_rpr_style(&e, st, None);
+                }
+                b"sp" => {
+                    in_sp = true;
+                    ph_seen = false;
+                    ph_type = None;
+                    ph_idx = None;
+                    has_xfrm = false;
+                    box_xy = (0.0, 0.0);
+                    box_wh = (0.0, 0.0);
+                    sh_fill = None;
+                    sh_no_fill = false;
+                    sh_stroke = None;
+                    sh_stroke_w = 0.75;
+                    sh_insets = None;
+                    sh_lst_style = PptxTextStyle::default();
+                    paras.clear();
+                }
+                b"pic" => {
+                    in_pic = true;
+                    has_xfrm = false;
+                    box_xy = (0.0, 0.0);
+                    box_wh = (0.0, 0.0);
+                    pic_rid = None;
+                }
+                b"ph" if in_sp => {
+                    ph_seen = true;
+                    ph_type = attr_value_by_local(&e, b"type");
+                    ph_idx = attr_value_by_local(&e, b"idx");
+                }
+                b"spPr" if in_sp || in_pic => in_sppr = true,
+                b"ln" if in_sppr => {
+                    in_ln = true;
+                    if let Some(w) = attr_value_by_local(&e, b"w").and_then(|v| v.parse::<f32>().ok()) {
+                        sh_stroke_w = (w / EMU_PER_PT).max(0.25);
+                    }
+                }
+                b"solidFill" => {
+                    in_solid_fill = true;
+                    fill_target = if in_rpr {
+                        4
+                    } else if in_def_rpr {
+                        5
+                    } else if in_ln {
+                        3
+                    } else if in_sppr && in_sp {
+                        2
+                    } else if in_bg {
+                        1
+                    } else {
+                        0
+                    };
+                }
+                b"srgbClr" | b"schemeClr" if in_solid_fill => {
+                    let is_scheme = local_name(e.name().as_ref()) == b"schemeClr";
+                    if let Some(rgb) = parse_color(&e, is_scheme, &local_clr_map) {
+                        match fill_target {
+                            1 => info.bg_rgb = Some(rgb),
+                            2 => sh_fill = Some(rgb),
+                            3 => sh_stroke = Some(rgb),
+                            4 => cur_run.style.color = Some(rgb),
+                            5 => {
+                                let st = target_def_style(in_tx_styles, tx_style_slot, in_lst_style, in_ppr, &mut info, &mut sh_lst_style, &mut cur_para);
+                                st.color = Some(rgb);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                b"txBody" if in_sp => in_txbody = true,
+                b"lstStyle" if in_txbody => in_lst_style = true,
+                b"p" if in_txbody => {
+                    in_p = true;
+                    cur_para = RawSlidePara {
+                        align: None,
+                        bullet: None,
+                        def_style: PptxTextStyle::default(),
+                        runs: Vec::new(),
+                    };
+                }
+                b"bodyPr" if in_txbody => {
+                    let l = attr_value_by_local(&e, b"lIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                    let t = attr_value_by_local(&e, b"tIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                    let r = attr_value_by_local(&e, b"rIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                    let b = attr_value_by_local(&e, b"bIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                    if l.is_some() || t.is_some() || r.is_some() || b.is_some() {
+                        sh_insets = Some((l.unwrap_or(0.0), t.unwrap_or(0.0), r.unwrap_or(0.0), b.unwrap_or(0.0)));
+                    }
+                }
+                b"pPr" if in_p => {
+                    in_ppr = true;
+                    if let Some(a) = attr_value_by_local(&e, b"algn") {
+                        cur_para.align = Some(parse_pptx_align(&a).to_string());
+                    }
+                }
+                b"r" if in_p => {
+                    in_r = true;
+                    cur_run = RawSlideRun {
+                        text: String::new(),
+                        style: PptxTextStyle::default(),
+                        underline: false,
+                    };
+                }
+                b"rPr" if in_r => {
+                    in_rpr = true;
+                    apply_rpr_style(&e, &mut cur_run.style, Some(&mut cur_run.underline));
+                }
+                b"latin" if in_rpr || in_def_rpr => {
+                    if let Some(tf) = attr_value_by_local(&e, b"typeface").and_then(|s| resolve_pptx_font(&s, theme)) {
+                        if in_rpr {
+                            cur_run.style.font_family = Some(tf);
+                        } else {
+                            let st = target_def_style(in_tx_styles, tx_style_slot, in_lst_style, in_ppr, &mut info, &mut sh_lst_style, &mut cur_para);
+                            st.font_family = Some(tf);
+                        }
+                    }
+                }
+                b"t" if in_r => in_t = true,
+                _ => {}
+            },
+            Ok(Event::Empty(e)) => match local_name(e.name().as_ref()) {
+                b"clrMap" => {
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(local_name(attr.key.as_ref())).to_string();
+                        if let Ok(v) = attr.unescape_value() {
+                            let vs = v.to_string();
+                            info.clr_map.insert(k.clone(), vs.clone());
+                            local_clr_map.insert(k, vs);
+                        }
+                    }
+                }
+                b"bodyPr" if in_txbody => {
+                    let l = attr_value_by_local(&e, b"lIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                    let t = attr_value_by_local(&e, b"tIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                    let r = attr_value_by_local(&e, b"rIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                    let b = attr_value_by_local(&e, b"bIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
+                    if l.is_some() || t.is_some() || r.is_some() || b.is_some() {
+                        sh_insets = Some((l.unwrap_or(0.0), t.unwrap_or(0.0), r.unwrap_or(0.0), b.unwrap_or(0.0)));
+                    }
+                }
+                b"ph" if in_sp => {
+                    ph_seen = true;
+                    ph_type = attr_value_by_local(&e, b"type");
+                    ph_idx = attr_value_by_local(&e, b"idx");
+                }
+                b"off" if in_sppr => {
+                    has_xfrm = true;
+                    if let (Some(x), Some(y)) = (attr_value_by_local(&e, b"x"), attr_value_by_local(&e, b"y")) {
+                        if let (Ok(xn), Ok(yn)) = (x.parse::<f32>(), y.parse::<f32>()) {
+                            box_xy = (xn / EMU_PER_PT, yn / EMU_PER_PT);
+                        }
+                    }
+                }
+                b"ext" if in_sppr => {
+                    if let (Some(cx), Some(cy)) = (attr_value_by_local(&e, b"cx"), attr_value_by_local(&e, b"cy")) {
+                        if let (Ok(cxn), Ok(cyn)) = (cx.parse::<f32>(), cy.parse::<f32>()) {
+                            box_wh = (cxn / EMU_PER_PT, cyn / EMU_PER_PT);
+                        }
+                    }
+                }
+                b"blip" if in_pic => {
+                    pic_rid = attr_value_by_local(&e, b"embed");
+                }
+                b"noFill" if in_sppr => {
+                    if in_ln {
+                        sh_stroke = None;
+                    } else {
+                        sh_fill = None;
+                        sh_no_fill = true;
+                    }
+                }
+                b"srgbClr" | b"schemeClr" if in_solid_fill => {
+                    let is_scheme = local_name(e.name().as_ref()) == b"schemeClr";
+                    if let Some(rgb) = parse_color(&e, is_scheme, &local_clr_map) {
+                        match fill_target {
+                            1 => info.bg_rgb = Some(rgb),
+                            2 => sh_fill = Some(rgb),
+                            3 => sh_stroke = Some(rgb),
+                            4 => cur_run.style.color = Some(rgb),
+                            5 => {
+                                let st = target_def_style(in_tx_styles, tx_style_slot, in_lst_style, in_ppr, &mut info, &mut sh_lst_style, &mut cur_para);
+                                st.color = Some(rgb);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                b"lvl1pPr" => {
+                    if let Some(a) = attr_value_by_local(&e, b"algn") {
+                        let st = target_def_style(in_tx_styles, tx_style_slot, in_lst_style, in_ppr, &mut info, &mut sh_lst_style, &mut cur_para);
+                        st.align = Some(parse_pptx_align(&a).to_string());
+                    }
+                }
+                b"defRPr" => {
+                    let st = target_def_style(in_tx_styles, tx_style_slot, in_lst_style, in_ppr, &mut info, &mut sh_lst_style, &mut cur_para);
+                    apply_rpr_style(&e, st, None);
+                }
+                b"pPr" if in_p => {
+                    if let Some(a) = attr_value_by_local(&e, b"algn") {
+                        cur_para.align = Some(parse_pptx_align(&a).to_string());
+                    }
+                }
+                b"buChar" if in_p => {
+                    cur_para.bullet = attr_value_by_local(&e, b"char").or_else(|| Some("•".to_string()));
+                }
+                b"rPr" if in_r => {
+                    apply_rpr_style(&e, &mut cur_run.style, Some(&mut cur_run.underline));
+                }
+                b"latin" if in_rpr || in_def_rpr || (in_lvl1_ppr && !in_p) => {
+                    if let Some(tf) = attr_value_by_local(&e, b"typeface").and_then(|s| resolve_pptx_font(&s, theme)) {
+                        if in_rpr {
+                            cur_run.style.font_family = Some(tf);
+                        } else {
+                            let st = target_def_style(in_tx_styles, tx_style_slot, in_lst_style, in_ppr, &mut info, &mut sh_lst_style, &mut cur_para);
+                            st.font_family = Some(tf);
+                        }
+                    }
+                }
+                b"br" if in_p => {
+                    cur_para.runs.push(RawSlideRun {
+                        text: "\n".to_string(),
+                        style: cur_run.style.clone(),
+                        underline: false,
+                    });
+                }
+                _ => {}
+            },
+            Ok(Event::Text(e)) if in_t => {
+                if let Ok(t) = e.unescape() {
+                    cur_run.text.push_str(&t);
+                }
+            }
+            Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
+                b"bg" => in_bg = false,
+                b"txStyles" => {
+                    in_tx_styles = false;
+                    tx_style_slot = 0;
+                }
+                b"titleStyle" | b"bodyStyle" | b"otherStyle" if in_tx_styles => tx_style_slot = 0,
+                b"lvl1pPr" => in_lvl1_ppr = false,
+                b"defRPr" => in_def_rpr = false,
+                b"solidFill" => {
+                    in_solid_fill = false;
+                    fill_target = 0;
+                }
+                b"ln" => in_ln = false,
+                b"spPr" => in_sppr = false,
+                b"t" => in_t = false,
+                b"rPr" => in_rpr = false,
+                b"r" if in_r => {
+                    if !cur_run.text.is_empty() {
+                        cur_para.runs.push(std::mem::replace(
+                            &mut cur_run,
+                            RawSlideRun {
+                                text: String::new(),
+                                style: PptxTextStyle::default(),
+                                underline: false,
+                            },
+                        ));
+                    }
+                    in_r = false;
+                }
+                b"pPr" => in_ppr = false,
+                b"p" if in_p => {
+                    paras.push(std::mem::replace(
+                        &mut cur_para,
+                        RawSlidePara {
+                            align: None,
+                            bullet: None,
+                            def_style: PptxTextStyle::default(),
+                            runs: Vec::new(),
+                        },
+                    ));
+                    in_p = false;
+                }
+                b"lstStyle" => in_lst_style = false,
+                b"txBody" => in_txbody = false,
+                b"sp" if in_sp => {
+                    if !is_content_slide && ph_seen {
+                        // Store placeholder geometry & text style only (never render template hint text).
+                        info.placeholders.push(PptxPlaceholderInfo {
+                            ph_type: ph_type.take(),
+                            ph_idx: ph_idx.take(),
+                            x_pt: box_xy.0,
+                            y_pt: box_xy.1,
+                            w_pt: box_wh.0,
+                            h_pt: box_wh.1,
+                            has_xfrm,
+                            fill_rgb: sh_fill,
+                            no_fill: sh_no_fill,
+                            stroke_rgb: sh_stroke,
+                            stroke_w: sh_stroke_w,
+                            insets: sh_insets,
+                            text_style: sh_lst_style.clone(),
+                        });
+                    } else {
+                        let layout_ph = if ph_seen {
+                            layout.and_then(|l| l.find_placeholder(ph_type.as_deref(), ph_idx.as_deref()))
+                        } else {
+                            None
+                        };
+                        let master_ph = if ph_seen {
+                            master.and_then(|m| m.find_placeholder(ph_type.as_deref(), ph_idx.as_deref()))
+                        } else {
+                            None
+                        };
+
+                        if !has_xfrm || (box_wh.0 <= 1.0 && box_wh.1 <= 1.0) {
+                            if let Some(lp) = layout_ph.filter(|p| p.has_xfrm && p.w_pt > 1.0 && p.h_pt > 1.0) {
+                                box_xy = (lp.x_pt, lp.y_pt);
+                                box_wh = (lp.w_pt, lp.h_pt);
+                                has_xfrm = true;
+                            } else if let Some(mp) = master_ph.filter(|p| p.has_xfrm && p.w_pt > 1.0 && p.h_pt > 1.0) {
+                                box_xy = (mp.x_pt, mp.y_pt);
+                                box_wh = (mp.w_pt, mp.h_pt);
+                                has_xfrm = true;
+                            }
+                        }
+                        if !has_xfrm || (box_wh.0 <= 1.0 && box_wh.1 <= 1.0) {
+                            match ph_type.as_deref() {
+                                Some("title") | Some("ctrTitle") => {
+                                    box_xy = (48.0, 36.0);
+                                    box_wh = (width_pt - 96.0, 84.0);
+                                }
+                                _ => {
+                                    box_xy = (48.0, 132.0);
+                                    box_wh = (width_pt - 96.0, height_pt - 172.0);
+                                }
+                            }
+                        }
+
+                        if !sh_no_fill && sh_fill.is_none() {
+                            sh_fill = layout_ph
+                                .filter(|p| !p.no_fill)
+                                .and_then(|p| p.fill_rgb)
+                                .or_else(|| master_ph.filter(|p| !p.no_fill).and_then(|p| p.fill_rgb));
+                        }
+                        if sh_stroke.is_none() {
+                            sh_stroke = layout_ph
+                                .and_then(|p| p.stroke_rgb)
+                                .or_else(|| master_ph.and_then(|p| p.stroke_rgb));
+                            if let Some(lp) = layout_ph.filter(|p| p.stroke_rgb.is_some()) {
+                                sh_stroke_w = lp.stroke_w;
+                            } else if let Some(mp) = master_ph.filter(|p| p.stroke_rgb.is_some()) {
+                                sh_stroke_w = mp.stroke_w;
+                            }
+                        }
+                        if sh_insets.is_none() {
+                            sh_insets = layout_ph
+                                .and_then(|p| p.insets)
+                                .or_else(|| master_ph.and_then(|p| p.insets));
+                        }
+
+                        let is_title = matches!(ph_type.as_deref(), Some("title") | Some("ctrTitle"));
+                        let is_body = matches!(ph_type.as_deref(), Some("body") | Some("subTitle")) || ph_seen && !is_title;
+                        let mut base_style = PptxTextStyle {
+                            bold: Some(is_title),
+                            italic: Some(false),
+                            font_size_pt: Some(if is_title { 28.0 } else { 16.0 }),
+                            font_family: None,
+                            color: Some((17, 24, 39)),
+                            align: Some("left".to_string()),
+                        };
+                        if let Some(m) = master {
+                            let m_tx = if is_title {
+                                &m.title_style
+                            } else if is_body {
+                                &m.body_style
+                            } else {
+                                &m.other_style
+                            };
+                            base_style = m_tx.merge_over(&base_style);
+                        }
+                        if let Some(mp) = master_ph {
+                            base_style = mp.text_style.merge_over(&base_style);
+                        }
+                        if let Some(lp) = layout_ph {
+                            base_style = lp.text_style.merge_over(&base_style);
+                        }
+                        let shape_style = sh_lst_style.merge_over(&base_style);
+
+                        let resolved_paras: Vec<SlidePara> = paras
+                            .drain(..)
+                            .map(|rp| {
+                                let p_style = rp.def_style.merge_over(&shape_style);
+                                let align = rp
+                                    .align
+                                    .or_else(|| p_style.align.clone())
+                                    .unwrap_or_else(|| "left".to_string());
+                                let runs = rp
+                                    .runs
+                                    .into_iter()
+                                    .map(|rr| {
+                                        let rs = rr.style.merge_over(&p_style);
+                                        SlideRun {
+                                            text: rr.text,
+                                            bold: rs.bold.unwrap_or(false),
+                                            italic: rs.italic.unwrap_or(false),
+                                            underline: rr.underline,
+                                            font_size_pt: rs.font_size_pt.unwrap_or(14.0),
+                                            font_family: rs.font_family,
+                                            color: rs.color.unwrap_or((17, 24, 39)),
+                                        }
+                                    })
+                                    .collect();
+                                SlidePara {
+                                    align,
+                                    bullet: rp.bullet,
+                                    runs,
+                                }
+                            })
+                            .collect();
+
+                        if sh_fill.is_some()
+                            || sh_stroke.is_some()
+                            || resolved_paras.iter().any(|p| !p.runs.is_empty())
+                        {
+                            let (il, it, ir, _ib) = sh_insets.unwrap_or_else(|| {
+                                if sh_fill.is_some() || sh_stroke.is_some() {
+                                    (6.0, 4.0, 6.0, 4.0)
+                                } else {
+                                    (0.0, 0.0, 0.0, 0.0)
+                                }
+                            });
+                            info.static_elements.push(SlideVisualEl::Shape {
+                                x_pt: box_xy.0,
+                                y_pt: box_xy.1,
+                                w_pt: box_wh.0,
+                                h_pt: box_wh.1,
+                                fill_rgb: sh_fill,
+                                stroke_rgb: sh_stroke,
+                                stroke_w: sh_stroke_w,
+                                inset_l: il,
+                                inset_t: it,
+                                inset_r: ir,
+                                paras: resolved_paras,
+                            });
+                        }
+                    }
+                    in_sp = false;
+                }
+                b"pic" if in_pic => {
+                    if let Some(rid) = pic_rid.take() {
+                        if let Some(target) = rels.get(&rid) {
+                            let zip_target = resolve_pptx_zip_path(part_path, target);
+                            if let Ok(mut entry) = zip.by_name(&zip_target) {
+                                let mut img_bytes = Vec::new();
+                                if entry.read_to_end(&mut img_bytes).is_ok() && !img_bytes.is_empty() {
+                                    info.static_elements.push(SlideVisualEl::Picture {
+                                        x_pt: box_xy.0,
+                                        y_pt: box_xy.1,
+                                        w_pt: box_wh.0.max(10.0),
+                                        h_pt: box_wh.1.max(10.0),
+                                        bytes: img_bytes,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    in_pic = false;
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    info
+}
+
+fn read_zip_string(zip: &mut ZipArchive<Cursor<&[u8]>>, path: &str) -> Option<String> {
+    let mut entry = zip.by_name(path).ok()?;
+    let mut s = String::new();
+    entry.read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
 fn parse_pptx_visual_slides_slice(bytes: &[u8]) -> Result<VisualPresentation, String> {
     let mut zip = ZipArchive::new(Cursor::new(bytes))
         .map_err(|e| format!("Invalid PPTX archive: {e}"))?;
 
     // Slide dimensions from ppt/presentation.xml
     let (mut width_pt, mut height_pt) = (960.0f32, 540.0f32);
-    if let Ok(mut entry) = zip.by_name("ppt/presentation.xml") {
-        let mut xml = String::new();
-        let _ = entry.read_to_string(&mut xml);
+    if let Some(xml) = read_zip_string(&mut zip, "ppt/presentation.xml") {
         let mut r = XmlReader::from_str(&xml);
         let mut buf = Vec::new();
         loop {
@@ -2643,14 +3935,10 @@ fn parse_pptx_visual_slides_slice(bytes: &[u8]) -> Result<VisualPresentation, St
         }
     }
 
-    // Theme colors
-    let theme = if let Ok(mut entry) = zip.by_name("ppt/theme/theme1.xml") {
-        let mut xml = String::new();
-        let _ = entry.read_to_string(&mut xml);
-        parse_theme_colors(&xml)
-    } else {
-        HashMap::new()
-    };
+    // Theme colors and major/minor fonts
+    let theme = read_zip_string(&mut zip, "ppt/theme/theme1.xml")
+        .map(|xml| parse_pptx_theme(&xml))
+        .unwrap_or_default();
 
     // Ordered slides
     let mut slide_entries: BTreeMap<usize, String> = BTreeMap::new();
@@ -2665,421 +3953,112 @@ fn parse_pptx_visual_slides_slice(bytes: &[u8]) -> Result<VisualPresentation, St
         }
     }
 
+    let mut master_cache: HashMap<String, PptxLayerInfo> = HashMap::new();
+    let mut layout_cache: HashMap<String, (PptxLayerInfo, Option<String>)> = HashMap::new();
     let mut slides = Vec::new();
-    for (num, slide_path) in slide_entries {
-        let rels_path = format!("ppt/slides/_rels/slide{num}.xml.rels");
-        let rels = if let Ok(mut entry) = zip.by_name(&rels_path) {
-            let mut s = String::new();
-            let _ = entry.read_to_string(&mut s);
-            parse_pptx_rels_map(&s)
-        } else {
-            HashMap::new()
-        };
 
-        let mut xml = String::new();
-        zip.by_name(&slide_path)
-            .map_err(|e| format!("Failed reading {slide_path}: {e}"))?
-            .read_to_string(&mut xml)
-            .map_err(|e| format!("Failed decoding {slide_path}: {e}"))?;
+    for (_num, slide_path) in slide_entries {
+        let slide_rels = read_zip_string(&mut zip, &pptx_rels_path_for(&slide_path))
+            .map(|s| parse_pptx_rels_map(&s))
+            .unwrap_or_default();
 
-        let mut reader = XmlReader::from_str(&xml);
-        reader.config_mut().trim_text(false);
-        let mut buf = Vec::new();
+        let layout_path = slide_rels
+            .values()
+            .find(|t| t.contains("slideLayout"))
+            .map(|t| resolve_pptx_zip_path(&slide_path, t));
 
-        let mut bg_rgb: Option<(u8, u8, u8)> = None;
-        let mut elements: Vec<SlideVisualEl> = Vec::new();
-
-        let mut in_bg = false;
-        let mut in_sp = false;
-        let mut in_pic = false;
-        let mut in_sppr = false;
-        let mut in_ln = false;
-        let mut in_txbody = false;
-        let mut in_p = false;
-        let mut in_r = false;
-        let mut in_t = false;
-        let mut in_solid_fill = false;
-        let mut fill_target = 0u8; // 1=bg, 2=shape fill, 3=shape stroke, 4=run text color
-
-        let mut ph_type: Option<String> = None;
-        let mut box_xy = (0.0f32, 0.0f32);
-        let mut box_wh = (0.0f32, 0.0f32);
-        let mut has_xfrm = false;
-        let mut sh_fill: Option<(u8, u8, u8)> = None;
-        let mut sh_stroke: Option<(u8, u8, u8)> = None;
-        let mut sh_stroke_w = 0.75f32;
-        let mut sh_insets: Option<(f32, f32, f32, f32)> = None;
-        let mut pic_rid: Option<String> = None;
-        let mut paras: Vec<SlidePara> = Vec::new();
-        let mut cur_para = SlidePara {
-            align: "left".to_string(),
-            bullet: None,
-            runs: Vec::new(),
-        };
-        let mut cur_run = SlideRun {
-            text: String::new(),
-            bold: false,
-            italic: false,
-            underline: false,
-            font_size_pt: 14.0,
-            font_family: None,
-            color: (17, 24, 39),
-        };
-
-        let parse_color_attr = |e: &quick_xml::events::BytesStart<'_>, is_scheme: bool| -> Option<(u8, u8, u8)> {
-            let val = attr_value_by_local(e, b"val")?;
-            if is_scheme {
-                resolve_scheme_color(&val, &theme)
+        let (layout_info, master_path) = if let Some(lp) = layout_path {
+            if let Some(cached) = layout_cache.get(&lp) {
+                (Some(cached.0.clone()), cached.1.clone())
             } else {
-                parse_hex_rgb(&val)
-            }
-        };
+                let l_rels = read_zip_string(&mut zip, &pptx_rels_path_for(&lp))
+                    .map(|s| parse_pptx_rels_map(&s))
+                    .unwrap_or_default();
+                let mp = l_rels
+                    .values()
+                    .find(|t| t.contains("slideMaster"))
+                    .map(|t| resolve_pptx_zip_path(&lp, t));
 
-        let assign_color = |target: u8,
-                            rgb: (u8, u8, u8),
-                            bg_rgb: &mut Option<(u8, u8, u8)>,
-                            sh_fill: &mut Option<(u8, u8, u8)>,
-                            sh_stroke: &mut Option<(u8, u8, u8)>,
-                            cur_run: &mut SlideRun| {
-            match target {
-                1 => *bg_rgb = Some(rgb),
-                2 => *sh_fill = Some(rgb),
-                3 => *sh_stroke = Some(rgb),
-                4 => cur_run.color = rgb,
-                _ => {}
-            }
-        };
+                let m_info = if let Some(ref mp_str) = mp {
+                    if let Some(mc) = master_cache.get(mp_str) {
+                        Some(mc.clone())
+                    } else if let Some(m_xml) = read_zip_string(&mut zip, mp_str) {
+                        let m_rels = read_zip_string(&mut zip, &pptx_rels_path_for(mp_str))
+                            .map(|s| parse_pptx_rels_map(&s))
+                            .unwrap_or_default();
+                        let parsed = parse_pptx_layer_xml(
+                            &m_xml, mp_str, &mut zip, &m_rels, &theme, None, None, None, false, width_pt, height_pt,
+                        );
+                        master_cache.insert(mp_str.clone(), parsed.clone());
+                        Some(parsed)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
-                    b"bg" => in_bg = true,
-                    b"sp" => {
-                        in_sp = true;
-                        ph_type = None;
-                        has_xfrm = false;
-                        box_xy = (0.0, 0.0);
-                        box_wh = (0.0, 0.0);
-                        sh_fill = None;
-                        sh_stroke = None;
-                        sh_stroke_w = 0.75;
-                        sh_insets = None;
-                        paras.clear();
-                    }
-                    b"pic" => {
-                        in_pic = true;
-                        has_xfrm = false;
-                        box_xy = (0.0, 0.0);
-                        box_wh = (0.0, 0.0);
-                        pic_rid = None;
-                    }
-                    b"ph" if in_sp => {
-                        ph_type = attr_value_by_local(&e, b"type");
-                    }
-                    b"spPr" if in_sp || in_pic => in_sppr = true,
-                    b"ln" if in_sppr => {
-                        in_ln = true;
-                        if let Some(w) = attr_value_by_local(&e, b"w") {
-                            if let Ok(wn) = w.parse::<f32>() {
-                                sh_stroke_w = (wn / EMU_PER_PT).max(0.25);
-                            }
-                        }
-                    }
-                    b"solidFill" => {
-                        in_solid_fill = true;
-                        fill_target = if in_r {
-                            4
-                        } else if in_ln {
-                            3
-                        } else if in_sppr && in_sp {
-                            2
-                        } else if in_bg {
-                            1
-                        } else {
-                            0
-                        };
-                    }
-                    b"srgbClr" if in_solid_fill => {
-                        if let Some(rgb) = parse_color_attr(&e, false) {
-                            assign_color(fill_target, rgb, &mut bg_rgb, &mut sh_fill, &mut sh_stroke, &mut cur_run);
-                        }
-                    }
-                    b"schemeClr" if in_solid_fill => {
-                        if let Some(rgb) = parse_color_attr(&e, true) {
-                            assign_color(fill_target, rgb, &mut bg_rgb, &mut sh_fill, &mut sh_stroke, &mut cur_run);
-                        }
-                    }
-                    b"txBody" if in_sp => in_txbody = true,
-                    b"p" if in_txbody => {
-                        in_p = true;
-                        cur_para = SlidePara {
-                            align: "left".to_string(),
-                            bullet: None,
-                            runs: Vec::new(),
-                        };
-                    }
-                    b"bodyPr" if in_txbody => {
-                        let l = attr_value_by_local(&e, b"lIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
-                        let t = attr_value_by_local(&e, b"tIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
-                        let r = attr_value_by_local(&e, b"rIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
-                        let b = attr_value_by_local(&e, b"bIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
-                        if l.is_some() || t.is_some() || r.is_some() || b.is_some() {
-                            sh_insets = Some((l.unwrap_or(0.0), t.unwrap_or(0.0), r.unwrap_or(0.0), b.unwrap_or(0.0)));
-                        }
-                    }
-                    b"pPr" if in_p => {
-                        if let Some(a) = attr_value_by_local(&e, b"algn") {
-                            cur_para.align = match a.as_str() {
-                                "ctr" => "center".to_string(),
-                                "r" => "right".to_string(),
-                                "just" => "justify".to_string(),
-                                _ => "left".to_string(),
-                            };
-                        }
-                    }
-                    b"r" if in_p => {
-                        in_r = true;
-                        let is_title = matches!(ph_type.as_deref(), Some("title") | Some("ctrTitle"));
-                        cur_run = SlideRun {
-                            text: String::new(),
-                            bold: is_title,
-                            italic: false,
-                            underline: false,
-                            font_size_pt: if is_title { 28.0 } else { 16.0 },
-                            font_family: None,
-                            color: (17, 24, 39),
-                        };
-                    }
-                    b"rPr" if in_r => {
-                        if let Some(b) = attr_value_by_local(&e, b"b") {
-                            cur_run.bold = b == "1" || b.eq_ignore_ascii_case("true");
-                        }
-                        if let Some(it) = attr_value_by_local(&e, b"i") {
-                            cur_run.italic = it == "1" || it.eq_ignore_ascii_case("true");
-                        }
-                        if let Some(u) = attr_value_by_local(&e, b"u") {
-                            cur_run.underline = u != "none" && u != "0";
-                        }
-                        if let Some(sz) = attr_value_by_local(&e, b"sz") {
-                            if let Ok(szn) = sz.parse::<f32>() {
-                                if szn > 100.0 {
-                                    cur_run.font_size_pt = szn / 100.0;
-                                }
-                            }
-                        }
-                    }
-                    b"t" if in_r => in_t = true,
-                    _ => {}
-                },
-                Ok(Event::Empty(e)) => match local_name(e.name().as_ref()) {
-                    b"bodyPr" if in_txbody => {
-                        let l = attr_value_by_local(&e, b"lIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
-                        let t = attr_value_by_local(&e, b"tIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
-                        let r = attr_value_by_local(&e, b"rIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
-                        let b = attr_value_by_local(&e, b"bIns").and_then(|v| v.parse::<f32>().ok()).map(|n| n / EMU_PER_PT);
-                        if l.is_some() || t.is_some() || r.is_some() || b.is_some() {
-                            sh_insets = Some((l.unwrap_or(0.0), t.unwrap_or(0.0), r.unwrap_or(0.0), b.unwrap_or(0.0)));
-                        }
-                    }
-                    b"ph" if in_sp => ph_type = attr_value_by_local(&e, b"type"),
-                    b"off" if in_sppr => {
-                        has_xfrm = true;
-                        if let (Some(x), Some(y)) = (attr_value_by_local(&e, b"x"), attr_value_by_local(&e, b"y")) {
-                            if let (Ok(xn), Ok(yn)) = (x.parse::<f32>(), y.parse::<f32>()) {
-                                box_xy = (xn / EMU_PER_PT, yn / EMU_PER_PT);
-                            }
-                        }
-                    }
-                    b"ext" if in_sppr => {
-                        if let (Some(cx), Some(cy)) = (attr_value_by_local(&e, b"cx"), attr_value_by_local(&e, b"cy")) {
-                            if let (Ok(cxn), Ok(cyn)) = (cx.parse::<f32>(), cy.parse::<f32>()) {
-                                box_wh = (cxn / EMU_PER_PT, cyn / EMU_PER_PT);
-                            }
-                        }
-                    }
-                    b"blip" if in_pic => {
-                        pic_rid = attr_value_by_local(&e, b"embed");
-                    }
-                    b"noFill" if in_sppr => {
-                        if in_ln {
-                            sh_stroke = None;
-                        } else {
-                            sh_fill = None;
-                        }
-                    }
-                    b"srgbClr" if in_solid_fill => {
-                        if let Some(rgb) = parse_color_attr(&e, false) {
-                            assign_color(fill_target, rgb, &mut bg_rgb, &mut sh_fill, &mut sh_stroke, &mut cur_run);
-                        }
-                    }
-                    b"schemeClr" if in_solid_fill => {
-                        if let Some(rgb) = parse_color_attr(&e, true) {
-                            assign_color(fill_target, rgb, &mut bg_rgb, &mut sh_fill, &mut sh_stroke, &mut cur_run);
-                        }
-                    }
-                    b"pPr" if in_p => {
-                        if let Some(a) = attr_value_by_local(&e, b"algn") {
-                            cur_para.align = match a.as_str() {
-                                "ctr" => "center".to_string(),
-                                "r" => "right".to_string(),
-                                "just" => "justify".to_string(),
-                                _ => "left".to_string(),
-                            };
-                        }
-                    }
-                    b"buChar" if in_p => {
-                        cur_para.bullet = attr_value_by_local(&e, b"char").or_else(|| Some("•".to_string()));
-                    }
-                    b"rPr" if in_r => {
-                        if let Some(b) = attr_value_by_local(&e, b"b") {
-                            cur_run.bold = b == "1" || b.eq_ignore_ascii_case("true");
-                        }
-                        if let Some(it) = attr_value_by_local(&e, b"i") {
-                            cur_run.italic = it == "1" || it.eq_ignore_ascii_case("true");
-                        }
-                        if let Some(u) = attr_value_by_local(&e, b"u") {
-                            cur_run.underline = u != "none" && u != "0";
-                        }
-                        if let Some(sz) = attr_value_by_local(&e, b"sz") {
-                            if let Ok(szn) = sz.parse::<f32>() {
-                                if szn > 100.0 {
-                                    cur_run.font_size_pt = szn / 100.0;
-                                }
-                            }
-                        }
-                    }
-                    b"latin" if in_r => {
-                        if let Some(tf) = attr_value_by_local(&e, b"typeface") {
-                            if !tf.starts_with('+') {
-                                cur_run.font_family = Some(tf);
-                            }
-                        }
-                    }
-                    b"br" if in_p => {
-                        cur_para.runs.push(SlideRun {
-                            text: "\n".to_string(),
-                            bold: false,
-                            italic: false,
-                            underline: false,
-                            font_size_pt: cur_run.font_size_pt,
-                            font_family: cur_run.font_family.clone(),
-                            color: cur_run.color,
-                        });
-                    }
-                    _ => {}
-                },
-                Ok(Event::Text(e)) if in_t => {
-                    if let Ok(t) = e.unescape() {
-                        cur_run.text.push_str(&t);
-                    }
+                let parsed_l = read_zip_string(&mut zip, &lp).map(|l_xml| {
+                    parse_pptx_layer_xml(
+                        &l_xml,
+                        &lp,
+                        &mut zip,
+                        &l_rels,
+                        &theme,
+                        m_info.as_ref().map(|m| &m.clr_map),
+                        None,
+                        m_info.as_ref(),
+                        false,
+                        width_pt,
+                        height_pt,
+                    )
+                });
+                if let Some(ref pl) = parsed_l {
+                    layout_cache.insert(lp.clone(), (pl.clone(), mp.clone()));
                 }
-                Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
-                    b"bg" => in_bg = false,
-                    b"solidFill" => {
-                        in_solid_fill = false;
-                        fill_target = 0;
-                    }
-                    b"ln" => in_ln = false,
-                    b"spPr" => in_sppr = false,
-                    b"t" => in_t = false,
-                    b"r" if in_r => {
-                        if !cur_run.text.is_empty() {
-                            cur_para.runs.push(std::mem::replace(
-                                &mut cur_run,
-                                SlideRun {
-                                    text: String::new(),
-                                    bold: false,
-                                    italic: false,
-                                    underline: false,
-                                    font_size_pt: 14.0,
-                                    font_family: None,
-                                    color: (17, 24, 39),
-                                },
-                            ));
-                        }
-                        in_r = false;
-                    }
-                    b"p" if in_p => {
-                        paras.push(std::mem::replace(
-                            &mut cur_para,
-                            SlidePara {
-                                align: "left".to_string(),
-                                bullet: None,
-                                runs: Vec::new(),
-                            },
-                        ));
-                        in_p = false;
-                    }
-                    b"txBody" => in_txbody = false,
-                    b"sp" if in_sp => {
-                        if !has_xfrm || (box_wh.0 <= 1.0 && box_wh.1 <= 1.0) {
-                            match ph_type.as_deref() {
-                                Some("title") | Some("ctrTitle") => {
-                                    box_xy = (48.0, 36.0);
-                                    box_wh = (width_pt - 96.0, 84.0);
-                                }
-                                _ => {
-                                    box_xy = (48.0, 132.0);
-                                    box_wh = (width_pt - 96.0, height_pt - 172.0);
-                                }
-                            }
-                        }
-                        if sh_fill.is_some() || sh_stroke.is_some() || paras.iter().any(|p| !p.runs.is_empty()) {
-                            let (il, it, ir, _ib) = sh_insets.unwrap_or_else(|| {
-                                if sh_fill.is_some() || sh_stroke.is_some() {
-                                    (6.0, 4.0, 6.0, 4.0)
-                                } else {
-                                    (0.0, 0.0, 0.0, 0.0)
-                                }
-                            });
-                            elements.push(SlideVisualEl::Shape {
-                                x_pt: box_xy.0,
-                                y_pt: box_xy.1,
-                                w_pt: box_wh.0,
-                                h_pt: box_wh.1,
-                                fill_rgb: sh_fill,
-                                stroke_rgb: sh_stroke,
-                                stroke_w: sh_stroke_w,
-                                inset_l: il,
-                                inset_t: it,
-                                inset_r: ir,
-                                paras: std::mem::take(&mut paras),
-                            });
-                        }
-                        in_sp = false;
-                    }
-                    b"pic" if in_pic => {
-                        if let Some(rid) = pic_rid.take() {
-                            if let Some(target) = rels.get(&rid) {
-                                let clean = target.trim_start_matches("../").trim_start_matches('/');
-                                let zip_target = if clean.starts_with("ppt/") {
-                                    clean.to_string()
-                                } else {
-                                    format!("ppt/{clean}")
-                                };
-                                if let Ok(mut entry) = zip.by_name(&zip_target) {
-                                    let mut img_bytes = Vec::new();
-                                    if entry.read_to_end(&mut img_bytes).is_ok() && !img_bytes.is_empty() {
-                                        elements.push(SlideVisualEl::Picture {
-                                            x_pt: box_xy.0,
-                                            y_pt: box_xy.1,
-                                            w_pt: box_wh.0.max(10.0),
-                                            h_pt: box_wh.1.max(10.0),
-                                            bytes: img_bytes,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        in_pic = false;
-                    }
-                    _ => {}
-                },
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
+                (parsed_l, mp)
             }
-            buf.clear();
+        } else {
+            (None, None)
+        };
+
+        let master_info = master_path.and_then(|mp| master_cache.get(&mp).cloned());
+
+        let xml = read_zip_string(&mut zip, &slide_path)
+            .ok_or_else(|| format!("Failed reading {slide_path}"))?;
+
+        let slide_layer = parse_pptx_layer_xml(
+            &xml,
+            &slide_path,
+            &mut zip,
+            &slide_rels,
+            &theme,
+            master_info.as_ref().map(|m| &m.clr_map),
+            layout_info.as_ref(),
+            master_info.as_ref(),
+            true,
+            width_pt,
+            height_pt,
+        );
+
+        let bg_rgb = slide_layer
+            .bg_rgb
+            .or_else(|| layout_info.as_ref().and_then(|l| l.bg_rgb))
+            .or_else(|| master_info.as_ref().and_then(|m| m.bg_rgb));
+
+        let show_master = slide_layer.show_master_sp
+            && layout_info.as_ref().map(|l| l.show_master_sp).unwrap_or(true);
+
+        let mut elements = Vec::new();
+        if show_master {
+            if let Some(m) = master_info {
+                elements.extend(m.static_elements);
+            }
         }
+        if let Some(l) = layout_info {
+            elements.extend(l.static_elements);
+        }
+        elements.extend(slide_layer.static_elements);
 
         slides.push(VisualSlide { bg_rgb, elements });
     }
@@ -3511,13 +4490,14 @@ fn render_bytes_to_pdf_with_title(
             renderer.render_blocks(&blocks).map_err(map_render_err)
         }
         OfficeFormat::Xlsx | OfficeFormat::Xls | OfficeFormat::Ods => {
-            if let EditableDocument::Spreadsheet { sheets, .. } =
-                load_spreadsheet_calamine_slice(bytes, format.as_ext()).map_err(OfficeError::Parse)?
-            {
-                render_spreadsheet_to_pdf(&sheets, pdfa_2b, title).map_err(map_render_err)
+            let (sheets, origins) =
+                load_spreadsheet_with_origins(bytes, format.as_ext()).map_err(OfficeError::Parse)?;
+            let layouts = if format == OfficeFormat::Xlsx {
+                Some(parse_xlsx_sheet_layouts(bytes, &origins))
             } else {
-                Err(OfficeError::Parse("Unexpected document kind for spreadsheet".to_string()))
-            }
+                None
+            };
+            render_spreadsheet_to_pdf(&sheets, layouts.as_deref(), pdfa_2b, title).map_err(map_render_err)
         }
         OfficeFormat::Csv => {
             let mut rdr = csv::ReaderBuilder::new()
@@ -3530,7 +4510,7 @@ fn render_bytes_to_pdf_with_title(
                 rows.push(record.iter().map(|s| s.to_string()).collect());
             }
             let name = title.unwrap_or("Sheet1").to_string();
-            render_spreadsheet_to_pdf(&[SheetData { name, rows }], pdfa_2b, title).map_err(map_render_err)
+            render_spreadsheet_to_pdf(&[SheetData { name, rows }], None, pdfa_2b, title).map_err(map_render_err)
         }
         OfficeFormat::Pptx => {
             let pres = parse_pptx_visual_slides_slice(bytes).map_err(OfficeError::Parse)?;
@@ -3834,5 +4814,208 @@ mod tests {
         assert!(p1.contains("Page 1"), "expected 'Page 1' on page 1, got: {p1:?}");
         assert!(p2.contains("Page 2"), "expected 'Page 2' on page 2, got: {p2:?}");
         assert!(!p1.contains("99") && !p2.contains("99"), "stale cached field text must be replaced");
+    }
+
+    #[cfg(feature = "pdf-import")]
+    fn build_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let mut cur = Cursor::new(Vec::new());
+        {
+            let mut z = ZipWriter::new(&mut cur);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for (name, data) in entries {
+                z.start_file(*name, opts).unwrap();
+                z.write_all(data).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        cur.into_inner()
+    }
+
+    #[cfg(feature = "pdf-import")]
+    #[test]
+    fn test_pptx_master_layout_theme_inheritance() {
+        let pres = br#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#;
+        let theme = br#"<?xml version="1.0" encoding="UTF-8"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme><a:dk1><a:srgbClr val="0F172A"/></a:dk1><a:lt1><a:srgbClr val="F8FAFC"/></a:lt1><a:accent1><a:srgbClr val="1E3A8A"/></a:accent1><a:accent2><a:srgbClr val="F59E0B"/></a:accent2></a:clrScheme><a:fontScheme><a:majorFont><a:latin typeface="Georgia"/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#;
+        let master = br#"<?xml version="1.0" encoding="UTF-8"?><p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:bg><p:bgPr><a:solidFill><a:schemeClr val="accent1"/></a:solidFill></p:bgPr></p:bg><p:spTree><p:sp><p:spPr><a:xfrm><a:off x="0" y="6400800"/><a:ext cx="12192000" cy="457200"/></a:xfrm><a:solidFill><a:schemeClr val="dk1"/></a:solidFill></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1100"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:rPr><a:t>MASTER_FOOTER_STATIC</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="609600" y="457200"/><a:ext cx="10972800" cy="1143000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>Click to edit Master title style</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:txStyles><p:titleStyle><a:lvl1pPr><a:defRPr sz="3400" b="1"><a:solidFill><a:schemeClr val="accent2"/></a:solidFill><a:latin typeface="+mj-lt"/></a:defRPr></a:lvl1pPr></p:titleStyle><p:bodyStyle><a:lvl1pPr><a:defRPr sz="1800"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill><a:latin typeface="+mn-lt"/></a:defRPr></a:lvl1pPr></p:bodyStyle></p:txStyles></p:sldMaster>"#;
+        let layout = br#"<?xml version="1.0" encoding="UTF-8"?><p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="609600" y="533400"/><a:ext cx="10972800" cy="990600"/></a:xfrm></p:spPr></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="609600" y="1905000"/><a:ext cx="10972800" cy="3962400"/></a:xfrm></p:spPr></p:sp></p:spTree></p:cSld></p:sldLayout>"#;
+        let layout_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#;
+        let slide1 = br#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>Inherited Title</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>Inherited Body</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+        let slide_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#;
+        let pptx = build_zip_bytes(&[
+            ("ppt/presentation.xml", pres),
+            ("ppt/theme/theme1.xml", theme),
+            ("ppt/slideMasters/slideMaster1.xml", master),
+            ("ppt/slideLayouts/slideLayout1.xml", layout),
+            ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", layout_rels),
+            ("ppt/slides/slide1.xml", slide1),
+            ("ppt/slides/_rels/slide1.xml.rels", slide_rels),
+        ]);
+        let pdf_bytes = render_bytes_to_pdf_with_title(&pptx, OfficeFormat::Pptx, false, None).unwrap();
+        let pdfium = bind_pdfium().unwrap();
+        let doc = pdfium.load_pdf_from_byte_slice(&pdf_bytes, None).unwrap();
+        let p0 = doc.pages().get(0).unwrap();
+        let txt = p0.text().unwrap().all();
+        assert!(txt.contains("Inherited Title") && txt.contains("Inherited Body"));
+        assert!(txt.contains("MASTER_FOOTER_STATIC"));
+        assert!(!txt.contains("Click to edit"), "master placeholder hint text must not render");
+        let rendered = ralvah_pdf::render_pdf_bytes_to_rgb(&pdf_bytes, 72).unwrap();
+        let corner = rendered[0].0.get_pixel(10, 10);
+        assert!(corner[2] > corner[0].saturating_add(40), "expected inherited dark blue bg pixel, got {corner:?}");
+    }
+
+    #[cfg(feature = "pdf-import")]
+    #[test]
+    fn test_docx_keep_next_prevents_orphan_heading() {
+        let make_docx = |with_keep_next: bool| {
+            let mut body = String::from(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            );
+            // Compact page (220pt tall, 36pt top/bottom margins -> ~148pt body height).
+            // 5 short paragraphs with 12pt after-spacing take ~124pt, leaving ~24pt free:
+            // enough for KEEPNEXT_HEADING alone (~17pt), NOT enough for heading + 2 lines of body (~42pt).
+            for i in 1..=5 {
+                body.push_str(&format!(
+                    r#"<w:p><w:pPr><w:spacing w:after="240"/></w:pPr><w:r><w:t>Filler line {i:02}</w:t></w:r></w:p>"#
+                ));
+            }
+            if with_keep_next {
+                body.push_str(
+                    r#"<w:p><w:pPr><w:keepNext/><w:keepLines/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>KEEPNEXT_HEADING</w:t></w:r></w:p>"#,
+                );
+            } else {
+                body.push_str(
+                    r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>KEEPNEXT_HEADING</w:t></w:r></w:p>"#,
+                );
+            }
+            body.push_str(
+                r#"<w:p><w:r><w:t>KEEPNEXT_BODY: This multi-line clinical paragraph exceeds the remaining space on page one so the heading with keepNext must move to page two alongside it. Adding extra words guarantees clean wrapping across four lines on a compact page.</w:t></w:r></w:p>
+                   <w:sectPr><w:pgSz w:w="11906" w:h="4400"/><w:pgMar w:top="720" w:right="1080" w:bottom="720" w:left="1080"/></w:sectPr>
+                   </w:body></w:document>"#,
+            );
+            build_zip_bytes(&[("word/document.xml", body.as_bytes())])
+        };
+
+        let pdfium = bind_pdfium().unwrap();
+
+        let ctrl_pdf = render_bytes_to_pdf_with_title(&make_docx(false), OfficeFormat::Docx, false, None).unwrap();
+        let ctrl_doc = pdfium.load_pdf_from_byte_slice(&ctrl_pdf, None).unwrap();
+        assert!(ctrl_doc.pages().len() >= 2, "control expected overflow to page 2");
+        let ctrl_p1 = ctrl_doc.pages().get(0).unwrap().text().unwrap().all();
+        assert!(ctrl_p1.contains("KEEPNEXT_HEADING"), "control without keepNext should keep heading on page 1");
+
+        let pdf_bytes = render_bytes_to_pdf_with_title(&make_docx(true), OfficeFormat::Docx, false, None).unwrap();
+        let doc = pdfium.load_pdf_from_byte_slice(&pdf_bytes, None).unwrap();
+        assert!(doc.pages().len() >= 2, "expected overflow to page 2");
+        let p1 = doc.pages().get(0).unwrap().text().unwrap().all();
+        let p2 = doc.pages().get(1).unwrap().text().unwrap().all();
+        assert!(
+            !p1.contains("KEEPNEXT_HEADING") && p2.contains("KEEPNEXT_HEADING") && p2.contains("KEEPNEXT_BODY"),
+            "keepNext must move heading onto page 2 alongside its body (p1_h={}, p2_h={}, p2_b={})",
+            p1.contains("KEEPNEXT_HEADING"),
+            p2.contains("KEEPNEXT_HEADING"),
+            p2.contains("KEEPNEXT_BODY")
+        );
+    }
+
+    #[cfg(feature = "pdf-import")]
+    #[test]
+    fn test_docx_two_columns_and_floating_table_wrap() {
+        let mut doc_xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+               <w:tbl><w:tblPr><w:tblW w:w="3000" w:type="dxa"/><w:tblpPr w:tblpXSpec="right"/></w:tblPr>
+                 <w:tblGrid><w:gridCol w:w="1500"/><w:gridCol w:w="1500"/></w:tblGrid>
+                 <w:tr><w:tc><w:p><w:r><w:t>Vital</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>98%</w:t></w:r></w:p></w:tc></w:tr>
+               </w:tbl>
+               <w:p><w:r><w:t>WRAP_LEFT_TEXT flowing beside the right-aligned floating table.</w:t></w:r></w:p>
+               <w:p><w:pPr><w:sectPr><w:cols w:num="1"/></w:sectPr></w:pPr></w:p>"#,
+        );
+        for i in 1..=20 {
+            doc_xml.push_str(&format!(
+                r#"<w:p><w:pPr><w:spacing w:after="120"/></w:pPr><w:r><w:t>COL_ITEM_{i:02}: Editorial column text comparing clinical wait times and readmission rates across wards.</w:t></w:r></w:p>"#
+            ));
+        }
+        doc_xml.push_str(
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/><w:cols w:num="2" w:space="720"/></w:sectPr></w:body></w:document>"#,
+        );
+        let docx = build_zip_bytes(&[("word/document.xml", doc_xml.as_bytes())]);
+        let pdf_bytes = render_bytes_to_pdf_with_title(&docx, OfficeFormat::Docx, false, None).unwrap();
+        let pdfium = bind_pdfium().unwrap();
+        let doc = pdfium.load_pdf_from_byte_slice(&pdf_bytes, None).unwrap();
+        assert!(doc.pages().len() >= 2);
+        let p2_text = doc.pages().get(1).unwrap().text().unwrap().all();
+        assert!(p2_text.contains("COL_ITEM_01") && p2_text.contains("COL_ITEM_20"));
+        let rendered = ralvah_pdf::render_pdf_bytes_to_rgb(&pdf_bytes, 72).unwrap();
+        let img = &rendered[1].0;
+        let w = img.width();
+        let h = img.height();
+        let dark_in_band = |x0: u32, x1: u32| -> usize {
+            let mut count = 0usize;
+            for y in (h / 10)..(h * 9 / 10) {
+                for x in x0..x1 {
+                    let p = img.get_pixel(x, y);
+                    if p[0] < 120 && p[1] < 120 && p[2] < 120 {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        let left_ink = dark_in_band(w / 10, w * 44 / 100);
+        let gutter_ink = dark_in_band(w * 48 / 100, w * 52 / 100);
+        let right_ink = dark_in_band(w * 54 / 100, w * 9 / 10);
+        assert!(left_ink > 100 && right_ink > 100, "expected ink in both columns (left={left_ink}, right={right_ink})");
+        assert_eq!(gutter_ink, 0, "expected clean vertical gutter between columns, got {gutter_ink} dark px");
+    }
+
+    #[cfg(feature = "pdf-import")]
+    #[test]
+    fn test_xlsx_merged_cells_and_col_widths() {
+        let ct = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
+        let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+        let wb = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Merged" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let wb_rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+        let sheet = br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="1" width="12" customWidth="1"/><col min="2" max="3" width="10" customWidth="1"/><col min="4" max="4" width="42" customWidth="1"/></cols><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>WIDE_MERGED_BANNER_HEADER_SINGLE_LINE</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>GroupA</t></is></c><c r="B2"><v>10</v></c><c r="C2"><v>20</v></c><c r="D2" t="inlineStr"><is><t>Detailed clinical note inside wide column D</t></is></c></row><row r="3"><c r="B3"><v>30</v></c><c r="C3"><v>40</v></c><c r="D3" t="inlineStr"><is><t>Second note</t></is></c></row><row r="4"><c r="B4"><v>50</v></c><c r="C4"><v>60</v></c><c r="D4" t="inlineStr"><is><t>Third note</t></is></c></row></sheetData><mergeCells count="2"><mergeCell ref="A1:D1"/><mergeCell ref="A2:A4"/></mergeCells></worksheet>"#;
+        let xlsx = build_zip_bytes(&[
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", rels),
+            ("xl/workbook.xml", wb),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ]);
+        let pdf_bytes = render_bytes_to_pdf_with_title(&xlsx, OfficeFormat::Xlsx, false, None).unwrap();
+        let pdfium = bind_pdfium().unwrap();
+        let doc = pdfium.load_pdf_from_byte_slice(&pdf_bytes, None).unwrap();
+        let p0 = doc.pages().get(0).unwrap();
+        let txt = p0.text().unwrap().all();
+        assert!(txt.contains("WIDE_MERGED_BANNER_HEADER_SINGLE_LINE"));
+        assert!(txt.contains("GroupA") && txt.contains("Third note"));
+        let visual = ralvah_pdf::layout::extract_pdf_visual_document_bytes(&pdf_bytes).unwrap();
+        let html = &visual.pages[0].html;
+        assert!(html.contains("WIDE_MERGED_BANNER_HEADER_SINGLE_LINE"), "merged banner must stay contiguous on one line");
+        let rendered = ralvah_pdf::render_pdf_bytes_to_rgb(&pdf_bytes, 72).unwrap();
+        let img = &rendered[0].0;
+        let mut banner_rows_with_ink = 0usize;
+        // Row 1 banner sits near the top of the sheet table (y ~ 62..84pt at 72 DPI).
+        for y in 62..84 {
+            let mut row_ink = false;
+            for x in 40..(img.width() - 40) {
+                let p = img.get_pixel(x, y);
+                if p[0] < 90 && p[1] < 90 && p[2] < 90 {
+                    row_ink = true;
+                    break;
+                }
+            }
+            if row_ink {
+                banner_rows_with_ink += 1;
+            }
+        }
+        assert!(
+            banner_rows_with_ink > 0 && banner_rows_with_ink <= 12,
+            "expected merged banner text on a single line (<=12px tall), got {banner_rows_with_ink}px"
+        );
     }
 }

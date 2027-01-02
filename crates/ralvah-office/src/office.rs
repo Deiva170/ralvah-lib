@@ -880,6 +880,7 @@ pub(crate) struct DocxRun {
     pub(crate) image_data_url: Option<String>,
     pub(crate) image_w_pt: Option<f32>,
     pub(crate) image_h_pt: Option<f32>,
+    pub(crate) image_float: Option<String>,  // "left" | "right" | "center"
 }
 
 #[derive(Default, Clone)]
@@ -896,7 +897,13 @@ struct DocxParagraph {
     runs: Vec<DocxRun>,
     page_break_before: bool,
     page_break_after: bool,
+    keep_next: bool,
+    keep_lines: bool,
     is_divider_rule: bool,
+    has_sect_pr: bool,
+    sect_cols: usize,
+    sect_col_gap_pt: f32,
+    sect_continuous: bool,
 }
 
 impl DocxParagraph {
@@ -912,20 +919,36 @@ impl DocxParagraph {
                 .all(|r| r.text.is_empty() && r.image_data_url.is_none())
     }
 
+    fn pagination_attrs(&self) -> String {
+        let mut out = String::new();
+        if self.keep_next {
+            out.push_str(r#" data-keep-next="true""#);
+        }
+        if self.keep_lines {
+            out.push_str(r#" data-keep-lines="true""#);
+        }
+        out
+    }
+
     fn to_inner_html(&self) -> String {
         let mut out = String::new();
         for r in &self.runs {
             if let Some(ref url) = r.image_data_url {
+                let float_attr = r
+                    .image_float
+                    .as_deref()
+                    .map(|f| format!(r#" data-float="{f}""#))
+                    .unwrap_or_default();
                 if let (Some(wpt), Some(hpt)) = (r.image_w_pt, r.image_h_pt) {
                     let ws = format_pt_num_clean(wpt);
                     let hs = format_pt_num_clean(hpt);
                     out.push_str(&format!(
-                        r#"<img src="{}" style="width:{ws}pt; max-width:100%; height:auto;" data-pdf-w-pt="{ws}" data-pdf-h-pt="{hs}" />"#,
+                        r#"<img src="{}" style="width:{ws}pt; max-width:100%; height:auto;" data-pdf-w-pt="{ws}" data-pdf-h-pt="{hs}"{float_attr} />"#,
                         escape_html(url)
                     ));
                 } else {
                     out.push_str(&format!(
-                        r#"<img src="{}" style="max-width:100%; height:auto;" />"#,
+                        r#"<img src="{}" style="max-width:100%; height:auto;"{float_attr} />"#,
                         escape_html(url)
                     ));
                 }
@@ -1047,6 +1070,10 @@ struct DocxTableState {
     border_inside_v: bool,
     borders_seen: bool,
     border_color: Option<String>,
+    table_width_twips: Option<f32>,
+    table_width_pct: Option<f32>,
+    table_align: Option<String>,
+    float_side: Option<String>,
 }
 
 fn parse_docx_rels(rels_xml: &str) -> HashMap<String, String> {
@@ -1236,6 +1263,18 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
     let mut in_rpr_depth: usize = 0;
     let mut in_t_depth: usize = 0;
     let mut pending_extent_pt: Option<(f32, f32)> = None;
+    let mut in_wp_anchor = false;
+    let mut in_wp_pos_h = false;
+    let mut in_wp_align = false;
+    let mut anchor_pos_h_align: Option<String> = None;
+    let mut anchor_wraps_text = false;
+    let mut in_ppr_sect = false;
+    let mut in_body_sect = false;
+    let mut sections: Vec<(String, usize, f32, bool)> = Vec::new();
+    let mut body_sect_cols: usize = 1;
+    let mut body_sect_gap_pt: f32 = 36.0;
+    let mut body_sect_continuous = false;
+    let mut saw_any_sect_cols = false;
 
     let flush_list = |in_list: &mut Option<bool>, html: &mut String| {
         if let Some(is_ord) = in_list.take() {
@@ -1243,7 +1282,7 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
         }
     };
 
-    let render_table_html = |mut tbl: DocxTableState| -> String {
+    let render_table_html = |mut tbl: DocxTableState, pmeta: Option<&PageLayoutMeta>| -> String {
         // Compute rowspan from vMerge flags
         let nrows = tbl.rows.len();
         for r in 0..nrows {
@@ -1332,8 +1371,29 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
             Vec::new()
         };
 
+        let page_content_twips = pmeta
+            .map(|m| ((m.width_pt - m.margin_left_pt - m.margin_right_pt).max(120.0)) * 20.0)
+            .unwrap_or(9746.0);
+        let eff_tbl_w_pct = tbl.table_width_pct.or_else(|| {
+            tbl.table_width_twips
+                .filter(|&w| w > 100.0)
+                .map(|w| ((w / page_content_twips) * 100.0).clamp(15.0, 100.0))
+        });
+        let mut extra_tbl_attrs = String::new();
+        if let Some(wp) = eff_tbl_w_pct {
+            if wp < 99.5 {
+                extra_tbl_attrs.push_str(&format!(r#" data-table-width-pct="{wp:.1}""#));
+            }
+        }
+        if let Some(ref al) = tbl.table_align {
+            extra_tbl_attrs.push_str(&format!(r#" data-table-align="{al}""#));
+        }
+        if let Some(ref fs) = tbl.float_side {
+            extra_tbl_attrs.push_str(&format!(r#" data-float="{fs}""#));
+        }
+
         let mut out = format!(
-            r#"<table data-border-style="{bstyle}" data-border-color="{bcolor}" style="--tbl-border:{bcolor};">"#
+            r#"<table data-border-style="{bstyle}" data-border-color="{bcolor}"{extra_tbl_attrs} style="--tbl-border:{bcolor};">"#
         );
         if !col_widths_pct.is_empty() {
             out.push_str("<colgroup>");
@@ -1571,8 +1631,21 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                 p.page_break_before = true;
             }
         }
+        b"keepNext" => {
+            let val = attr_value_by_local(e, b"val").unwrap_or_default();
+            if !val.eq_ignore_ascii_case("0") && !val.eq_ignore_ascii_case("false") {
+                p.keep_next = true;
+            }
+        }
+        b"keepLines" => {
+            let val = attr_value_by_local(e, b"val").unwrap_or_default();
+            if !val.eq_ignore_ascii_case("0") && !val.eq_ignore_ascii_case("false") {
+                p.keep_lines = true;
+            }
+        }
         b"sectPr" => {
             p.page_break_after = true;
+            p.has_sect_pr = true;
         }
         b"bottom" if in_pbdr => {
             let val = attr_value_by_local(e, b"val").unwrap_or_default();
@@ -1655,6 +1728,50 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                         cell.width_twips = Some(val);
                     }
                 }
+            }
+            _ => {}
+        }
+    };
+
+    let apply_tblpr_elem = |ln: &[u8],
+                            e: &quick_xml::events::BytesStart<'_>,
+                            t: &mut DocxTableState| {
+        match ln {
+            b"tblW" => {
+                let ty = attr_value_by_local(e, b"type").unwrap_or_default();
+                if let Some(w) = attr_value_by_local(e, b"w").and_then(|v| v.parse::<f32>().ok()) {
+                    if ty.eq_ignore_ascii_case("pct") && w > 0.0 {
+                        t.table_width_pct = Some((w / 50.0).clamp(15.0, 100.0));
+                    } else if (ty.eq_ignore_ascii_case("dxa") || ty.is_empty()) && w > 100.0 {
+                        t.table_width_twips = Some(w);
+                    }
+                }
+            }
+            b"jc" => {
+                if let Some(v) = attr_value_by_local(e, b"val") {
+                    t.table_align = match v.to_ascii_lowercase().as_str() {
+                        "right" | "end" => Some("right".to_string()),
+                        "center" => Some("center".to_string()),
+                        "left" | "start" => Some("left".to_string()),
+                        _ => None,
+                    };
+                }
+            }
+            b"tblpPr" => {
+                let side = attr_value_by_local(e, b"tblpXSpec")
+                    .and_then(|v| match v.to_ascii_lowercase().as_str() {
+                        "right" | "outside" => Some("right".to_string()),
+                        "left" | "inside" => Some("left".to_string()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        attr_value_by_local(e, b"tblpX")
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .map(|x| if x > 3000.0 { "right".to_string() } else { "left".to_string() })
+                    })
+                    .unwrap_or_else(|| "left".to_string());
+                t.float_side = Some(side.clone());
+                t.table_align = Some(side);
             }
             _ => {}
         }
@@ -1769,6 +1886,67 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                     b"t" if !run_stack.is_empty() => {
                         in_t_depth += 1;
                     }
+                    b"anchor" => {
+                        in_wp_anchor = true;
+                        in_wp_pos_h = false;
+                        in_wp_align = false;
+                        anchor_pos_h_align = None;
+                        anchor_wraps_text = false;
+                    }
+                    b"positionH" if in_wp_anchor => {
+                        in_wp_pos_h = true;
+                    }
+                    b"align" if in_wp_pos_h => {
+                        in_wp_align = true;
+                    }
+                    b"wrapSquare" | b"wrapTight" | b"wrapThrough" if in_wp_anchor => {
+                        anchor_wraps_text = true;
+                    }
+                    b"sectPr" => {
+                        if in_ppr_depth > 0 {
+                            in_ppr_sect = true;
+                            if let Some(p) = p_stack.last_mut() {
+                                p.has_sect_pr = true;
+                                p.page_break_after = true;
+                            }
+                        } else {
+                            in_body_sect = true;
+                        }
+                    }
+                    b"cols" if in_ppr_sect || in_body_sect => {
+                        let num = attr_value_by_local(&e, b"num")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 3);
+                        let gap_pt = attr_value_by_local(&e, b"space")
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .map(|tw| (tw / 20.0).clamp(8.0, 72.0))
+                            .unwrap_or(36.0);
+                        if num > 1 {
+                            saw_any_sect_cols = true;
+                        }
+                        if in_ppr_sect {
+                            if let Some(p) = p_stack.last_mut() {
+                                p.sect_cols = num;
+                                p.sect_col_gap_pt = gap_pt;
+                            }
+                        } else {
+                            body_sect_cols = num;
+                            body_sect_gap_pt = gap_pt;
+                        }
+                    }
+                    b"type" if in_ppr_sect || in_body_sect => {
+                        let is_cont = attr_value_by_local(&e, b"val")
+                            .map(|v| v.eq_ignore_ascii_case("continuous"))
+                            .unwrap_or(false);
+                        if in_ppr_sect {
+                            if let Some(p) = p_stack.last_mut() {
+                                p.sect_continuous = is_cont;
+                            }
+                        } else {
+                            body_sect_continuous = is_cont;
+                        }
+                    }
                     b"extent" => {
                         if let (Some(cx), Some(cy)) = (
                             attr_value_by_local(&e, b"cx").and_then(|v| v.parse::<f32>().ok()),
@@ -1788,10 +1966,16 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                                     Some((w, h)) => (Some(w), Some(h)),
                                     None => (None, None),
                                 };
+                                let img_float = if in_wp_anchor && anchor_wraps_text {
+                                    anchor_pos_h_align.clone()
+                                } else {
+                                    None
+                                };
                                 let img_run = DocxRun {
                                     image_data_url: Some(url),
                                     image_w_pt: wpt,
                                     image_h_pt: hpt,
+                                    image_float: img_float,
                                     ..Default::default()
                                 };
                                 if let Some(p) = p_stack.last_mut() {
@@ -1850,6 +2034,8 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                         } else if let Some(t) = tbl_stack.last_mut() {
                             if t.in_tbl_borders {
                                 apply_border_flag(ln, &e, t);
+                            } else if t.in_tblpr && !t.in_cell {
+                                apply_tblpr_elem(ln, &e, t);
                             } else if t.in_tcpr {
                                 let in_tcb = t.in_tc_borders;
                                 apply_tcpr_elem(ln, &e, &mut t.cur_cell, in_tcb);
@@ -1871,6 +2057,43 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                     }
                     b"pgSz" | b"pgMar" => {
                         apply_sect_elem(ln, &e, &mut page_meta);
+                    }
+                    b"wrapSquare" | b"wrapTight" | b"wrapThrough" if in_wp_anchor => {
+                        anchor_wraps_text = true;
+                    }
+                    b"cols" if in_ppr_sect || in_body_sect => {
+                        let num = attr_value_by_local(&e, b"num")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 3);
+                        let gap_pt = attr_value_by_local(&e, b"space")
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .map(|tw| (tw / 20.0).clamp(8.0, 72.0))
+                            .unwrap_or(36.0);
+                        if num > 1 {
+                            saw_any_sect_cols = true;
+                        }
+                        if in_ppr_sect {
+                            if let Some(p) = p_stack.last_mut() {
+                                p.sect_cols = num;
+                                p.sect_col_gap_pt = gap_pt;
+                            }
+                        } else {
+                            body_sect_cols = num;
+                            body_sect_gap_pt = gap_pt;
+                        }
+                    }
+                    b"type" if in_ppr_sect || in_body_sect => {
+                        let is_cont = attr_value_by_local(&e, b"val")
+                            .map(|v| v.eq_ignore_ascii_case("continuous"))
+                            .unwrap_or(false);
+                        if in_ppr_sect {
+                            if let Some(p) = p_stack.last_mut() {
+                                p.sect_continuous = is_cont;
+                            }
+                        } else {
+                            body_sect_continuous = is_cont;
+                        }
                     }
                     b"extent" => {
                         if let (Some(cx), Some(cy)) = (
@@ -1916,10 +2139,16 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                                     Some((w, h)) => (Some(w), Some(h)),
                                     None => (None, None),
                                 };
+                                let img_float = if in_wp_anchor && anchor_wraps_text {
+                                    anchor_pos_h_align.clone()
+                                } else {
+                                    None
+                                };
                                 let img_run = DocxRun {
                                     image_data_url: Some(url),
                                     image_w_pt: wpt,
                                     image_h_pt: hpt,
+                                    image_float: img_float,
                                     ..Default::default()
                                 };
                                 if let Some(p) = p_stack.last_mut() {
@@ -1955,6 +2184,8 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                         } else if let Some(t) = tbl_stack.last_mut() {
                             if t.in_tbl_borders {
                                 apply_border_flag(ln, &e, t);
+                            } else if t.in_tblpr && !t.in_cell {
+                                apply_tblpr_elem(ln, &e, t);
                             } else if t.in_tcpr {
                                 let in_tcb = t.in_tc_borders;
                                 apply_tcpr_elem(ln, &e, &mut t.cur_cell, in_tcb);
@@ -1964,7 +2195,14 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                 }
             }
             Ok(Event::Text(e)) => {
-                if in_t_depth > 0 {
+                if in_wp_align {
+                    if let Ok(t) = e.unescape() {
+                        let v = t.trim().to_ascii_lowercase();
+                        if matches!(v.as_str(), "left" | "right" | "center") {
+                            anchor_pos_h_align = Some(v);
+                        }
+                    }
+                } else if in_t_depth > 0 {
                     if let Ok(t) = e.unescape() {
                         if let Some(run) = run_stack.last_mut() {
                             run.text.push_str(&t);
@@ -1984,6 +2222,23 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                     }
                     b"pBdr" => {
                         in_pbdr = false;
+                    }
+                    b"sectPr" => {
+                        in_ppr_sect = false;
+                        in_body_sect = false;
+                    }
+                    b"align" if in_wp_pos_h => {
+                        in_wp_align = false;
+                    }
+                    b"positionH" if in_wp_anchor => {
+                        in_wp_pos_h = false;
+                    }
+                    b"anchor" => {
+                        in_wp_anchor = false;
+                        in_wp_pos_h = false;
+                        in_wp_align = false;
+                        anchor_pos_h_align = None;
+                        anchor_wraps_text = false;
                     }
                     b"pPr" => {
                         in_ppr_depth = in_ppr_depth.saturating_sub(1);
@@ -2059,7 +2314,7 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                                 }
                                 let p_plain = finished_p.plain();
                                 let p_html = finished_p.to_inner_html();
-                                let style_attr = finished_p.block_style_attr();
+                                let style_attr = format!("{}{}", finished_p.block_style_attr(), finished_p.pagination_attrs());
                                 if finished_p.is_list_item {
                                     let is_ord = finished_p.list_ordered;
                                     if in_list != Some(is_ord) {
@@ -2093,7 +2348,16 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                                         plain.push('\n');
                                     }
                                 }
-                                if finished_p.page_break_after && has_emitted_content && !last_was_page_break {
+                                if finished_p.has_sect_pr {
+                                    flush_list(&mut in_list, &mut html);
+                                    sections.push((
+                                        std::mem::take(&mut html),
+                                        finished_p.sect_cols.max(1),
+                                        if finished_p.sect_col_gap_pt > 0.0 { finished_p.sect_col_gap_pt } else { 36.0 },
+                                        finished_p.sect_continuous,
+                                    ));
+                                    last_was_page_break = false;
+                                } else if finished_p.page_break_after && has_emitted_content && !last_was_page_break {
                                     flush_list(&mut in_list, &mut html);
                                     html.push_str("<hr data-page-break=\"true\" />\n");
                                     last_was_page_break = true;
@@ -2124,7 +2388,7 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
                     b"tbl" => {
                         if let Some(t) = tbl_stack.pop() {
                             if !t.rows.is_empty() {
-                                let table_html = render_table_html(t);
+                                let table_html = render_table_html(t, page_meta.as_ref());
                                 if let Some(parent_t) = tbl_stack.last_mut() {
                                     if parent_t.in_cell {
                                         parent_t.cur_cell.paras.push(table_html);
@@ -2149,6 +2413,39 @@ pub(crate) fn parse_docx_slice(bytes: &[u8]) -> Result<(String, String, Option<P
     }
 
     flush_list(&mut in_list, &mut html);
+    if !sections.is_empty() {
+        sections.push((
+            std::mem::take(&mut html),
+            body_sect_cols.max(1),
+            if body_sect_gap_pt > 0.0 { body_sect_gap_pt } else { 36.0 },
+            body_sect_continuous,
+        ));
+        let mut combined = String::new();
+        for (si, (sec_html, cols, gap_pt, continuous)) in sections.into_iter().enumerate() {
+            if si > 0 {
+                if saw_any_sect_cols {
+                    combined.push_str(&format!(
+                        r#"<hr data-section-cols="{cols}" data-col-gap-pt="{gap_pt:.1}" data-continuous="{continuous}" />"#
+                    ));
+                    combined.push('\n');
+                } else if !continuous && !sec_html.trim().is_empty() && !combined.trim().is_empty() {
+                    combined.push_str("<hr data-page-break=\"true\" />\n");
+                }
+            } else if cols > 1 {
+                combined.push_str(&format!(
+                    r#"<hr data-section-cols="{cols}" data-col-gap-pt="{gap_pt:.1}" data-continuous="true" />"#
+                ));
+                combined.push('\n');
+            }
+            combined.push_str(&sec_html);
+        }
+        html = combined;
+    } else if body_sect_cols > 1 {
+        let marker = format!(
+            r#"<hr data-section-cols="{body_sect_cols}" data-col-gap-pt="{body_sect_gap_pt:.1}" data-continuous="true" />"#
+        );
+        html = format!("{marker}\n{html}");
+    }
     if html.trim().is_empty() {
         html = "<p></p>".to_string();
     }
@@ -2208,6 +2505,12 @@ pub(crate) struct DocxTableData {
     pub(crate) col_widths_pct: Vec<f32>,
     pub(crate) border_style: String, // "none" | "horizontal" | "grid"
     pub(crate) border_color: String, // uppercase RRGGBB
+    #[cfg_attr(not(feature = "pdf-export"), allow(dead_code))]
+    pub(crate) width_pct: Option<f32>,
+    #[cfg_attr(not(feature = "pdf-export"), allow(dead_code))]
+    pub(crate) align: Option<String>,
+    #[cfg_attr(not(feature = "pdf-export"), allow(dead_code))]
+    pub(crate) float_side: Option<String>, // "left" | "right"
 }
 
 pub(crate) enum DocxBlock {
@@ -2221,6 +2524,8 @@ pub(crate) enum DocxBlock {
         margin_bottom_pt: Option<f32>,
         line_height: Option<f32>,
         is_divider: bool,
+        keep_next: bool,
+        keep_lines: bool,
         runs: Vec<DocxRun>,
     },
     Table(DocxTableData),
@@ -2230,6 +2535,14 @@ pub(crate) enum DocxBlock {
         border_width_pt: f32,
         border_dashed: bool,
         inner_html: String,
+    },
+    SectionColumns {
+        #[cfg_attr(not(feature = "pdf-export"), allow(dead_code))]
+        count: usize,
+        #[cfg_attr(not(feature = "pdf-export"), allow(dead_code))]
+        gap_pt: f32,
+        #[cfg_attr(not(feature = "pdf-export"), allow(dead_code))]
+        continuous: bool,
     },
     PageBreak,
 }
@@ -2254,6 +2567,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
     let mut cur_mt: Option<f32> = None;
     let mut cur_mb: Option<f32> = None;
     let mut cur_lh: Option<f32> = None;
+    let mut cur_keep_next = false;
+    let mut cur_keep_lines = false;
     let mut list_stack: Vec<bool> = Vec::new();
 
     let mut style_stack: Vec<StyleFrame> = vec![StyleFrame {
@@ -2305,7 +2620,9 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                       ml: &mut Option<f32>,
                       mt: &mut Option<f32>,
                       mb: &mut Option<f32>,
-                      lh: &mut Option<f32>| {
+                      lh: &mut Option<f32>,
+                      keep_next: &mut bool,
+                      keep_lines: &mut bool| {
         if !runs.is_empty() || style.is_some() || ordered.is_some() {
             blocks.push(DocxBlock::Paragraph {
                 style: style.take(),
@@ -2317,6 +2634,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                 margin_bottom_pt: mb.take(),
                 line_height: lh.take(),
                 is_divider: false,
+                keep_next: std::mem::take(keep_next),
+                keep_lines: std::mem::take(keep_lines),
                 runs: std::mem::take(runs),
             });
         } else {
@@ -2326,6 +2645,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
             *mt = None;
             *mb = None;
             *lh = None;
+            *keep_next = false;
+            *keep_lines = false;
         }
     };
 
@@ -2353,6 +2674,7 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
             image_data_url: None,
             image_w_pt: None,
             image_h_pt: None,
+            image_float: None,
         });
     };
 
@@ -2471,8 +2793,24 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                         &mut cur_mt,
                         &mut cur_mb,
                         &mut cur_lh,
+                        &mut cur_keep_next,
+                        &mut cur_keep_lines,
                     );
-                    if extract_html_attr(attrs, "data-page-break")
+                    if let Some(cols_str) = extract_html_attr(attrs, "data-section-cols") {
+                        let count = cols_str.trim().parse::<usize>().unwrap_or(1).clamp(1, 3);
+                        let gap_pt = extract_html_attr(attrs, "data-col-gap-pt")
+                            .and_then(|v| v.trim().parse::<f32>().ok())
+                            .unwrap_or(36.0)
+                            .clamp(8.0, 72.0);
+                        let continuous = extract_html_attr(attrs, "data-continuous")
+                            .map(|v| v.eq_ignore_ascii_case("true"))
+                            .unwrap_or(false);
+                        blocks.push(DocxBlock::SectionColumns {
+                            count,
+                            gap_pt,
+                            continuous,
+                        });
+                    } else if extract_html_attr(attrs, "data-page-break")
                         .map(|v| v == "true")
                         .unwrap_or(false)
                     {
@@ -2488,6 +2826,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                             margin_bottom_pt: Some(6.0),
                             line_height: None,
                             is_divider: true,
+                            keep_next: false,
+                            keep_lines: false,
                             runs: Vec::new(),
                         });
                     }
@@ -2503,11 +2843,15 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                             });
                         let hpt = extract_html_attr(attrs, "data-pdf-h-pt")
                             .and_then(|v| v.parse::<f32>().ok());
+                        let image_float = extract_html_attr(attrs, "data-float")
+                            .map(|v| v.trim().to_ascii_lowercase())
+                            .filter(|v| matches!(v.as_str(), "left" | "right" | "center"));
                         let target = if in_cell { &mut cur_cell.runs } else { &mut cur_runs };
                         target.push(DocxRun {
                             image_data_url: Some(src),
                             image_w_pt: wpt,
                             image_h_pt: hpt,
+                            image_float,
                             ..Default::default()
                         });
                     }
@@ -2525,6 +2869,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                     &mut cur_mt,
                     &mut cur_mb,
                     &mut cur_lh,
+                    &mut cur_keep_next,
+                    &mut cur_keep_lines,
                 );
                 let inline = parse_inline_style(&extract_html_attr(attrs, "style").unwrap_or_default());
                 in_callout = true;
@@ -2563,6 +2909,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                         &mut cur_mt,
                         &mut cur_mb,
                         &mut cur_lh,
+                        &mut cur_keep_next,
+                        &mut cur_keep_lines,
                     );
                     cur_style = Some(match tag.as_str() {
                         "h1" => "Heading1",
@@ -2575,6 +2923,19 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                     cur_mt = inline.margin_top_pt;
                     cur_mb = inline.margin_bottom_pt;
                     cur_lh = inline.line_height;
+                    let raw_style = extract_html_attr(attrs, "style").unwrap_or_default().to_ascii_lowercase();
+                    cur_keep_next = extract_html_attr(attrs, "data-keep-next")
+                        .map(|v| v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false)
+                        || raw_style.contains("break-after:avoid")
+                        || raw_style.contains("break-after: avoid")
+                        || raw_style.contains("page-break-after:avoid")
+                        || raw_style.contains("page-break-after: avoid");
+                    cur_keep_lines = extract_html_attr(attrs, "data-keep-lines")
+                        .map(|v| v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false)
+                        || raw_style.contains("break-inside:avoid")
+                        || raw_style.contains("break-inside: avoid");
                     let st = apply_inline_to_run_style(current_style(&style_stack), &inline, false);
                     push_style_frame(&mut style_stack, &tag, st);
                 }
@@ -2593,6 +2954,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                         &mut cur_mt,
                         &mut cur_mb,
                         &mut cur_lh,
+                        &mut cur_keep_next,
+                        &mut cur_keep_lines,
                     );
                 }
             }
@@ -2623,6 +2986,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                         &mut cur_mt,
                         &mut cur_mb,
                         &mut cur_lh,
+                        &mut cur_keep_next,
+                        &mut cur_keep_lines,
                     );
                     cur_align = inline.text_align.clone();
                     cur_bg_color = inline.bg_color.clone();
@@ -2630,6 +2995,19 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                     cur_mt = inline.margin_top_pt;
                     cur_mb = inline.margin_bottom_pt;
                     cur_lh = inline.line_height;
+                    let raw_style = extract_html_attr(attrs, "style").unwrap_or_default().to_ascii_lowercase();
+                    cur_keep_next = extract_html_attr(attrs, "data-keep-next")
+                        .map(|v| v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false)
+                        || raw_style.contains("break-after:avoid")
+                        || raw_style.contains("break-after: avoid")
+                        || raw_style.contains("page-break-after:avoid")
+                        || raw_style.contains("page-break-after: avoid");
+                    cur_keep_lines = extract_html_attr(attrs, "data-keep-lines")
+                        .map(|v| v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(false)
+                        || raw_style.contains("break-inside:avoid")
+                        || raw_style.contains("break-inside: avoid");
                     let st = apply_inline_to_run_style(current_style(&style_stack), &inline, false);
                     push_style_frame(&mut style_stack, &tag, st);
                 }
@@ -2648,6 +3026,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                         &mut cur_mt,
                         &mut cur_mb,
                         &mut cur_lh,
+                        &mut cur_keep_next,
+                        &mut cur_keep_lines,
                     );
                 }
             }
@@ -2663,6 +3043,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                     &mut cur_mt,
                     &mut cur_mb,
                     &mut cur_lh,
+                    &mut cur_keep_next,
+                    &mut cur_keep_lines,
                 );
                 list_stack.push(false);
             }
@@ -2678,6 +3060,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                     &mut cur_mt,
                     &mut cur_mb,
                     &mut cur_lh,
+                    &mut cur_keep_next,
+                    &mut cur_keep_lines,
                 );
                 list_stack.push(true);
             }
@@ -2693,6 +3077,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                     &mut cur_mt,
                     &mut cur_mb,
                     &mut cur_lh,
+                    &mut cur_keep_next,
+                    &mut cur_keep_lines,
                 );
                 list_stack.pop();
             }
@@ -2708,6 +3094,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                     &mut cur_mt,
                     &mut cur_mb,
                     &mut cur_lh,
+                    &mut cur_keep_next,
+                    &mut cur_keep_lines,
                 );
                 cur_ordered = Some(*list_stack.last().unwrap_or(&false));
                 let inline = parse_inline_style(&extract_html_attr(attrs, "style").unwrap_or_default());
@@ -2729,6 +3117,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                     &mut cur_mt,
                     &mut cur_mb,
                     &mut cur_lh,
+                    &mut cur_keep_next,
+                    &mut cur_keep_lines,
                 );
             }
             (false, "table") => {
@@ -2743,6 +3133,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                     &mut cur_mt,
                     &mut cur_mb,
                     &mut cur_lh,
+                    &mut cur_keep_next,
+                    &mut cur_keep_lines,
                 );
                 in_table = true;
                 let border_style = extract_html_attr(attrs, "data-border-style")
@@ -2751,11 +3143,23 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
                 let border_color = extract_html_attr(attrs, "data-border-color")
                     .and_then(|v| normalize_css_color_hex(&v))
                     .unwrap_or_else(|| "CBD5E1".to_string());
+                let width_pct = extract_html_attr(attrs, "data-table-width-pct")
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|&w| w >= 15.0 && w <= 100.0);
+                let align = extract_html_attr(attrs, "data-table-align")
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .filter(|v| matches!(v.as_str(), "left" | "right" | "center"));
+                let float_side = extract_html_attr(attrs, "data-float")
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .filter(|v| matches!(v.as_str(), "left" | "right"));
                 cur_table = DocxTableData {
                     rows: Vec::new(),
                     col_widths_pct: Vec::new(),
                     border_style,
                     border_color,
+                    width_pct,
+                    align,
+                    float_side,
                 };
             }
             (false, "col") if in_table => {
@@ -2898,6 +3302,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
         &mut cur_mt,
         &mut cur_mb,
         &mut cur_lh,
+        &mut cur_keep_next,
+        &mut cur_keep_lines,
     );
     if blocks.is_empty() {
         blocks.push(DocxBlock::Paragraph {
@@ -2910,6 +3316,8 @@ pub(crate) fn parse_html_to_docx_blocks(html: &str) -> Vec<DocxBlock> {
             margin_bottom_pt: None,
             line_height: None,
             is_divider: false,
+            keep_next: false,
+            keep_lines: false,
             runs: Vec::new(),
         });
     }
@@ -3076,6 +3484,7 @@ fn render_docx_blocks(
 
     for block in blocks {
         match block {
+            DocxBlock::SectionColumns { .. } => {}
             DocxBlock::PageBreak => {
                 body_xml.push_str(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#);
             }
@@ -3089,6 +3498,8 @@ fn render_docx_blocks(
                 margin_bottom_pt,
                 line_height,
                 is_divider,
+                keep_next,
+                keep_lines,
                 runs,
             } => {
                 body_xml.push_str("<w:p>");
@@ -3132,6 +3543,12 @@ fn render_docx_blocks(
                     ppr.push_str(
                         r#"<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="CBD5E1"/></w:pBdr>"#,
                     );
+                }
+                if keep_next {
+                    ppr.push_str("<w:keepNext/>");
+                }
+                if keep_lines {
+                    ppr.push_str("<w:keepLines/>");
                 }
                 if let Some(ref bg) = bg_color {
                     ppr.push_str(&format!(
@@ -3800,20 +4217,32 @@ fn cell_to_string(cell: &Data) -> String {
     }
 }
 
-pub(crate) fn load_spreadsheet_calamine_slice(bytes: &[u8], format: &str) -> Result<EditableDocument, String> {
+pub(crate) fn load_spreadsheet_with_origins(
+    bytes: &[u8],
+    format: &str,
+) -> Result<(Vec<SheetData>, Vec<(usize, usize)>), String> {
     let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes))
         .map_err(|e| format!("Failed to open spreadsheet bytes: {e}"))?;
     let names = wb.sheet_names().to_vec();
     let mut sheets = Vec::with_capacity(names.len());
+    let mut origins = Vec::with_capacity(names.len());
     for name in names {
         if let Ok(range) = wb.worksheet_range(&name) {
+            let origin = range.start().unwrap_or((0, 0));
             let rows = range
                 .rows()
                 .map(|r| r.iter().map(cell_to_string).collect())
                 .collect();
             sheets.push(SheetData { name, rows });
+            origins.push((origin.0 as usize, origin.1 as usize));
         }
     }
+    let _ = format;
+    Ok((sheets, origins))
+}
+
+pub(crate) fn load_spreadsheet_calamine_slice(bytes: &[u8], format: &str) -> Result<EditableDocument, String> {
+    let (sheets, _) = load_spreadsheet_with_origins(bytes, format)?;
     Ok(EditableDocument::Spreadsheet {
         format: format.to_string(),
         sheets,
@@ -4352,6 +4781,7 @@ fn build_odt_bytes(html: &str, page_meta: Option<&PageLayoutMeta>) -> Result<Vec
 
     for block in blocks {
         match block {
+            DocxBlock::SectionColumns { .. } => {}
             DocxBlock::PageBreak => {
                 style_idx += 1;
                 let pname = format!("PB{style_idx}");
