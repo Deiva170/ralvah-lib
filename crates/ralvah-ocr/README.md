@@ -14,6 +14,7 @@ Native Rust multilingual **PP-OCRv5 / PP-OCRv6** OCR engine extracted from **RAl
 
 ## Cargo Features
 - `pdf` *(default)*: PDF input rendering, multi-image PDF page separation, and searchable PDF output (`ralvah-pdf`, `pdfium-render`, `lopdf`)
+- `pdf-pure`: pure-Rust PDF rendering via `hayro` (`ralvah-pdf/render-pure`, `lopdf`) — zero `libpdfium` dependency
 - `directml`: optional DirectML GPU acceleration on Windows (opt-in so Linux/macOS compile with default features)
 - `cuda` / `openvino` / `coreml`: optional execution providers forwarded to `ort`
 - `load-dynamic`: load `libonnxruntime` dynamically at runtime (useful in air-gapped Linux/Docker containers)
@@ -22,16 +23,18 @@ Native Rust multilingual **PP-OCRv5 / PP-OCRv6** OCR engine extracted from **RAl
 
 For autonomous image-only OCR (CPU, zero PDF deps):
 ```toml
-ralvah-ocr = { version = "0.1.2", default-features = false }
+ralvah-ocr = { version = "0.2", default-features = false }
 ```
 For Windows with DirectML GPU + PDF support:
 ```toml
-ralvah-ocr = { version = "0.1.2", features = ["directml"] }
+ralvah-ocr = { version = "0.2", features = ["directml"] }
 ```
 For Linux servers with CUDA + dynamic ONNX Runtime:
 ```toml
-ralvah-ocr = { version = "0.1.2", features = ["cuda", "load-dynamic"] }
+ralvah-ocr = { version = "0.2", features = ["cuda", "load-dynamic"] }
 ```
+
+> **0.1.x compatibility:** `0.1.x` `PP-OCRv5`-only model directories, functions, language strings, and serialized `OcrPage` JSON (without `regions`/`tables`) continue to work unchanged. When constructing `OcrOptions` as a struct literal, include `..Default::default()` (or use `.with_model_version(...)` / `.with_layout_mode(...)`).
 
 ## Quick Start
 Download the Apache 2.0 PP-OCRv5 weights with `scripts/download_models.*` and set `RALVAH_MODELS_DIR` (or call `ralvah_ocr::set_models_dir`).

@@ -1,6 +1,6 @@
 # ralvah-lib
 
-Native Rust PDF, multilingual OCR (**PP-OCRv5** + DirectML), and 100% pure-Rust Office document engines extracted from **RAlvah** as three independent MIT-licensed crates.
+Native Rust PDF, multilingual OCR (**PP-OCRv5 / PP-OCRv6** + optional **PP-DocLayout / SLANet_plus** + GPU), and 100% pure-Rust Office document engines extracted from **RAlvah** as three independent MIT-licensed crates.
 
 | Crate | Purpose |
 |---|---|
@@ -36,13 +36,15 @@ External runtime libraries and optional ONNX models keep their own open-source l
 
 1. **PDFium** (required for `pdfium`-backed rendering, layout reconstruction, `redact_pdf`, `compare_pdfs`, and PDF → PDF/A-2b):
    Set `RALVAH_PDFIUM_PATH` (or call `ralvah_pdf::set_pdfium_path(...)`), enable `auto-pdfium` to automatically download and cache `chromium/7881`, or use `default-features = false, features = ["render-pure"]` (`hayro`) for pure-Rust PDF rendering without C/C++ binaries.
-2. **PP-OCRv5 ONNX models** (required for `ralvah-ocr`):
+2. **PP-OCRv5 / PP-OCRv6 ONNX models** (required for `ralvah-ocr`; `0.1.x` `PP-OCRv5`-only directories remain fully supported out of the box):
    ```powershell
-   .\scripts\download_models.ps1
+   .\scripts\download_models.ps1                # PP-OCRv5 (0.1.x compatible)
+   .\scripts\download_models.ps1 -IncludeV6 -IncludeLayout   # optional PP-OCRv6 + PP-DocLayout + SLANet_plus
    $env:RALVAH_MODELS_DIR = (Resolve-Path .\resources\models).Path
    ```
    ```bash
-   ./scripts/download_models.sh
+   ./scripts/download_models.sh                 # PP-OCRv5 (0.1.x compatible)
+   ./scripts/download_models.sh --v6 --layout   # optional PP-OCRv6 + PP-DocLayout + SLANet_plus
    export RALVAH_MODELS_DIR="$(pwd)/resources/models"
    ```
 3. **Custom Fonts** (optional for `ralvah-office` Office → PDF in minimal containers):
@@ -62,6 +64,13 @@ To run the reusable real-world fidelity benchmark against any folder of PDF/Offi
 cargo run --release -p ralvah-office --example fidelity_bench -- <docs_dir> [out_dir]
 .\scripts\run_fidelity_bench.ps1 -DocsDir <docs_dir> [-OutDir <out_dir>] [-PdfiumPath <dll>] [-ModelsDir <dir>] [-RunOcr]
 ```
+
+## Upgrading from 0.1.x to 0.2.0
+
+- **`ralvah-pdf`** and **`ralvah-office`**: 100% drop-in compatible with `0.1.x` (no breaking API or feature changes).
+- **`ralvah-ocr`**: all `0.1.x` functions (`run_ocr*`, `ocr_pdf_bytes`, `ocr_image_bytes`, `searchable_pdf_bytes`), language strings (`latin`, `multi`, `cyrillic`, `auto`), `PP-OCRv5`-only model directories, and `OcrPage` JSON payloads (new `regions`/`tables` fields use `#[serde(default)]`) remain compatible. Only exhaustive struct literals for `OcrOptions` or `OcrPage` written without `..Default::default()` need to add `..Default::default()` (or use `.with_model_version(...)` / `.with_layout_mode(...)` builders).
+
+See [`CHANGELOG.md`](CHANGELOG.md) for full release notes.
 
 ## Publishing Order (crates.io)
 

@@ -12,16 +12,16 @@ Native Rust PDF manipulation toolkit (20+ operations) and optional 4-stage geome
 
 ```toml
 # 1) Pure Rust structural ops (zero C/C++ binaries)
-ralvah-pdf = { version = "0.1", default-features = false }
+ralvah-pdf = { version = "0.2", default-features = false }
 
 # 2) Pure Rust + pure-Rust rasterization via hayro (zero C/C++ binaries)
-ralvah-pdf = { version = "0.1", default-features = false, features = ["render-pure"] }
+ralvah-pdf = { version = "0.2", default-features = false, features = ["render-pure"] }
 
 # 3) Default (PDFium dynamic library)
-ralvah-pdf = "0.1"
+ralvah-pdf = "0.2"
 
 # 4) Zero-setup PDFium (auto-downloads chromium/7881 on first use)
-ralvah-pdf = { version = "0.1", features = ["auto-pdfium"] }
+ralvah-pdf = { version = "0.2", features = ["auto-pdfium"] }
 ```
 
 When using `pdfium` without `auto-pdfium`, bind dynamically to **PDFium** (`chromium/7881`+ ABI) via `RALVAH_PDFIUM_PATH` or `ralvah_pdf::set_pdfium_path`:

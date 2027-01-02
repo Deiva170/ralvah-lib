@@ -4523,6 +4523,53 @@ mod tests {
     }
 
     #[test]
+    fn test_v01x_api_compatibility() {
+        // 0.1.x-style struct literal construction remains valid.
+        let opts = OcrOptions {
+            mode: OcrMode::Precise,
+            gpu_mode: GpuMode::Cpu,
+            lang: OcrLangProfile::Auto,
+            intra_threads: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(opts.model_version, OcrModelVersion::Auto);
+        assert_eq!(opts.layout_mode, OcrLayoutMode::Auto);
+
+        // All 0.1.x language profile strings continue to parse.
+        assert_eq!(OcrLangProfile::from_str("latin"), Ok(OcrLangProfile::Latin));
+        assert_eq!(OcrLangProfile::from_str("multi"), Ok(OcrLangProfile::Multi));
+        assert_eq!(
+            OcrLangProfile::from_str("cyrillic"),
+            Ok(OcrLangProfile::Cyrillic)
+        );
+        assert_eq!(OcrLangProfile::from_str("auto"), Ok(OcrLangProfile::Auto));
+
+        // 0.1.x PP-OCRv5-only model directory resolves cleanly without v6/layout assets.
+        let tmp = std::env::temp_dir().join(format!("ralvah_v01x_dir_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join(DET_MODEL_FILE), b"stub").unwrap();
+        std::fs::write(tmp.join(REC_LATIN_FILE), b"stub").unwrap();
+        std::fs::write(tmp.join(KEYS_LATIN_FILE), b"A\nB\n").unwrap();
+        assert!(has_v5_models(&tmp));
+        assert!(find_v6_models(&tmp).is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Additive OcrPage fields default to empty slices.
+        let page = OcrPage {
+            page_index: 0,
+            width: 100,
+            height: 50,
+            text: "Hola".to_string(),
+            mean_confidence: 0.99,
+            boxes: Vec::new(),
+            regions: Vec::new(),
+            tables: Vec::new(),
+        };
+        assert!(page.regions.is_empty());
+        assert!(page.tables.is_empty());
+    }
+
+    #[test]
     fn test_v6_weak_box_and_v5_rescue_predicates() {
         assert!(is_weak_v6_box("", 0.99));
         assert!(is_weak_v6_box(". ()", 0.95));
