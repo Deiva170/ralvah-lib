@@ -313,7 +313,7 @@ pub fn bind_pdfium() -> PdfResult<Pdfium> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn ensure_parent_dir(path: &Path) -> PdfResult<()> {
+pub(crate) fn ensure_parent_dir(path: &Path) -> PdfResult<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -329,7 +329,7 @@ fn temp_sibling_path(target: &Path, ext: &str) -> PathBuf {
     parent.join(format!(".ralvah_tmp_{}.{}", Uuid::new_v4(), ext))
 }
 
-fn save_doc_atomic(doc: &mut Document, output_path: &Path) -> PdfResult<PathBuf> {
+pub(crate) fn save_doc_atomic(doc: &mut Document, output_path: &Path) -> PdfResult<PathBuf> {
     ensure_parent_dir(output_path)?;
     let tmp = temp_sibling_path(output_path, "pdf");
 
@@ -347,7 +347,7 @@ fn save_doc_atomic(doc: &mut Document, output_path: &Path) -> PdfResult<PathBuf>
     Ok(output_path.to_path_buf())
 }
 
-fn write_bytes_atomic(output_path: &Path, bytes: &[u8]) -> PdfResult<PathBuf> {
+pub(crate) fn write_bytes_atomic(output_path: &Path, bytes: &[u8]) -> PdfResult<PathBuf> {
     ensure_parent_dir(output_path)?;
     let tmp = temp_sibling_path(output_path, "pdf");
 
@@ -365,14 +365,14 @@ fn write_bytes_atomic(output_path: &Path, bytes: &[u8]) -> PdfResult<PathBuf> {
     Ok(output_path.to_path_buf())
 }
 
-fn save_doc_to_bytes(doc: &mut Document) -> PdfResult<Vec<u8>> {
+pub(crate) fn save_doc_to_bytes(doc: &mut Document) -> PdfResult<Vec<u8>> {
     let mut buf = Vec::new();
     doc.save_to(&mut buf)
         .map_err(|e| PdfError::PdfParse(format!("Failed to serialize PDF: {e}")))?;
     Ok(buf)
 }
 
-fn load_doc(path: &Path) -> PdfResult<Document> {
+pub(crate) fn load_doc(path: &Path) -> PdfResult<Document> {
     match Document::load(path) {
         Ok(doc) => Ok(doc),
         Err(first_err) => match Document::load_with_password(path, "") {
@@ -385,7 +385,7 @@ fn load_doc(path: &Path) -> PdfResult<Document> {
     }
 }
 
-fn load_doc_mem(bytes: &[u8]) -> PdfResult<Document> {
+pub(crate) fn load_doc_mem(bytes: &[u8]) -> PdfResult<Document> {
     Document::load_mem(bytes)
         .map_err(|e| PdfError::PdfParse(format!("Failed to parse PDF bytes: {e}")))
 }
@@ -433,7 +433,7 @@ fn get_or_create_info_id(doc: &mut Document) -> ObjectId {
     id
 }
 
-fn parse_rect(obj: &Object) -> Option<[f32; 4]> {
+pub(crate) fn parse_rect(obj: &Object) -> Option<[f32; 4]> {
     let arr = obj.as_array().ok()?;
     if arr.len() != 4 {
         return None;
@@ -448,7 +448,7 @@ fn parse_rect(obj: &Object) -> Option<[f32; 4]> {
     Some([num(&arr[0])?, num(&arr[1])?, num(&arr[2])?, num(&arr[3])?])
 }
 
-fn get_inherited_box(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<[f32; 4]> {
+pub(crate) fn get_inherited_box(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<[f32; 4]> {
     let mut current_id = Some(page_id);
     let mut visited = HashSet::new();
     while let Some(id) = current_id {
@@ -478,7 +478,7 @@ fn get_page_box(doc: &Document, page_id: ObjectId) -> [f32; 4] {
         .unwrap_or([0.0, 0.0, 595.28, 841.89])
 }
 
-fn get_inherited_int(doc: &Document, page_id: ObjectId, key: &[u8]) -> i64 {
+pub(crate) fn get_inherited_int(doc: &Document, page_id: ObjectId, key: &[u8]) -> i64 {
     let mut current_id = Some(page_id);
     let mut visited = HashSet::new();
     while let Some(id) = current_id {
@@ -502,7 +502,7 @@ fn get_inherited_int(doc: &Document, page_id: ObjectId, key: &[u8]) -> i64 {
     0
 }
 
-fn get_inherited_resources_dict(doc: &Document, page_id: ObjectId) -> Option<Object> {
+pub(crate) fn get_inherited_resources_dict(doc: &Document, page_id: ObjectId) -> Option<Object> {
     let mut current_id = Some(page_id);
     let mut visited = HashSet::new();
     while let Some(id) = current_id {
@@ -519,7 +519,7 @@ fn get_inherited_resources_dict(doc: &Document, page_id: ObjectId) -> Option<Obj
 }
 
 /// Parses a 1-based page specification like "1-3, 5, 8-10" into a list of page numbers.
-fn parse_page_list(spec: &str, max_pages: u32) -> PdfResult<Vec<u32>> {
+pub(crate) fn parse_page_list(spec: &str, max_pages: u32) -> PdfResult<Vec<u32>> {
     let mut out = Vec::new();
     for raw_part in spec.split(',') {
         let part = raw_part.trim();
@@ -611,7 +611,7 @@ fn collect_refs_in_object(obj: &Object, stack: &mut Vec<ObjectId>, skip_parent: 
 
 /// Collects only objects reachable from `seeds` without walking `/Parent` links,
 /// avoiding copying unrelated sibling pages during `split_pdf` / `organize_pdf`.
-fn collect_reachable_objects(
+pub(crate) fn collect_reachable_objects(
     src_doc: &Document,
     seeds: &[ObjectId],
     extra_objs: &[Object],
@@ -633,7 +633,7 @@ fn collect_reachable_objects(
 }
 
 /// Recursively shifts all ObjectId references inside an Object by `offset`.
-fn offset_object_refs(obj: &mut Object, offset: u32) {
+pub(crate) fn offset_object_refs(obj: &mut Object, offset: u32) {
     match obj {
         Object::Reference(id) => {
             id.0 += offset;
@@ -659,7 +659,7 @@ fn offset_object_refs(obj: &mut Object, offset: u32) {
 
 /// Builds a fresh PDF document containing the selected pages (with optional duplication and rotation)
 /// from multiple `(&Document, page_numbers, rotations)` entries, copying only reachable objects.
-fn build_document_from_pages(
+pub(crate) fn build_document_from_pages(
     sources: &[(&Document, Vec<u32>, Vec<Option<i64>>)],
 ) -> PdfResult<Document> {
     let mut out = Document::with_version("1.5");
@@ -794,7 +794,7 @@ fn build_document_from_pages(
 }
 
 /// Ensures existing page content is wrapped inside `q ... Q` and appends an isolated overlay stream.
-fn append_isolated_overlay(
+pub(crate) fn append_isolated_overlay(
     doc: &mut Document,
     page_id: ObjectId,
     overlay_bytes: Vec<u8>,
@@ -845,7 +845,7 @@ fn append_isolated_overlay(
 }
 
 /// Ensures a Type1 standard font (e.g., Helvetica) is registered in the page's Resources/Font dict.
-fn ensure_standard_font(
+pub(crate) fn ensure_standard_font(
     doc: &mut Document,
     page_id: ObjectId,
     res_name: &[u8],
@@ -933,7 +933,7 @@ fn needs_unicode_actual_text(s: &str) -> bool {
     s.chars().any(|ch| !is_win_ansi_char(ch))
 }
 
-fn encode_utf16be_with_bom(s: &str) -> Vec<u8> {
+pub(crate) fn encode_utf16be_with_bom(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + s.len() * 2);
     out.extend_from_slice(&[0xFE, 0xFF]);
     for u in s.encode_utf16() {
@@ -943,7 +943,7 @@ fn encode_utf16be_with_bom(s: &str) -> Vec<u8> {
 }
 
 /// Converts UTF-8 text to Windows-1252 bytes suitable for WinAnsiEncoding PDF Type1 fonts.
-fn to_win_ansi_bytes(s: &str) -> Vec<u8> {
+pub(crate) fn to_win_ansi_bytes(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     for ch in s.chars() {
         let b = match ch {
@@ -983,7 +983,7 @@ fn to_win_ansi_bytes(s: &str) -> Vec<u8> {
     out
 }
 
-fn encode_jpeg(rgb: &RgbImage, quality: u8) -> PdfResult<Vec<u8>> {
+pub(crate) fn encode_jpeg(rgb: &RgbImage, quality: u8) -> PdfResult<Vec<u8>> {
     let mut buf = Vec::new();
     let encoder =
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(15, 98));
@@ -1008,7 +1008,7 @@ fn composite_rgba_on_white(img: &DynamicImage) -> RgbImage {
     rgb
 }
 
-fn make_jpeg_xobject(doc: &mut Document, width: u32, height: u32, jpeg_bytes: Vec<u8>) -> ObjectId {
+pub(crate) fn make_jpeg_xobject(doc: &mut Document, width: u32, height: u32, jpeg_bytes: Vec<u8>) -> ObjectId {
     let mut dict = Dictionary::new();
     dict.set(b"Type", Object::Name(b"XObject".to_vec()));
     dict.set(b"Subtype", Object::Name(b"Image".to_vec()));
@@ -1021,7 +1021,7 @@ fn make_jpeg_xobject(doc: &mut Document, width: u32, height: u32, jpeg_bytes: Ve
     doc.add_object(Stream::new(dict, jpeg_bytes))
 }
 
-fn make_rgba_xobject(doc: &mut Document, img: &DynamicImage) -> ObjectId {
+pub(crate) fn make_rgba_xobject(doc: &mut Document, img: &DynamicImage) -> ObjectId {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let pixel_count = (w as usize) * (h as usize);

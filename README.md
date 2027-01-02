@@ -4,7 +4,7 @@ Native Rust PDF, multilingual OCR (**PP-OCRv5 / PP-OCRv6** + optional **PP-DocLa
 
 | Crate | Purpose |
 |---|---|
-| [`ralvah-pdf`](crates/ralvah-pdf) | 20+ PDF operations (merge, split, organize, rotate, crop, watermark, sign, page numbers, protect/unlock, compress, redact, flatten, repair, compare, images ↔ PDF) + 4-stage geometric layout reconstructor |
+| [`ralvah-pdf`](crates/ralvah-pdf) | 40+ PDF & print imposition operations (merge, split by range/size/bookmarks/spreads, resize, overlay, image watermark, bookmarks, attachments, image extract/remove, blank removal, sanitize, N-up, booklet, manual duplex, poster tiling, print marks, color conversion, auto-crop, protect/unlock, compress, redact, flatten, repair, compare, images ↔ PDF) + 4-stage geometric layout reconstructor |
 | [`ralvah-ocr`](crates/ralvah-ocr) | Multilingual **PP-OCRv5 / PP-OCRv6** engine, optional **PP-DocLayout** neural layout & **SLANet_plus** table extraction (with XY-Cut fallback), DirectML/CUDA GPU acceleration, preprocessing, multi-image PDF separation, and searchable PDF output |
 | [`ralvah-office`](crates/ralvah-office) | 100% pure-Rust **DOCX, XLSX, PPTX, ODT, ODP, RTF, HTML, Markdown, and TXT** engine with optional **PDF → Office** reconstruction (`pdf-import`) and **Office/HTML → PDF & PDF/A-2b** rendering (`pdf-export`) (no external office suite required) |
 

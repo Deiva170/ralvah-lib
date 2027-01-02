@@ -37,8 +37,10 @@ pub mod layout;
 pub mod ops;
 #[cfg(feature = "pdfium")]
 mod platform;
+pub mod print;
 #[cfg(feature = "render-pure")]
 mod pure_render;
+pub mod tools;
 
 #[cfg(feature = "auto-pdfium")]
 pub use auto_pdfium::{cached_pdfium_path, ensure_pdfium_library, PDFIUM_AUTO_BUILD};
@@ -70,3 +72,26 @@ pub use ops::{
 };
 #[cfg(feature = "render-pure")]
 pub use pure_render::{render_pdf_bytes_to_rgb_pure, render_pdf_pages_to_rgb_pure};
+#[cfg(any(feature = "pdfium", feature = "render-pure"))]
+pub use print::{auto_crop_pdf, auto_crop_pdf_bytes};
+pub use print::{
+    add_print_marks, add_print_marks_bytes, booklet_pdf, booklet_pdf_bytes, convert_pdf_color,
+    convert_pdf_color_bytes, nup_pdf, nup_pdf_bytes, prepare_manual_duplex,
+    prepare_manual_duplex_bytes, tile_pdf_for_poster, tile_pdf_for_poster_bytes, AutoCropOptions,
+    BookletOptions, ColorConversionMode, ManualDuplexBytes, ManualDuplexOptions,
+    ManualDuplexResult, NupOptions, PosterOptions, PrintMarksOptions,
+};
+pub use tools::{
+    add_image_watermark, add_image_watermark_bytes, embed_attachment, embed_attachment_bytes,
+    extract_attachments, extract_attachments_bytes, extract_bookmarks, extract_bookmarks_bytes,
+    extract_images_from_pdf, extract_images_from_pdf_bytes, insert_blank_pages,
+    insert_blank_pages_bytes, interleave_pdfs, interleave_pdfs_bytes, list_attachments,
+    list_attachments_bytes, overlay_pdf, overlay_pdf_bytes, remove_blank_pages,
+    remove_blank_pages_bytes, remove_images_from_pdf, remove_images_from_pdf_bytes, resize_pdf,
+    resize_pdf_bytes, reverse_pdf, reverse_pdf_bytes, sanitize_pdf, sanitize_pdf_bytes,
+    set_bookmarks, set_bookmarks_bytes, split_double_pages, split_double_pages_bytes,
+    split_pdf_by_bookmarks, split_pdf_by_bookmarks_bytes, split_pdf_by_size,
+    split_pdf_by_size_bytes, BlankPageOptions, BookmarkEntry, ExtractedPdfImage,
+    ImageWatermarkOptions, OverlayPosition, OverlayRepeat, PageSize, PdfAttachment, ResizeMode,
+    SanitizeOptions, SplitAxis,
+};

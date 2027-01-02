@@ -2,6 +2,33 @@
 
 All notable changes to `ralvah-lib` (`ralvah-pdf`, `ralvah-ocr`, and `ralvah-office`) are documented in this file.
 
+## [0.3.0] - 2027-01-02
+
+### Added
+- **`ralvah-pdf` — Phase 1 (`tools.rs`, 11+ pure-Rust PDF tools, 0 new dependencies, path + `*_bytes` APIs):**
+  - Shared vector Form XObject importer (`import_pages_as_forms`) with rotation-aware `placement_cm` (`Fit` / `Fill` / `Stretch`).
+  - `resize_pdf` / `resize_pdf_bytes` (`A4`, `A3`, `A5`, `Letter`, `Legal`, `Custom`, auto-orientation).
+  - `split_pdf_by_size`, `split_pdf_by_bookmarks`, and `split_double_pages` (`Vertical`/`Horizontal`, LTR/RTL, landscape-only option).
+  - `interleave_pdfs` (with `reverse_second`), `reverse_pdf`, and `insert_blank_pages`.
+  - `overlay_pdf` (`Foreground`/`Background`, `FirstPageOnly`/`RepeatAll`/`MatchPages`) and `add_image_watermark` (PNG/JPEG alpha, opacity, rotation, tiling).
+  - `extract_images_from_pdf` (lossless JPEG passthrough + PNG for RGB/Gray/CMYK) and `remove_images_from_pdf` (including nested Form XObjects).
+  - `remove_blank_pages` (structural stream heuristic + optional visual whiteness check under `pdfium`/`render-pure`).
+  - `sanitize_pdf` (removes `/Info`, XMP `/Metadata`, `/OpenAction`, `/AA`, JavaScript, optional annotations/attachments).
+  - `extract_bookmarks` / `set_bookmarks` and `list_attachments` / `extract_attachments` / `embed_attachment`.
+- **`ralvah-pdf` — Phase 2 (`print.rs`, 7 print & imposition tools, 0 new dependencies, path + `*_bytes` APIs):**
+  - `nup_pdf` (`2-up`, `4-up`, `6-up`, `9-up`, `16-up` vector grids with margins, gutter, borders, row/column order).
+  - `booklet_pdf` (saddle-stitch imposition padded to multiple of 4, LTR/RTL, short/long-edge flip, optional fold line).
+  - `prepare_manual_duplex` (emits odd/even PDFs with blank padding and optional even reversal).
+  - `tile_pdf_for_poster` (`cols × rows` sheet tiling with overlap and cut guides).
+  - `add_print_marks` (expands `MediaBox`, sets `TrimBox`/`BleedBox`, draws crop marks, registration targets, and page info label).
+  - `convert_pdf_color` (`Grayscale`, `BlackAndWhite`, `Invert`, `TonerSave`) across content streams, Form XObjects, and embedded images.
+  - `auto_crop_pdf` (under `pdfium` or `render-pure`): detects non-white content bounds and writes a clamped `CropBox`.
+- **`ralvah-ocr` and `ralvah-office`:**
+  - No code changes from `0.2.1`; versions bumped in lockstep with the workspace.
+
+### Compatibility
+- 100% backward-compatible with `0.2.x` and `0.1.x` APIs (`ralvah-pdf/src/ops.rs` public signatures unchanged).
+
 ## [0.2.1] - 2027-01-01
 
 ### Fixed
