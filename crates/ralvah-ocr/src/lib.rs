@@ -1,12 +1,14 @@
 //! # ralvah-ocr
 //!
-//! Native Rust multilingual **PP-OCRv5** OCR engine extracted from **RAlvah**:
-//! - 4 language profiles (`latin`, `multi`, `cyrillic`, `auto` with fallback)
+//! Native Rust multilingual **PP-OCRv5 / PP-OCRv6** OCR engine extracted from **RAlvah**:
+//! - PP-OCRv5 language packs (`latin`, `multi`, `cyrillic`, `korean`, `arabic`, `devanagari`, `auto`)
+//! - Optional unified multilingual **PP-OCRv6** (`small`, `tiny`, `medium`) single-pass recognition
+//! - Optional neural document layout (**PP-DocLayoutV3/V4/V2/plus-L**) and table structure (**SLANet_plus**) with automatic XY-Cut fallback
 //! - Optional **DirectML GPU** acceleration with automatic CPU fallback
 //! - Pure-Rust preprocessing (shadow removal, auto-deskew, oriented text crops)
 //! - Multi-image PDF page separation + recursive 2D XY-Cut reading order
 //! - Smart post-processing (de-hyphenation & multilingual punctuation cleanup)
-//! - Searchable PDF generation (invisible WinAnsi text layer)
+//! - Searchable PDF generation (invisible WinAnsi / Unicode ActualText layer)
 //!
 //! ## Cargo Features
 //! - `pdf` *(default)*: PDF input rendering, multi-image page separation, and searchable PDF output (via `ralvah-pdf`, `pdfium-render`, and `lopdf`)
@@ -45,8 +47,12 @@
 pub mod engine;
 pub mod error;
 pub mod hardware;
+pub mod layout_neural;
 mod platform;
 
 pub use engine::*;
 pub use error::OcrError;
 pub use hardware::{detect_hardware, GpuMode, HardwareInfo};
+pub use layout_neural::{
+    OcrLayoutMode, OcrLayoutRegion, OcrRegionKind, OcrTable, OcrTableCell,
+};

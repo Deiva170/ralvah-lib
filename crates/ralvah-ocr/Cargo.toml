@@ -7,7 +7,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 readme = "README.md"
-description = "Cross-platform Rust multilingual PP-OCRv5 engine with optional GPU acceleration (DirectML, CUDA, OpenVINO, CoreML), preprocessing, multi-image PDF separation, and searchable PDF output."
+description = "Cross-platform Rust multilingual PP-OCRv5/PP-OCRv6 engine with optional PP-DocLayout neural layout, SLANet_plus table extraction, GPU acceleration (DirectML, CUDA, OpenVINO, CoreML), and searchable PDF output."
 keywords = ["ocr", "paddleocr", "onnx", "pdf", "computer-vision"]
 categories = ["computer-vision", "text-processing"]
 

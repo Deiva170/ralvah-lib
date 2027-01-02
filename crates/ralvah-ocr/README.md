@@ -1,14 +1,16 @@
 # ralvah-ocr
 
-Native Rust multilingual **PP-OCRv5** OCR engine extracted from **RAlvah** (no Python runtime required).
+Native Rust multilingual **PP-OCRv5 / PP-OCRv6** OCR engine extracted from **RAlvah** (no Python runtime required).
 
 ## Features
-- 4 language profiles: `latin` (32 languages incl. Spanish `ñ`, `¿`, `¡`, accents), `multi` (CJK + Japanese + Latin), `cyrillic`, and `auto` (Latin → CJK fallback)
+- **PP-OCRv5** language packs: `latin`, `multi`, `cyrillic`, `korean`, `arabic`, `devanagari`, and `auto` (Latin → fallback)
+- **PP-OCRv6** unified multilingual single-pass models (`small`, `tiny`, `medium`) via `OcrModelVersion::V6` or `Auto` (strongest for Latin + CJK; use PP-OCRv5 packs for Cyrillic, Korean, Arabic, or Devanagari)
+- Optional neural document layout (**PP-DocLayoutV3/V4/V2/plus-L**) and table structure recognition (**SLANet_plus** → HTML/Markdown) with automatic fallback to fast 2D XY-Cut (`OcrLayoutMode::Auto | Geometric | Neural`)
 - Optional **DirectML GPU** acceleration (`directml` opt-in feature; default builds are CPU-safe on all OSes)
 - Pure-Rust preprocessing: adaptive shadow/illumination normalization, auto-deskew (`±12°`), oriented text-line crops via 2D central moments
 - Multi-image PDF page separation (`--- Imagen N ---`) + recursive 2D XY-Cut reading order
 - Smart post-processing: de-hyphenation, URL/decimal protection, Spanish/multilingual punctuation spacing
-- Searchable PDF export (invisible WinAnsi text layer)
+- Searchable PDF export (invisible WinAnsi / Unicode ActualText layer)
 
 ## Cargo Features
 - `pdf` *(default)*: PDF input rendering, multi-image PDF page separation, and searchable PDF output (`ralvah-pdf`, `pdfium-render`, `lopdf`)

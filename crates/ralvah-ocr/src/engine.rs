@@ -26,6 +26,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::OcrError;
 use crate::hardware::detect_hardware;
+use crate::layout_neural::{
+    apply_neural_layout_to_page, load_dict_auto, DocLayoutSession, OcrLayoutMode, OcrLayoutRegion,
+    OcrTable, TableStructureSession,
+};
 pub use crate::platform::GpuMode;
 use crate::platform::try_build_gpu_session;
 
@@ -59,8 +63,131 @@ const DET_UNCLIP_RATIO: f32 = 1.5;
 const CLS_THRESH: f32 = 0.90;
 const REC_DEFAULT_HEIGHT: u32 = 48;
 const REC_MIN_WIDTH: u32 = 32;
-const REC_MAX_WIDTH: u32 = 1280;
+const REC_MAX_WIDTH: u32 = 2048;
 const REC_CONF_THRESH: f32 = 0.35;
+
+/// Model generation selector for `ralvah-ocr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OcrModelVersion {
+    /// Prefer unified PP-OCRv6 for `Auto` language mode when installed; keep PP-OCRv5 for explicit v5 packs.
+    #[default]
+    Auto,
+    /// Require PP-OCRv5 models.
+    V5,
+    /// Require unified multilingual PP-OCRv6 models (`small`, `medium`, or `tiny`).
+    V6,
+}
+
+impl FromStr for OcrModelVersion {
+    type Err = OcrError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "v5" | "ppocrv5" | "pp-ocrv5" => Ok(Self::V5),
+            "v6" | "ppocrv6" | "pp-ocrv6" => Ok(Self::V6),
+            other => Err(OcrError::InvalidArgument(format!(
+                "Invalid OCR model version '{other}': expected 'auto', 'v5', or 'v6'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DetParams {
+    thresh: f32,
+    box_thresh: f32,
+    unclip_ratio: f32,
+}
+
+impl DetParams {
+    const V5: Self = Self {
+        thresh: DET_THRESH,
+        box_thresh: DET_BOX_THRESH,
+        unclip_ratio: DET_UNCLIP_RATIO,
+    };
+}
+
+struct V6ModelSpec {
+    tier: &'static str,
+    det_file: &'static str,
+    rec_file: &'static str,
+    dict_files: &'static [&'static str],
+    det_params: DetParams,
+}
+
+const V6_MODEL_SPECS: &[V6ModelSpec] = &[
+    V6ModelSpec {
+        tier: "small",
+        det_file: "PP-OCRv6_small_det.onnx",
+        rec_file: "PP-OCRv6_small_rec.onnx",
+        dict_files: &[
+            "PP-OCRv6_small_rec.yml",
+            "ppocrv6_small_dict.txt",
+            "ppocrv6_dict.txt",
+        ],
+        det_params: DetParams {
+            thresh: 0.20,
+            box_thresh: 0.45,
+            unclip_ratio: 1.4,
+        },
+    },
+    V6ModelSpec {
+        tier: "medium",
+        det_file: "PP-OCRv6_medium_det.onnx",
+        rec_file: "PP-OCRv6_medium_rec.onnx",
+        dict_files: &[
+            "PP-OCRv6_medium_rec.yml",
+            "ppocrv6_medium_dict.txt",
+            "ppocrv6_dict.txt",
+        ],
+        det_params: DetParams {
+            thresh: 0.20,
+            box_thresh: 0.45,
+            unclip_ratio: 1.4,
+        },
+    },
+    V6ModelSpec {
+        tier: "tiny",
+        det_file: "PP-OCRv6_tiny_det.onnx",
+        rec_file: "PP-OCRv6_tiny_rec.onnx",
+        dict_files: &[
+            "PP-OCRv6_tiny_rec.yml",
+            "ppocrv6_tiny_dict.txt",
+            "ppocrv6_dict.txt",
+        ],
+        det_params: DetParams {
+            thresh: 0.20,
+            box_thresh: 0.40,
+            unclip_ratio: 1.4,
+        },
+    },
+];
+
+fn find_v6_models(models_dir: &Path) -> Option<(&'static V6ModelSpec, PathBuf)> {
+    for spec in V6_MODEL_SPECS {
+        if models_dir.join(spec.det_file).is_file() && models_dir.join(spec.rec_file).is_file() {
+            for dict_file in spec.dict_files {
+                let p = models_dir.join(dict_file);
+                if p.is_file() {
+                    return Some((spec, p));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn has_v5_models(models_dir: &Path) -> bool {
+    let has_det = models_dir.join(DET_MODEL_FILE).is_file();
+    let has_any_rec = (models_dir.join(REC_LATIN_FILE).is_file()
+        && models_dir.join(KEYS_LATIN_FILE).is_file())
+        || (models_dir.join(REC_MULTI_FILE).is_file() && models_dir.join(KEYS_MULTI_FILE).is_file())
+        || (models_dir.join(REC_CYRILLIC_FILE).is_file()
+            && models_dir.join(KEYS_CYRILLIC_FILE).is_file());
+    has_det && has_any_rec
+}
 
 /// Speed vs. accuracy preset for OCR detection and PDF rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -197,6 +324,24 @@ pub struct OcrOptions {
     pub lang: OcrLangProfile,
     /// Optional override for ONNX Runtime CPU intra-op threads (defaults to `available_parallelism().clamp(1, 8)`).
     pub intra_threads: Option<usize>,
+    /// Model generation (`Auto`, `V5`, or `V6`).
+    pub model_version: OcrModelVersion,
+    /// Document layout strategy (`Auto`, `Geometric`, or `Neural`).
+    pub layout_mode: OcrLayoutMode,
+}
+
+impl OcrOptions {
+    /// Sets the preferred OCR model generation (`Auto`, `V5`, or `V6`).
+    pub fn with_model_version(mut self, model_version: OcrModelVersion) -> Self {
+        self.model_version = model_version;
+        self
+    }
+
+    /// Sets the document layout analysis mode (`Auto`, `Geometric`, or `Neural`).
+    pub fn with_layout_mode(mut self, layout_mode: OcrLayoutMode) -> Self {
+        self.layout_mode = layout_mode;
+        self
+    }
 }
 
 /// Structured result returned by OCR operations.
@@ -229,6 +374,12 @@ pub struct OcrPage {
     pub text: String,
     pub mean_confidence: f32,
     pub boxes: Vec<OcrBox>,
+    /// Semantic layout regions emitted when neural layout (`PP-DocLayout`) is active.
+    #[serde(default)]
+    pub regions: Vec<OcrLayoutRegion>,
+    /// Structured tables extracted by `SLANet_plus` (or geometric fallback inside detected table regions).
+    #[serde(default)]
+    pub tables: Vec<OcrTable>,
 }
 
 /// Additive structured OCR output containing both [`OcrResult`] summary and per-page box coordinates.
@@ -248,32 +399,35 @@ struct DetectedBox {
 }
 
 #[derive(Debug, Clone)]
-struct TextBox {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    text: String,
-    confidence: f32,
+pub(crate) struct TextBox {
+    pub(crate) x0: f32,
+    pub(crate) y0: f32,
+    pub(crate) x1: f32,
+    pub(crate) y1: f32,
+    pub(crate) text: String,
+    pub(crate) confidence: f32,
 }
 
 struct PageOcrData {
-    #[cfg_attr(not(any(feature = "pdf", feature = "pdf-pure")), allow(dead_code))]
     width: u32,
-    #[cfg_attr(not(any(feature = "pdf", feature = "pdf-pure")), allow(dead_code))]
     height: u32,
     boxes: Vec<TextBox>,
     full_text: String,
     raw_box_count: usize,
     mean_confidence: f32,
+    regions: Vec<OcrLayoutRegion>,
+    tables: Vec<OcrTable>,
 }
 
-/// Reusable, headless PP-OCRv5 engine instance holding ONNX Runtime sessions
-/// for text detection, orientation classification, and recognition.
+/// Reusable, headless PP-OCRv5 / PP-OCRv6 engine instance holding ONNX Runtime sessions
+/// for text detection, optional orientation classification, recognition, and optional
+/// neural layout (`PP-DocLayout`) / table structure (`SLANet_plus`).
 pub struct OcrEngine {
     det: Session,
     det_gpu: bool,
-    cls: Session,
+    det_model_file: &'static str,
+    det_params: DetParams,
+    cls: Option<Session>,
     cls_gpu: bool,
     rec: Session,
     rec_gpu: bool,
@@ -282,6 +436,10 @@ pub struct OcrEngine {
     keys: Vec<String>,
     models_dir: PathBuf,
     profile: OcrLangProfile,
+    profile_id: String,
+    model_version: OcrModelVersion,
+    doc_layout: Option<DocLayoutSession>,
+    table_struct: Option<TableStructureSession>,
     intra_threads: Option<usize>,
     gpu_backend: &'static str,
     backend: String,
@@ -306,6 +464,8 @@ impl OcrEngine {
             want_gpu,
             options.lang,
             options.intra_threads,
+            options.model_version,
+            options.layout_mode,
         )
     }
 
@@ -319,19 +479,48 @@ impl OcrEngine {
         self.profile
     }
 
-    /// Runs OCR on an in-memory RGB image.
-    pub fn ocr_image(&mut self, img: &RgbImage, mode: OcrMode) -> Result<OcrResult, OcrError> {
+    /// Returns the active model generation (`V5` or `V6`).
+    pub fn model_version(&self) -> OcrModelVersion {
+        self.model_version
+    }
+
+    /// Returns the active profile identifier (e.g. `"ppocrv5-latin"` or `"ppocrv6-small"`).
+    pub fn profile_id(&self) -> &str {
+        &self.profile_id
+    }
+
+    /// Returns `true` when a neural `PP-DocLayout` session is loaded.
+    pub fn has_neural_layout(&self) -> bool {
+        self.doc_layout.is_some()
+    }
+
+    /// Returns `true` when a neural `SLANet_plus` table structure session is loaded.
+    pub fn has_table_structure(&self) -> bool {
+        self.table_struct.is_some()
+    }
+
+    /// Runs OCR on an in-memory RGB image and returns structured page/box/region/table output.
+    pub fn ocr_image_structured(
+        &mut self,
+        img: &RgbImage,
+        mode: OcrMode,
+    ) -> Result<OcrStructuredResult, OcrError> {
         let start = Instant::now();
         let prep = preprocess_image_for_ocr(img);
         let page_data = ocr_preprocessed_image(self, &prep, mode)?;
-        let text = postprocess_ocr_text(&page_data.full_text);
-        Ok(OcrResult {
-            text,
-            pages: 1,
-            backend: self.backend.clone(),
-            profile: self.profile.profile_id().to_string(),
-            duration_ms: start.elapsed().as_millis() as u64,
-        })
+        let profile_id = self.profile_id.clone();
+        let backend = self.backend.clone();
+        Ok(pages_to_structured_result(
+            vec![page_data],
+            backend,
+            profile_id,
+            start.elapsed().as_millis() as u64,
+        ))
+    }
+
+    /// Runs OCR on an in-memory RGB image.
+    pub fn ocr_image(&mut self, img: &RgbImage, mode: OcrMode) -> Result<OcrResult, OcrError> {
+        Ok(self.ocr_image_structured(img, mode)?.summary)
     }
 
     /// Decodes image bytes (PNG/JPEG/WebP/BMP/TIFF) and runs OCR.
@@ -357,13 +546,21 @@ impl OcrEngine {
             text: format_multipage_text(texts),
             pages: page_count,
             backend: self.backend.clone(),
-            profile: self.profile.profile_id().to_string(),
+            profile: self.profile_id.clone(),
             duration_ms: start.elapsed().as_millis() as u64,
         })
     }
 }
 
-type EngineCacheKey = (bool, &'static str, Option<usize>);
+type EngineCacheKey = (bool, &'static str, Option<usize>, OcrModelVersion, u8);
+
+fn layout_mode_key(mode: OcrLayoutMode) -> u8 {
+    match mode {
+        OcrLayoutMode::Auto => 0,
+        OcrLayoutMode::Geometric => 1,
+        OcrLayoutMode::Neural => 2,
+    }
+}
 
 static ORT_ENV: OnceLock<Result<Environment, OcrError>> = OnceLock::new();
 static CUSTOM_MODELS_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
@@ -421,35 +618,22 @@ pub fn resolve_models_dir() -> Result<PathBuf, OcrError> {
     }
 
     for dir in &candidates {
-        let has_core = dir.join(DET_MODEL_FILE).is_file() && dir.join(CLS_MODEL_FILE).is_file();
-        let has_any_rec = (dir.join(REC_LATIN_FILE).is_file() && dir.join(KEYS_LATIN_FILE).is_file())
-            || (dir.join(REC_MULTI_FILE).is_file() && dir.join(KEYS_MULTI_FILE).is_file())
-            || (dir.join(REC_CYRILLIC_FILE).is_file() && dir.join(KEYS_CYRILLIC_FILE).is_file());
-        if has_core && has_any_rec {
+        if has_v5_models(dir) || find_v6_models(dir).is_some() {
             return Ok(dir.clone());
         }
     }
 
     Err(OcrError::ModelNotFound(format!(
-        "Could not locate PP-OCRv5 models directory (set RALVAH_MODELS_DIR or call ralvah_ocr::set_models_dir). Needs {DET_MODEL_FILE}, {CLS_MODEL_FILE}, and at least one language pack (latin/multi/cyrillic). Searched: {:?}",
+        "Could not locate PP-OCRv5/v6 models directory (set RALVAH_MODELS_DIR or call ralvah_ocr::set_models_dir). Needs PP-OCRv5 ({DET_MODEL_FILE} + at least one language pack) or PP-OCRv6 (PP-OCRv6_small_det.onnx + PP-OCRv6_small_rec.onnx + dict/yml). Searched: {:?}",
         candidates
     )))
 }
 
 fn load_keys(path: &Path) -> Result<Vec<String>, OcrError> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| OcrError::Io(format!("Failed to read keys file {}: {e}", path.display())))?;
-    let keys: Vec<String> = raw.lines().map(str::to_string).collect();
-    if keys.is_empty() {
-        return Err(OcrError::ModelNotFound(format!(
-            "Keys file {} is empty",
-            path.display()
-        )));
-    }
-    Ok(keys)
+    load_dict_auto(path)
 }
 
-fn build_session(
+pub(crate) fn build_session(
     env: &Environment,
     model_path: &Path,
     want_gpu: bool,
@@ -490,34 +674,93 @@ fn create_engine_in_dir(
     want_gpu: bool,
     profile: OcrLangProfile,
     intra_threads: Option<usize>,
+    requested_version: OcrModelVersion,
+    layout_mode: OcrLayoutMode,
 ) -> Result<OcrEngine, OcrError> {
     let env = get_ort_env()?;
     let concrete = profile.concrete_profile();
-    let det_path = models_dir.join(DET_MODEL_FILE);
-    let cls_path = models_dir.join(CLS_MODEL_FILE);
-    if !det_path.is_file() || !cls_path.is_file() {
-        return Err(OcrError::ModelNotFound(format!(
-            "Missing core PP-OCRv5 models ({DET_MODEL_FILE} / {CLS_MODEL_FILE}) in {}",
-            models_dir.display()
-        )));
-    }
+    let v6_available = find_v6_models(models_dir);
+    let (v5_rec_file, v5_keys_file) = concrete.rec_and_keys();
+    let v5_exact_available = models_dir.join(DET_MODEL_FILE).is_file()
+        && models_dir.join(v5_rec_file).is_file()
+        && models_dir.join(v5_keys_file).is_file();
 
-    let (rec_file, keys_file) = concrete.rec_and_keys();
-    let keys_path = models_dir.join(keys_file);
-    let rec_path = models_dir.join(rec_file);
-    if !rec_path.is_file() || !keys_path.is_file() {
-        return Err(OcrError::ModelNotFound(format!(
-            "Missing PP-OCRv5 language pack '{}' ({} / {}) in {}",
-            concrete.concrete_key(),
-            rec_file,
-            keys_file,
-            models_dir.display()
-        )));
-    }
+    let use_v6 = match requested_version {
+        OcrModelVersion::V6 => true,
+        OcrModelVersion::V5 => false,
+        OcrModelVersion::Auto => {
+            if profile == OcrLangProfile::Auto && v6_available.is_some() {
+                true
+            } else if v5_exact_available {
+                false
+            } else {
+                v6_available.is_some()
+            }
+        }
+    };
+
+    let (
+        det_model_file,
+        rec_model_file,
+        keys_path,
+        det_params,
+        model_version,
+        profile_id,
+    ) = if use_v6 {
+        let (spec, dict_path) = v6_available.ok_or_else(|| {
+            OcrError::ModelNotFound(format!(
+                "Missing PP-OCRv6 models (PP-OCRv6_<tier>_det.onnx / _rec.onnx / .yml) in {}",
+                models_dir.display()
+            ))
+        })?;
+        (
+            spec.det_file,
+            spec.rec_file,
+            dict_path,
+            spec.det_params,
+            OcrModelVersion::V6,
+            format!("ppocrv6-{}", spec.tier),
+        )
+    } else {
+        if !models_dir.join(DET_MODEL_FILE).is_file() {
+            return Err(OcrError::ModelNotFound(format!(
+                "Missing core PP-OCRv5 detector ({DET_MODEL_FILE}) in {}",
+                models_dir.display()
+            )));
+        }
+        let rec_path = models_dir.join(v5_rec_file);
+        let kp = models_dir.join(v5_keys_file);
+        if !rec_path.is_file() || !kp.is_file() {
+            return Err(OcrError::ModelNotFound(format!(
+                "Missing PP-OCRv5 language pack '{}' ({} / {}) in {}",
+                concrete.concrete_key(),
+                v5_rec_file,
+                v5_keys_file,
+                models_dir.display()
+            )));
+        }
+        (
+            DET_MODEL_FILE,
+            v5_rec_file,
+            kp,
+            DetParams::V5,
+            OcrModelVersion::V5,
+            concrete.profile_id().to_string(),
+        )
+    };
+
+    let det_path = models_dir.join(det_model_file);
+    let rec_path = models_dir.join(rec_model_file);
+    let cls_path = models_dir.join(CLS_MODEL_FILE);
 
     let keys = load_keys(&keys_path)?;
     let (det, det_gpu, det_ep) = build_session(env, &det_path, want_gpu, intra_threads)?;
-    let (cls, cls_gpu, cls_ep) = build_session(env, &cls_path, want_gpu, intra_threads)?;
+    let (cls, cls_gpu, cls_ep) = if cls_path.is_file() {
+        let (s, g, ep) = build_session(env, &cls_path, want_gpu, intra_threads)?;
+        (Some(s), g, ep)
+    } else {
+        (None, false, "cpu")
+    };
     let (rec, rec_gpu, rec_ep) = build_session(env, &rec_path, want_gpu, intra_threads)?;
 
     // Detect static recognition height (32 or 48) if specified by the ONNX input tensor.
@@ -529,6 +772,14 @@ fn create_engine_in_dir(
             }
         }
     }
+
+    let doc_layout =
+        DocLayoutSession::load_optional(env, models_dir, want_gpu, intra_threads, layout_mode)?;
+    let table_struct = if doc_layout.is_some() {
+        TableStructureSession::load_optional(env, models_dir, want_gpu, intra_threads)?
+    } else {
+        None
+    };
 
     let gpu_backend = if det_gpu {
         det_ep
@@ -548,15 +799,21 @@ fn create_engine_in_dir(
     Ok(OcrEngine {
         det,
         det_gpu,
+        det_model_file,
+        det_params,
         cls,
         cls_gpu,
         rec,
         rec_gpu,
-        rec_model_file: rec_file,
+        rec_model_file,
         rec_height,
         keys,
         models_dir: models_dir.to_path_buf(),
         profile: concrete,
+        profile_id,
+        model_version,
+        doc_layout,
+        table_struct,
         intra_threads,
         gpu_backend,
         backend,
@@ -567,9 +824,18 @@ fn create_engine(
     want_gpu: bool,
     profile: OcrLangProfile,
     intra_threads: Option<usize>,
+    model_version: OcrModelVersion,
+    layout_mode: OcrLayoutMode,
 ) -> Result<OcrEngine, OcrError> {
     let models_dir = resolve_models_dir()?;
-    create_engine_in_dir(&models_dir, want_gpu, profile, intra_threads)
+    create_engine_in_dir(
+        &models_dir,
+        want_gpu,
+        profile,
+        intra_threads,
+        model_version,
+        layout_mode,
+    )
 }
 
 fn refresh_engine_backend(engine: &mut OcrEngine) {
@@ -595,6 +861,8 @@ fn with_engine<F, R>(
     gpu_mode: GpuMode,
     profile: OcrLangProfile,
     intra_threads: Option<usize>,
+    model_version: OcrModelVersion,
+    layout_mode: OcrLayoutMode,
     f: F,
 ) -> Result<(R, String), OcrError>
 where
@@ -602,7 +870,13 @@ where
 {
     let hw = detect_hardware(gpu_mode);
     let want_gpu = hw.active_backend != "cpu";
-    let key = (want_gpu, profile.concrete_key(), intra_threads);
+    let key = (
+        want_gpu,
+        profile.concrete_key(),
+        intra_threads,
+        model_version,
+        layout_mode_key(layout_mode),
+    );
     let cache = ENGINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
     let mut guard = cache
@@ -611,9 +885,13 @@ where
 
     let engine = match guard.entry(key) {
         Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => {
-            entry.insert(create_engine(want_gpu, profile, intra_threads)?)
-        }
+        Entry::Vacant(entry) => entry.insert(create_engine(
+            want_gpu,
+            profile,
+            intra_threads,
+            model_version,
+            layout_mode,
+        )?),
     };
     let result = f(engine)?;
     let backend = engine.backend.clone();
@@ -1426,6 +1704,7 @@ fn detect_boxes(
     det_session: &mut Session,
     img: &RgbImage,
     limit_side: u32,
+    params: DetParams,
 ) -> Result<Vec<DetectedBox>, OcrError> {
     let orig_w = img.width();
     let orig_h = img.height();
@@ -1504,7 +1783,7 @@ fn detect_boxes(
 
     let mut mask = vec![false; pixel_count];
     for i in 0..pixel_count {
-        if data[i] > DET_THRESH {
+        if data[i] > params.thresh {
             mask[i] = true;
         }
     }
@@ -1588,14 +1867,14 @@ fn detect_boxes(
             }
 
             let mean_score = prob_sum / count as f32;
-            if mean_score < DET_BOX_THRESH {
+            if mean_score < params.box_thresh {
                 continue;
             }
 
             // DBNet unclip expansion: distance = area * unclip_ratio / perimeter
             let area = bw * bh;
             let perimeter = 2.0 * (bw + bh);
-            let pad = (area * DET_UNCLIP_RATIO / perimeter).min(bh * 0.9);
+            let pad = (area * params.unclip_ratio / perimeter).min(bh * 0.9);
             let pad_x = pad * 1.1;
             let pad_y = pad;
 
@@ -1672,6 +1951,61 @@ fn classify_and_rotate(cls_session: &mut Session, crop: &RgbImage) -> Result<Rgb
     }
 }
 
+fn decode_ctc_sequence(
+    data: &[f32],
+    time_steps: usize,
+    num_classes: usize,
+    keys: &[String],
+) -> (String, f32) {
+    let mut text = String::new();
+    let mut prev_idx: usize = 0;
+    let mut score_sum: f32 = 0.0;
+    let mut score_count: usize = 0;
+
+    for t in 0..time_steps {
+        let row = &data[t * num_classes..(t + 1) * num_classes];
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (c, &v) in row.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_idx = c;
+            }
+        }
+
+        if best_idx != 0 && best_idx != prev_idx {
+            // Convert raw logits to softmax probability if output is outside [0, 1].
+            let prob = if (-0.001..=1.001).contains(&best_val) {
+                best_val.clamp(0.0, 1.0)
+            } else {
+                let denom: f32 = row.iter().map(|&v| (v - best_val).exp()).sum();
+                if denom > 0.0 {
+                    1.0 / denom
+                } else {
+                    0.0
+                }
+            };
+            if best_idx <= keys.len() {
+                text.push_str(&keys[best_idx - 1]);
+                score_sum += prob;
+                score_count += 1;
+            } else if best_idx == keys.len() + 1 {
+                text.push(' ');
+                score_sum += prob;
+                score_count += 1;
+            }
+        }
+        prev_idx = best_idx;
+    }
+
+    let confidence = if score_count > 0 {
+        score_sum / score_count as f32
+    } else {
+        0.0
+    };
+    (text, confidence)
+}
+
 fn recognize_crop(
     rec_session: &mut Session,
     rec_height: u32,
@@ -1736,42 +2070,7 @@ fn recognize_crop(
         return Ok((String::new(), 0.0));
     }
 
-    let mut text = String::new();
-    let mut prev_idx: usize = 0;
-    let mut score_sum: f32 = 0.0;
-    let mut score_count: usize = 0;
-
-    for t in 0..time_steps {
-        let row = &data[t * num_classes..(t + 1) * num_classes];
-        let mut best_idx = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (c, &v) in row.iter().enumerate() {
-            if v > best_val {
-                best_val = v;
-                best_idx = c;
-            }
-        }
-
-        if best_idx != 0 && best_idx != prev_idx {
-            if best_idx <= keys.len() {
-                text.push_str(&keys[best_idx - 1]);
-                score_sum += best_val;
-                score_count += 1;
-            } else if best_idx == keys.len() + 1 {
-                text.push(' ');
-                score_sum += best_val;
-                score_count += 1;
-            }
-        }
-        prev_idx = best_idx;
-    }
-
-    let confidence = if score_count > 0 {
-        score_sum / score_count as f32
-    } else {
-        0.0
-    };
-    Ok((text, confidence))
+    Ok(decode_ctc_sequence(data, time_steps, num_classes, keys))
 }
 
 fn format_single_region_boxes(mut boxes: Vec<TextBox>) -> (Vec<TextBox>, String) {
@@ -1994,6 +2293,7 @@ struct DetectedCrops {
     height: u32,
     raw_box_count: usize,
     crops: Vec<(DetectedBox, RgbImage)>,
+    page_img: Option<RgbImage>,
 }
 
 struct PreparedPageCrops {
@@ -2008,16 +2308,20 @@ fn detect_and_orient_crops(
     engine: &mut OcrEngine,
     img: &RgbImage,
     mode: OcrMode,
+    keep_page_img: bool,
 ) -> Result<DetectedCrops, OcrError> {
     let limit_side = mode.limit_side();
-    let raw_boxes = match detect_boxes(&mut engine.det, img, limit_side) {
+    let raw_boxes = match detect_boxes(&mut engine.det, img, limit_side, engine.det_params) {
         Ok(b) => b,
         Err(_dml_err) if engine.det_gpu => {
-            engine.det =
-                fallback_session_to_cpu(&engine.models_dir, DET_MODEL_FILE, engine.intra_threads)?;
+            engine.det = fallback_session_to_cpu(
+                &engine.models_dir,
+                engine.det_model_file,
+                engine.intra_threads,
+            )?;
             engine.det_gpu = false;
             refresh_engine_backend(engine);
-            detect_boxes(&mut engine.det, img, limit_side)?
+            detect_boxes(&mut engine.det, img, limit_side, engine.det_params)?
         }
         Err(e) => return Err(e),
     };
@@ -2034,19 +2338,28 @@ fn detect_and_orient_crops(
             continue;
         }
         let crop = extract_oriented_crop(img, &dbox);
-        let oriented = match classify_and_rotate(&mut engine.cls, &crop) {
-            Ok(o) => o,
-            Err(_gpu_err) if engine.cls_gpu => {
-                engine.cls = fallback_session_to_cpu(
-                    &engine.models_dir,
-                    CLS_MODEL_FILE,
-                    engine.intra_threads,
-                )?;
-                engine.cls_gpu = false;
-                refresh_engine_backend(engine);
-                classify_and_rotate(&mut engine.cls, &crop).unwrap_or_else(|_| crop.clone())
+        let oriented = if let Some(ref mut cls_session) = engine.cls {
+            match classify_and_rotate(cls_session, &crop) {
+                Ok(o) => o,
+                Err(_gpu_err) if engine.cls_gpu => {
+                    let cpu_cls = fallback_session_to_cpu(
+                        &engine.models_dir,
+                        CLS_MODEL_FILE,
+                        engine.intra_threads,
+                    )?;
+                    engine.cls = Some(cpu_cls);
+                    engine.cls_gpu = false;
+                    refresh_engine_backend(engine);
+                    if let Some(ref mut cls_cpu) = engine.cls {
+                        classify_and_rotate(cls_cpu, &crop).unwrap_or_else(|_| crop.clone())
+                    } else {
+                        crop.clone()
+                    }
+                }
+                Err(_) => crop.clone(),
             }
-            Err(_) => crop.clone(),
+        } else {
+            crop
         };
         crops.push((dbox, oriented));
     }
@@ -2056,6 +2369,11 @@ fn detect_and_orient_crops(
         height: img_h,
         raw_box_count,
         crops,
+        page_img: if keep_page_img {
+            Some(img.clone())
+        } else {
+            None
+        },
     })
 }
 
@@ -2102,6 +2420,35 @@ fn recognize_detected_crops(
     } else {
         conf_sum / recognized.len() as f32
     };
+
+    if let (Some(ref mut layout_sess), Some(ref page_img)) = (&mut engine.doc_layout, &dc.page_img)
+    {
+        if let Ok(env) = get_ort_env() {
+            if let Ok(raw_regions) = layout_sess.detect(env, page_img, engine.intra_threads) {
+                if !raw_regions.is_empty() {
+                    let (regions, tables, ordered, raw_text) = apply_neural_layout_to_page(
+                        Some(page_img),
+                        raw_regions,
+                        recognized,
+                        engine.table_struct.as_mut(),
+                        Some(env),
+                        engine.intra_threads,
+                    );
+                    return Ok(PageOcrData {
+                        width: dc.width,
+                        height: dc.height,
+                        boxes: ordered,
+                        full_text: raw_text,
+                        raw_box_count: dc.raw_box_count,
+                        mean_confidence,
+                        regions,
+                        tables,
+                    });
+                }
+            }
+        }
+    }
+
     let (ordered, raw_text) = sort_and_format_boxes(recognized);
     Ok(PageOcrData {
         width: dc.width,
@@ -2110,6 +2457,8 @@ fn recognize_detected_crops(
         full_text: raw_text,
         raw_box_count: dc.raw_box_count,
         mean_confidence,
+        regions: Vec::new(),
+        tables: Vec::new(),
     })
 }
 
@@ -2118,8 +2467,9 @@ fn prepare_page_crops(
     page: &PreparedPage,
     mode: OcrMode,
 ) -> Result<PreparedPageCrops, OcrError> {
+    let keep_img = engine.doc_layout.is_some();
     if let Some(ref full_img) = page.full_image {
-        let dc = detect_and_orient_crops(engine, full_img, mode)?;
+        let dc = detect_and_orient_crops(engine, full_img, mode, keep_img)?;
         return Ok(PreparedPageCrops {
             width: page.width,
             height: page.height,
@@ -2130,11 +2480,11 @@ fn prepare_page_crops(
     }
     let mut regions = Vec::with_capacity(page.region_crops.len());
     for (x0, y0, crop) in &page.region_crops {
-        let dc = detect_and_orient_crops(engine, crop, mode)?;
+        let dc = detect_and_orient_crops(engine, crop, mode, false)?;
         regions.push((*x0, *y0, dc));
     }
     let residual = match page.residual_image {
-        Some(ref img) => Some(detect_and_orient_crops(engine, img, mode)?),
+        Some(ref img) => Some(detect_and_orient_crops(engine, img, mode, false)?),
         None => None,
     };
     Ok(PreparedPageCrops {
@@ -2208,6 +2558,8 @@ fn recognize_prepared_page_crops(
         full_text: sections.join("\n\n"),
         raw_box_count: total_raw,
         mean_confidence,
+        regions: Vec::new(),
+        tables: Vec::new(),
     })
 }
 
@@ -2216,7 +2568,7 @@ fn ocr_preprocessed_image(
     img: &RgbImage,
     mode: OcrMode,
 ) -> Result<PageOcrData, OcrError> {
-    let dc = detect_and_orient_crops(engine, img, mode)?;
+    let dc = detect_and_orient_crops(engine, img, mode, engine.doc_layout.is_some())?;
     recognize_detected_crops(engine, &dc)
 }
 
@@ -2271,15 +2623,26 @@ fn run_pages_with_profile(
     gpu_mode: GpuMode,
     profile: OcrLangProfile,
     intra_threads: Option<usize>,
+    model_version: OcrModelVersion,
+    layout_mode: OcrLayoutMode,
 ) -> Result<(Vec<PageOcrData>, String, String), OcrError> {
-    let (data, backend) = with_engine(gpu_mode, profile, intra_threads, |engine| {
-        let mut results = Vec::with_capacity(pages.len());
-        for page in pages {
-            results.push(ocr_prepared_page(engine, page, mode)?);
-        }
-        Ok(results)
-    })?;
-    Ok((data, backend, profile.profile_id().to_string()))
+    let mut used_profile = profile.profile_id().to_string();
+    let (data, backend) = with_engine(
+        gpu_mode,
+        profile,
+        intra_threads,
+        model_version,
+        layout_mode,
+        |engine| {
+            used_profile = engine.profile_id.clone();
+            let mut results = Vec::with_capacity(pages.len());
+            for page in pages {
+                results.push(ocr_prepared_page(engine, page, mode)?);
+            }
+            Ok(results)
+        },
+    )?;
+    Ok((data, backend, used_profile))
 }
 
 fn auto_latin_needs_fallback(
@@ -2328,14 +2691,33 @@ fn run_pages_auto_fallback(
     pages: &[PreparedPage],
     options: &OcrOptions,
 ) -> Result<(Vec<PageOcrData>, String, String), OcrError> {
-    if options.lang != OcrLangProfile::Auto {
+    if options.lang != OcrLangProfile::Auto || options.model_version == OcrModelVersion::V6 {
         return run_pages_with_profile(
             pages,
             options.mode,
             options.gpu_mode,
             options.lang,
             options.intra_threads,
+            options.model_version,
+            options.layout_mode,
         );
+    }
+
+    // If unified PP-OCRv6 is installed in Auto mode, run a single unified multilingual pass.
+    if options.model_version == OcrModelVersion::Auto {
+        if let Ok(dir) = resolve_models_dir() {
+            if find_v6_models(&dir).is_some() {
+                return run_pages_with_profile(
+                    pages,
+                    options.mode,
+                    options.gpu_mode,
+                    OcrLangProfile::Auto,
+                    options.intra_threads,
+                    OcrModelVersion::V6,
+                    options.layout_mode,
+                );
+            }
+        }
     }
 
     // Run det + cls + Latin rec in one pass and reuse the oriented crops across any fallback packs.
@@ -2343,6 +2725,8 @@ fn run_pages_auto_fallback(
         options.gpu_mode,
         OcrLangProfile::Latin,
         options.intra_threads,
+        OcrModelVersion::V5,
+        options.layout_mode,
         |engine| {
             let mut results = Vec::with_capacity(pages.len());
             let mut crops_all = Vec::with_capacity(pages.len());
@@ -2377,15 +2761,20 @@ fn run_pages_auto_fallback(
         if !models_dir.join(rec_file).is_file() {
             continue;
         }
-        if let Ok((cand_pages, cand_backend)) =
-            with_engine(options.gpu_mode, profile, options.intra_threads, |engine| {
+        if let Ok((cand_pages, cand_backend)) = with_engine(
+            options.gpu_mode,
+            profile,
+            options.intra_threads,
+            OcrModelVersion::V5,
+            options.layout_mode,
+            |engine| {
                 let mut results = Vec::with_capacity(page_crops.len());
                 for pc in &page_crops {
                     results.push(recognize_prepared_page_crops(engine, pc)?);
                 }
                 Ok(results)
-            })
-        {
+            },
+        ) {
             let (cand_conf, _, _) = score_pages_quality(&cand_pages);
             let cand_score = auto_candidate_score(&cand_pages, cand_conf);
             if cand_score > best_score {
@@ -2414,29 +2803,32 @@ pub fn run_ocr_with_lang(
     gpu_mode: GpuMode,
     lang: OcrLangProfile,
 ) -> Result<OcrResult, OcrError> {
-    let start = Instant::now();
-    let input_path = path.as_ref();
-    let pages = load_input_pages(input_path, mode)?;
-    // Preprocess outside the global ENGINE_CACHE mutex to avoid blocking concurrent inference.
-    let prepared: Vec<PreparedPage> = pages.iter().map(prepare_page).collect();
-    let page_count = prepared.len() as u32;
     let options = OcrOptions {
         mode,
         gpu_mode,
         lang,
-        intra_threads: None,
+        ..Default::default()
     };
+    Ok(ocr_file_structured(path, &options)?.summary)
+}
 
-    let (pages_ocr, backend, used_profile) = run_pages_auto_fallback(&prepared, &options)?;
-    let text = format_multipage_text(pages_ocr.into_iter().map(|p| p.full_text).collect());
-
-    Ok(OcrResult {
-        text,
-        pages: page_count,
+/// Runs OCR on an image or PDF file and returns full structured output (boxes, regions, tables).
+pub fn ocr_file_structured(
+    path: impl AsRef<Path>,
+    options: &OcrOptions,
+) -> Result<OcrStructuredResult, OcrError> {
+    let start = Instant::now();
+    let input_path = path.as_ref();
+    let pages = load_input_pages(input_path, options.mode)?;
+    // Preprocess outside the global ENGINE_CACHE mutex to avoid blocking concurrent inference.
+    let prepared: Vec<PreparedPage> = pages.iter().map(prepare_page).collect();
+    let (pages_ocr, backend, used_profile) = run_pages_auto_fallback(&prepared, options)?;
+    Ok(pages_to_structured_result(
+        pages_ocr,
         backend,
-        profile: used_profile,
-        duration_ms: start.elapsed().as_millis() as u64,
-    })
+        used_profile,
+        start.elapsed().as_millis() as u64,
+    ))
 }
 
 fn pages_to_structured_result(
@@ -2468,6 +2860,8 @@ fn pages_to_structured_result(
                     confidence: tb.confidence,
                 })
                 .collect(),
+            regions: p.regions,
+            tables: p.tables,
         })
         .collect();
     OcrStructuredResult {
@@ -2987,7 +3381,7 @@ pub fn save_searchable_pdf_with_lang(
         mode,
         gpu_mode,
         lang,
-        intra_threads: None,
+        ..Default::default()
     };
     let (pages_ocr, _backend, _used_profile) = run_pages_auto_fallback(&prepared, &options)?;
 
@@ -3328,6 +3722,7 @@ mod tests {
                 gpu_mode: GpuMode::Auto,
                 lang: OcrLangProfile::Latin,
                 intra_threads: Some(2),
+                ..Default::default()
             },
         )
         .expect("ocr_image_bytes should succeed");
@@ -3339,6 +3734,7 @@ mod tests {
             gpu_mode: GpuMode::Cpu,
             lang: OcrLangProfile::Latin,
             intra_threads: Some(2),
+            ..Default::default()
         })
         .expect("OcrEngine::new should succeed");
         assert_eq!(engine.backend(), "cpu");
@@ -3398,7 +3794,7 @@ mod tests {
                 mode: OcrMode::Flash,
                 gpu_mode: GpuMode::Auto,
                 lang: OcrLangProfile::Latin,
-                intra_threads: None,
+                ..Default::default()
             },
         )
         .expect("ocr_pdf_bytes failed");
@@ -3409,7 +3805,7 @@ mod tests {
                 mode: OcrMode::Flash,
                 gpu_mode: GpuMode::Auto,
                 lang: OcrLangProfile::Latin,
-                intra_threads: None,
+                ..Default::default()
             },
         )
         .expect("searchable_pdf_bytes failed");
@@ -3755,6 +4151,8 @@ mod tests {
             full_text: text.to_string(),
             raw_box_count: 0,
             mean_confidence: 0.9,
+            regions: Vec::new(),
+            tables: Vec::new(),
         }
     }
 
@@ -3824,6 +4222,8 @@ mod tests {
             full_text: String::new(),
             raw_box_count: 4,
             mean_confidence: 0.975,
+            regions: Vec::new(),
+            tables: Vec::new(),
         };
         apply_searchable_text_layers(&mut doc, &[page_data]).expect("apply Unicode text layer");
         let mut buf = Vec::new();
@@ -3889,5 +4289,111 @@ mod tests {
         assert_eq!(res.pages.len(), 1);
         assert_eq!(res.pages[0].width, 320);
         assert_eq!(res.pages[0].height, 120);
+    }
+
+    #[test]
+    fn test_model_version_from_str() {
+        assert_eq!(OcrModelVersion::from_str("auto"), Ok(OcrModelVersion::Auto));
+        assert_eq!(OcrModelVersion::from_str("PP-OCRv5"), Ok(OcrModelVersion::V5));
+        assert_eq!(OcrModelVersion::from_str("v6"), Ok(OcrModelVersion::V6));
+        assert!(matches!(
+            OcrModelVersion::from_str("v99"),
+            Err(OcrError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn test_v6_model_resolution_and_ctc_logit_softmax() {
+        let tmp = std::env::temp_dir().join(format!("ralvah_v6_dir_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("PP-OCRv6_small_det.onnx"), b"stub").unwrap();
+        std::fs::write(tmp.join("PP-OCRv6_small_rec.onnx"), b"stub").unwrap();
+        std::fs::write(
+            tmp.join("PP-OCRv6_small_rec.yml"),
+            "PostProcess:\n  character_dict:\n  - A\n  - B\n",
+        )
+        .unwrap();
+        let (spec, dict_path) = find_v6_models(&tmp).expect("v6 models should resolve without cls/v5");
+        assert_eq!(spec.tier, "small");
+        assert!(dict_path.ends_with("PP-OCRv6_small_rec.yml"));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let keys = vec!["A".to_string(), "B".to_string()];
+        // Raw logits (outside [0, 1]) over 4 classes: [blank, A, B, space]
+        let logits = vec![
+            -1.0, 5.0, -2.0, -2.0, // A
+            5.0, -1.0, -2.0, -2.0, // blank
+            -2.0, -2.0, -2.0, 4.0, // space (keys.len() + 1)
+            -1.0, -1.0, 6.0, -2.0, // B
+        ];
+        let (txt, conf) = decode_ctc_sequence(&logits, 4, 4, &keys);
+        assert_eq!(txt, "A B");
+        assert!(conf > 0.90 && conf <= 1.0, "expected softmax prob in (0.9, 1.0], got {conf}");
+
+        // Already softmax probabilities (inside [0, 1])
+        let probs = vec![
+            0.05, 0.92, 0.02, 0.01,
+            0.90, 0.04, 0.03, 0.03,
+            0.02, 0.03, 0.94, 0.01,
+        ];
+        let (ptxt, pconf) = decode_ctc_sequence(&probs, 3, 4, &keys);
+        assert_eq!(ptxt, "AB");
+        assert!((pconf - 0.93).abs() < 0.01, "got {pconf}");
+    }
+
+    #[test]
+    #[ignore = "Requires RALVAH_MODELS_DIR and RALVAH_OCR_STRESS_DIR"]
+    fn test_ocr_stress_benchmark_from_env() {
+        let stress_dir = PathBuf::from(
+            std::env::var("RALVAH_OCR_STRESS_DIR").expect("RALVAH_OCR_STRESS_DIR must be set"),
+        );
+        let model_ver = std::env::var("RALVAH_OCR_VERSION")
+            .ok()
+            .and_then(|v| OcrModelVersion::from_str(&v).ok())
+            .unwrap_or(OcrModelVersion::Auto);
+        let layout_mode = std::env::var("RALVAH_OCR_LAYOUT")
+            .ok()
+            .and_then(|v| OcrLayoutMode::from_str(&v).ok())
+            .unwrap_or(OcrLayoutMode::Auto);
+        let lang = std::env::var("RALVAH_OCR_LANG")
+            .ok()
+            .and_then(|v| OcrLangProfile::from_str(&v).ok())
+            .unwrap_or(OcrLangProfile::Auto);
+
+        let opts = OcrOptions {
+            mode: OcrMode::Precise,
+            gpu_mode: GpuMode::Cpu,
+            lang,
+            model_version: model_ver,
+            layout_mode,
+            ..Default::default()
+        };
+
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&stress_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.is_file() && is_supported_image_ext(p))
+            .collect();
+        files.sort();
+
+        for file in files {
+            let res = ocr_file_structured(&file, &opts).expect("stress OCR should succeed");
+            let p0 = &res.pages[0];
+            println!(
+                "\n=== {} | profile={} | backend={} | {} ms | boxes={} | regions={} | tables={} | conf={:.3} ===",
+                file.file_name().unwrap().to_string_lossy(),
+                res.summary.profile,
+                res.summary.backend,
+                res.summary.duration_ms,
+                p0.boxes.len(),
+                p0.regions.len(),
+                p0.tables.len(),
+                p0.mean_confidence,
+            );
+            for (ti, t) in p0.tables.iter().enumerate() {
+                println!("--- TABLE {} ({} rows) ---\n{}", ti + 1, t.rows.len(), t.markdown);
+            }
+            println!("--- TEXT ---\n{}", p0.text);
+        }
     }
 }
